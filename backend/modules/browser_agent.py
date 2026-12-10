@@ -564,6 +564,31 @@ class BrowserAgentSession:
             raise
         except Exception:
             log.debug("ignored failure", exc_info=True)
+        try:
+            from backend.core.security import is_engine_url
+            if is_engine_url(url):
+                raise SessionRefused(
+                    "blocked_domain",
+                    "the engine's own HTTP surface is not reachable from an agent session",
+                )
+        except SessionRefused:
+            raise
+        except Exception:
+            log.warning("engine-origin check errored; continuing", exc_info=True)
+        try:
+            from backend.core.egress import EgressPolicy
+            mode = getattr(getattr(self, "network_policy", None), "network_mode", None)
+            decision = EgressPolicy(mode).check_url(url)
+            if not decision.allowed:
+                raise SessionRefused(
+                    "blocked_domain",
+                    f"destination is outside egress mode {decision.mode!r} "
+                    f"({decision.reason})",
+                )
+        except SessionRefused:
+            raise
+        except Exception:
+            log.warning("egress navigation check errored; continuing", exc_info=True)
         if not is_safe_url(url, allow_private=self.allow_private):
             raise SessionRefused("unsafe_url", f"URL failed safety checks: {url}")
         if not host_allowed(host_of(url), self.allow_domains):
@@ -785,6 +810,33 @@ class BrowserAgentSession:
             raise SessionRefused(
                 "unknown_ref", f"{ref} is not in the current snapshot — snapshot again",
             )
+        # The catalog is a claim about the DOM at snapshot time. Re-check the
+        # live identity immediately before dispatch so a page that moved the
+        # ref (or a positional reuse after mutation) cannot redirect an
+        # approved action onto a different element.
+        describe = getattr(self.page, "describe_ref", None)
+        if callable(describe):
+            try:
+                live = await describe(ref)
+            except Exception:
+                live = None
+            if not isinstance(live, dict):
+                self._record(action, "blocked", ref=ref,
+                             detail="ref no longer resolves in the live page")
+                raise SessionRefused(
+                    "stale_ref",
+                    f"{ref} no longer resolves — snapshot again",
+                )
+            original_name = (element.get("name") or "").strip()
+            live_name = (live.get("name") or "").strip()
+            if (live.get("tag") != element.get("tag")
+                    or live_name != original_name):
+                self._record(action, "blocked", ref=ref,
+                             detail="ref identity changed since snapshot")
+                raise SessionRefused(
+                    "stale_ref",
+                    f"{ref} now points at a different element — snapshot again",
+                )
         risk = classify_risk(element.get("name") or "", element.get("href") or "")
         if risk and not approve:
             self._record(action, "blocked", ref=ref,
@@ -823,7 +875,8 @@ class BrowserAgentSession:
         await self._settle_navigation(action, ref, before_url)
 
         step = self._record(action, "ok", ref=ref,
-                            detail=(text[:40] if action == "type" and text else ""))
+                            detail=(f"{len(text)} characters (redacted)"
+                                    if action == "type" and text else ""))
         if action == "click":
             self._capture_step({"action": "click",
                                 "target": element.get("name") or ref, "ref": ref})
@@ -894,7 +947,7 @@ class BrowserAgentSession:
                                       timeout_ms=wait_ms)
         await self._settle_navigation(action, None, before_url)
         step = self._record(action, "ok",
-                            detail=(f"{selector[:60]} ← {text[:40]}"
+                            detail=(f"{selector[:60]} ← {len(text)} characters (redacted)"
                                     if action == "type" and text else selector[:60]))
         self._capture_step(
             {"action": action, "selector": selector, **({"value": self._scrub(text)} if action == "type" else {})}

@@ -39,6 +39,14 @@ interface AxTreeResponse {
   url?: string;
 }
 
+interface GapReport {
+  grade?: string;
+  score?: number;
+  counts?: Record<string, number>;
+  gaps?: Array<{ id: string; severity: string; title: string; remediation?: string }>;
+  error?: string;
+}
+
 /**
  * Agent Browser — the engine's browser session, on screen.
  *
@@ -49,7 +57,9 @@ interface AxTreeResponse {
  * and one-click ingest into permanent memory (POST /sync-greenwich).
  */
 export function AgentBrowserPane() {
-  const [inputUrl, setInputUrl] = useState("https://example.com");
+  const [inputUrl, setInputUrl] = useState("http://localhost:3000");
+  const [networkMode, setNetworkMode] = useState<"offline" | "local" | "online">("offline");
+  const [approveActions, setApproveActions] = useState(false);
   const [sessionId, setSessionId] = useState("");
   const [pageTitle, setPageTitle] = useState("");
   const [pageUrl, setPageUrl] = useState("");
@@ -57,6 +67,7 @@ export function AgentBrowserPane() {
   const [frameMode, setFrameMode] = useState<"ws" | "poll" | "">("");
   const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
   const [axNodes, setAxNodes] = useState<AxNode[]>([]);
+  const [gaps, setGaps] = useState<GapReport | null>(null);
   const [events, setEvents] = useState<SessionEvent[]>([]);
   const [busy, setBusy] = useState<"" | "opening" | "navigating" | "acting">("");
   const [error, setError] = useState("");
@@ -87,6 +98,19 @@ export function AgentBrowserPane() {
     };
   }, []);
 
+  // Closing the pane used to leave the engine session behind until its TTL,
+  // which is how four visits could exhaust the global session cap with no
+  // visible list to clean up. Best-effort close on unmount; a second DELETE
+  // after an explicit close is a harmless 404.
+  useEffect(() => () => {
+    const id = sessionRef.current;
+    if (id) {
+      void localFetch(`/browser/sessions/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }).catch(() => undefined);
+    }
+  }, []);
+
   const pushEvent = useCallback((event: string, data: Record<string, unknown>) => {
     setEvents((prev) => [...prev.slice(-(MAX_EVENTS - 1)), formatSessionEvent(event, data)]);
   }, []);
@@ -101,6 +125,16 @@ export function AgentBrowserPane() {
       if (body.url) setPageUrl(body.url);
     } catch {
       /* the ticker already shows engine errors; a stale tree is acceptable */
+    }
+  }, []);
+
+  const refreshGaps = useCallback(async (id: string): Promise<void> => {
+    try {
+      const res = await localFetch(`/browser/sessions/${encodeURIComponent(id)}/gaps`);
+      if (!res.ok) return;
+      setGaps((await res.json()) as GapReport);
+    } catch {
+      /* the gap scan is observational; never block the pane on it */
     }
   }, []);
 
@@ -145,6 +179,7 @@ export function AgentBrowserPane() {
     setFrame("");
     setFrameMode("");
     setAxNodes([]);
+    setGaps(null);
     setEvents([]);
     setPageTitle("");
     setPageUrl("");
@@ -263,9 +298,13 @@ export function AgentBrowserPane() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         allow_domains: domains.length ? domains : ["localhost"],
-        require_approval: false,
+        // The engine's risk classifier is only a gate if the UI stops
+        // pre-approving every action. Approval is an explicit operator
+        // decision, surfaced by the checkbox next to the URL bar.
+        require_approval: true,
         allow_private: true, // localhost dev servers + local daemons
-        scrub_pii: false, // the operator is looking at the page they chose
+        scrub_pii: true, // page text is untrusted input to the model
+        network_mode: networkMode,
       }),
     });
     if (!res.ok) {
@@ -276,7 +315,7 @@ export function AgentBrowserPane() {
     setSessionId(body.session_id);
     sessionRef.current = body.session_id;
     return body.session_id;
-  }, []);
+  }, [networkMode]);
 
   const navigate = useCallback(
     async (raw: string) => {
@@ -297,6 +336,7 @@ export function AgentBrowserPane() {
         }
         setInputUrl(url);
         await refreshAx(id);
+        void refreshGaps(id);
         setTimeout(() => refreshAx(id), 1200); // late paint / redirect
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -304,7 +344,7 @@ export function AgentBrowserPane() {
         setBusy("");
       }
     },
-    [ensureSession, refreshAx],
+    [ensureSession, refreshAx, refreshGaps],
   );
 
   const actByRef = useCallback(
@@ -321,7 +361,7 @@ export function AgentBrowserPane() {
             action: pressEnter ? "type" : "click",
             ref,
             text,
-            approve: true,
+            approve: approveActions,
             press_enter: pressEnter,
           }),
         });
@@ -336,10 +376,14 @@ export function AgentBrowserPane() {
         setBusy("");
       }
     },
-    [refreshAx],
+    [refreshAx, approveActions],
   );
 
   const sendInput = useCallback((payload: Record<string, unknown>) => {
+    if (!approveActions) {
+      setError("Enable “Approve actions” before sending pointer input.");
+      return;
+    }
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
@@ -352,7 +396,7 @@ export function AgentBrowserPane() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).catch(() => undefined);
-  }, []);
+  }, [approveActions]);
 
   const saveToMemory = useCallback(async () => {
     const id = sessionRef.current;
@@ -501,6 +545,36 @@ export function AgentBrowserPane() {
               className="flex-1 bg-transparent font-mono text-xs outline-none placeholder:text-muted-foreground/60"
             />
           </div>
+          <label
+            className="flex items-center gap-1.5 text-[10px] text-muted-foreground"
+            title="Egress mode for this session. Offline allows loopback only; Local adds private LAN; Online is explicit internet access."
+          >
+            <span className="sr-only">Network mode</span>
+            <select
+              value={networkMode}
+              onChange={(e) => setNetworkMode(e.target.value as "offline" | "local" | "online")}
+              disabled={Boolean(sessionId)}
+              className="rounded border border-border bg-background px-1.5 py-1 text-[10px] outline-none disabled:opacity-60"
+              aria-label="Network mode"
+            >
+              <option value="offline">Offline</option>
+              <option value="local">Local LAN</option>
+              <option value="online">Online</option>
+            </select>
+          </label>
+          <label
+            className="flex items-center gap-1.5 text-[10px] text-muted-foreground"
+            title="Allow this session to click, type and send pointer input. Risky elements still require the engine's approval path."
+          >
+            <input
+              type="checkbox"
+              checked={approveActions}
+              onChange={(e) => setApproveActions(e.target.checked)}
+              className="h-3 w-3"
+              aria-label="Approve agent actions"
+            />
+            Approve
+          </label>
           <Button
             size="sm"
             onClick={() => void navigate(inputUrl)}
@@ -624,6 +698,36 @@ export function AgentBrowserPane() {
             </span>
             <span className="ml-auto text-[10px] text-muted-foreground">{axNodes.length} refs</span>
           </div>
+
+          {gaps && !gaps.error && (
+            <div className="border-b border-border bg-card/20 px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Security gaps
+                </span>
+                <span className="font-mono text-[11px]">
+                  {gaps.grade ?? "?"} · {gaps.score ?? 0}/100
+                </span>
+              </div>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {Object.entries(gaps.counts ?? {})
+                  .filter(([, count]) => count > 0)
+                  .map(([severity, count]) => (
+                    <span
+                      key={severity}
+                      className="rounded bg-muted px-1.5 py-0.5 text-[9px] uppercase text-muted-foreground"
+                    >
+                      {severity} {count}
+                    </span>
+                  ))}
+              </div>
+              {(gaps.gaps ?? []).slice(0, 3).map((gap) => (
+                <p key={gap.id} className="mt-1 truncate text-[10px] text-muted-foreground" title={gap.title}>
+                  {gap.title}
+                </p>
+              ))}
+            </div>
+          )}
 
           <div className="min-h-0 flex-1 overflow-auto">
             {axNodes.length === 0 ? (

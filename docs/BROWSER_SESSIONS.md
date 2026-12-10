@@ -64,9 +64,12 @@ rather than trimming silently.
 | Rail | Behaviour |
 |---|---|
 | **Domain allowlist** | Sessions fail closed (non-empty list required). Navigations, redirects, *and link clicks* are checked; a disallowed landing page is reverted to `about:blank` and recorded as a violation. |
+| **Engine-origin denylist** | The engine's own HTTP surface (`localhost`/`127.0.0.1`/`::1`/`0.0.0.0`/`host.docker.internal` on the configured port and 8001) is never reachable from a page, an `api` step or a navigation, even when `allow_private=true`. This closes the `/vault/credential/full` oracle. |
+| **Single egress mode** | `offline` (default) allows loopback only; `local` adds RFC1918/ULA private addresses; `online` is explicit public internet. The mode is enforced in navigation, page requests, redirects, WebSockets and `api` steps. Metadata/link-local addresses are blocked in every mode. |
 | **Request-level network policy** | Every page request is intercepted through Playwright routing: subresources, `fetch`/XHR, redirects, API steps, and WebSockets are checked against the same allowlist. Unsafe protocols, disallowed hosts, and private-IP DNS rebinding are aborted. The session info and flow report include a bounded policy report. |
 | **Approval gates** | Sessions can require `approve=true` for input actions; a risk classifier (buy/pay/delete/send/transfer/subscribe/confirm…) **always** requires approval, even when the session doesn't — "Delete account" cannot be clicked by an injected instruction. |
-| **PII scrubbing** | Snapshot text, element names and hrefs pass through the shared `PIIDetector` before an agent sees them (`scrub_pii: false` opts out). |
+| **PII scrubbing** | Snapshot text, element names and hrefs pass through the shared `PIIDetector` before an agent sees them (`scrub_pii: false` opts out). Password, OTP and payment-card values are always masked at the snapshot layer. |
+| **Ref integrity** | Every snapshot clears stale `data-jambu-ref` attributes; immediately before dispatch the session compares the live tag/name with the catalog and returns `stale_ref` if the element moved or changed. |
 | **Receipts** | Every step — including refusals — is appended with `outcome: ok/blocked/reverted`, hash-chained via MeshPay's JS-faithful serializer. The log has a Merkle root and can be signed into a verifiable evidence bundle. |
 | **Resource bounds** | Max sessions, 15-minute TTL, max steps and elements per snapshot. |
 
@@ -87,6 +90,38 @@ receipts: 3 steps | outcomes: ['ok', 'ok', 'blocked']
 session evidence → VALID (exit 0)              ← standalone verifier
 close: 200
 ```
+
+## Native agent entry point
+
+The in-process agent does not have to drive the primitive loop itself. Its
+`browser_task(url, goal, max_steps=8, local=False)` builtin opens a hardened
+session, observes the live page, asks the configured LLM for one action at a
+time, and returns a transcript plus `done`, `max_steps`, `needs_approval` or
+`blocked`. Risky elements stop at `approval_required`; the tool never
+self-approves. The result is quarantined as untrusted data before synthesis,
+using the `browser_task_result` schema (`backend/core/schemas.py`).
+
+## Security-gap report
+
+Every `browser_task` result includes a deterministic `security` block. For a
+session, the report is available at:
+
+```
+GET /browser/sessions/{id}/gaps
+GET /browser/sessions/{id}/snapshot?gaps=true
+```
+
+The report contains missing security headers, cookie-flag problems, unsafe
+forms, mixed content, DOM anti-patterns, credential-like storage keys, and —
+when the session is `offline`/`local` — a bounded same-origin probe list for
+exposed development artifacts (`/.env`, `/.git/config`, Actuator, server-status,
+OpenAPI docs, `package.json`). Findings carry evidence, severity and
+remediation; probes never leave the tested origin and never submit a form.
+
+`probe=true` forces active probes, `probe=false` forces passive-only. The
+report is not a penetration test: it does not exploit a finding, guess
+credentials, or guarantee security. The full policy is in
+[`docs/EGRESS.md`](EGRESS.md).
 
 ## What is not done yet
 

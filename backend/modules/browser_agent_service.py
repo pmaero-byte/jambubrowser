@@ -82,6 +82,7 @@ class BrowserAgentService:
         har: bool = False, video: bool = False,
         artifacts_dir: Optional[str] = None,
         sync_to_greenwich_memory: bool = False,
+        network_mode: Optional[str] = None,
     ) -> BrowserAgentSession:
         self._prune()
         if len(self._sessions) >= self.max_sessions:
@@ -90,6 +91,40 @@ class BrowserAgentService:
                 f"max {self.max_sessions} concurrent sessions — close one first",
             )
         session_id = f"bs-{uuid.uuid4().hex[:10]}"
+
+        # Resolve the egress mode before any browser process or proxy is
+        # created: a looser request must fail before launch, not after.
+        effective_mode = (network_mode or "").strip().lower()
+        if not effective_mode:
+            from backend.core.egress import current_mode
+            effective_mode = current_mode().value
+        try:
+            from backend.core.egress import EgressMode, current_mode
+            rank = {EgressMode.OFFLINE: 0, EgressMode.LOCAL: 1, EgressMode.ONLINE: 2}
+            requested = EgressMode(effective_mode)
+            global_mode = current_mode()
+            if rank[requested] > rank[global_mode]:
+                raise SessionRefused(
+                    "egress_policy",
+                    f"network_mode={requested.value!r} is looser than the "
+                    f"process egress mode {global_mode.value!r}; change "
+                    f"JAMBU_EGRESS_MODE or POST /egress/mode first",
+                )
+        except SessionRefused:
+            raise
+        except Exception:
+            raise SessionRefused(
+                "egress_policy",
+                f"invalid network_mode {effective_mode!r}; "
+                "use offline, local or online",
+            )
+        if effective_mode in ("offline", "local"):
+            # Network reachability, not privacy policy: the local modes need
+            # is_safe_url/NetworkPolicy to admit loopback, while PII scrubbing
+            # keeps its own default (untrusted page text stays scrubbed).
+            network_allow_private = True
+        else:
+            network_allow_private = bool(allow_private)
 
         from backend.modules.browser import (
             BrowserManager,
@@ -127,7 +162,7 @@ class BrowserAgentService:
                 opts["record_video_dir"] = artifacts_dir
 
         privacy = PrivacyLevel[privacy_level.upper()] if privacy_level else PrivacyLevel.ENHANCED
-        if "proxy" not in opts:
+        if "proxy" not in opts and effective_mode == "online":
             try:
                 from backend.modules.proxy_rotator import get_proxy_rotator
                 p = get_proxy_rotator().get_proxy(session_id)
@@ -135,9 +170,14 @@ class BrowserAgentService:
                     opts["proxy"] = p
             except Exception:
                 pass
+        if effective_mode in ("offline", "local"):
+            # A caller-supplied proxy is an outbound path too; offline/local
+            # sessions go direct so the "stays on this machine" claim holds.
+            opts.pop("proxy", None)
         browser_session = await BrowserManager.get_instance().get_session(
             session_id, mode=SessionMode.EPHEMERAL, privacy_level=privacy,
-            context_options=opts or None,
+            context_options=opts or None, egress_mode=effective_mode,
+            reap=False,
         )
         page = await browser_session.get_page()
         if trace:
@@ -147,7 +187,8 @@ class BrowserAgentService:
                     await starter()
                 except Exception:
                     log.warning("failed to start trace for %s", session_id, exc_info=True)
-        policy = NetworkPolicy(allow_domains, allow_private=allow_private)
+        policy = NetworkPolicy(allow_domains, allow_private=network_allow_private,
+                               network_mode=effective_mode)
         adapter = PlaywrightPage(page, network_policy=policy,
                                 artifacts_dir=artifacts_dir)
         try:
@@ -173,7 +214,7 @@ class BrowserAgentService:
         agent = BrowserAgentSession(
             session_id, adapter, allow_domains=allow_domains,
             require_approval=require_approval, scrub_pii=effective_scrub,
-            allow_private=allow_private, artifacts_dir=artifacts_dir,
+            allow_private=network_allow_private, artifacts_dir=artifacts_dir,
         )
         agent.sync_to_greenwich_memory = bool(sync_to_greenwich_memory)
         self._sessions[session_id] = agent
@@ -203,6 +244,7 @@ class BrowserAgentService:
         clock: Optional[dict] = None, throttle: Optional[dict] = None,
         coverage: bool = False, network_idle: bool = False,
         wait_network_idle_ms: int = 15000,
+        network_mode: Optional[str] = None,
     ) -> dict:
         """One-shot: open an ephemeral session, run a flow, close, return report.
 
@@ -232,6 +274,7 @@ class BrowserAgentService:
             privacy_level=privacy_level, allow_private=local,
             storage_state=storage_state, context_options=context_options,
             trace=trace, har=har, video=video, artifacts_dir=artifacts_dir,
+            network_mode=network_mode,
         )
         closed: dict = {}
         try:
@@ -276,6 +319,7 @@ class BrowserAgentService:
         local: bool = False, approve: bool = False, network: Optional[dict] = None,
         stop_on_failure: bool = False, resolve_sources: bool = False,
         trace: bool = False, har: bool = False, video: bool = False,
+        network_mode: Optional[str] = None,
     ) -> dict:
         """Run the same flow across viewports/locales concurrently.
 
@@ -321,6 +365,7 @@ class BrowserAgentService:
                         stop_on_failure=stop_on_failure, network=network,
                         resolve_sources=resolve_sources, context_options=context_options,
                         trace=trace, har=har, video=video,
+                        network_mode=network_mode,
                     )
                 except Exception as exc:
                     return {"variant": name, "ok": False, "error": str(exc)[:300],

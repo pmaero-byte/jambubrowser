@@ -84,6 +84,9 @@ class OpenRequest(ViewportOptions):
     scrub_pii: Optional[bool] = None
     privacy_level: Optional[str] = None
     allow_private: bool = False
+    # Egress mode: "offline" (loopback only), "local" (loopback + private),
+    # or "online" (explicit internet opt-in). None uses JAMBU_EGRESS_MODE.
+    network_mode: Optional[str] = None
     # Greenwich (Improvement 5): auto-ingest scrapes into Memory Bridge.
     sync_to_greenwich_memory: bool = False
     storage_state: Optional[dict] = None
@@ -189,6 +192,7 @@ class TestFlowRequest(ViewportOptions):
     steps: list[dict] = []
     allow_domains: list[str] = []
     local: bool = False
+    network_mode: Optional[str] = None
     approve: bool = False
     stop_on_failure: bool = False
     privacy_level: Optional[str] = None
@@ -267,6 +271,7 @@ class MatrixRequest(BaseModel):
     steps: list[dict] = []
     matrix: Optional[list[dict]] = None
     local: bool = False
+    network_mode: Optional[str] = None
     approve: bool = False
     stop_on_failure: bool = False
     network: Optional[dict] = None
@@ -304,6 +309,7 @@ async def open_session(req: OpenRequest):
             scrub_pii=req.scrub_pii,
             privacy_level=req.privacy_level,
             allow_private=req.allow_private,
+            network_mode=req.network_mode,
             storage_state=req.storage_state,
             context_options=context_options,
             sync_to_greenwich_memory=req.sync_to_greenwich_memory,
@@ -356,7 +362,8 @@ async def navigate(session_id: str, req: NavigateRequest):
 async def snapshot(session_id: str, compact: bool = False, delta: bool = False,
                    query: str = "", roles: Optional[str] = None,
                    fields: Optional[str] = None, match: str = "all",
-                   text: Optional[str] = None, max_tokens: int = 0):
+                   text: Optional[str] = None, max_tokens: int = 0,
+                   gaps: bool = False):
     """Full page state, or a token-budgeted projection of it.
 
     ``compact=true`` runs the state through the observation projector:
@@ -366,6 +373,9 @@ async def snapshot(session_id: str, compact: bool = False, delta: bool = False,
     instead of requiring all of them. ``delta=true`` reports only what moved
     since the previous observation — the cheapest way to ask "did that click do
     anything?" after a mutating step. The default response is unchanged.
+
+    ``gaps=true`` attaches the deterministic security-gap report for the
+    current page; active same-origin probes run only in offline/local mode.
     """
     session = _get(session_id)
     observe: dict = {}
@@ -382,9 +392,25 @@ async def snapshot(session_id: str, compact: bool = False, delta: bool = False,
     if max_tokens:
         observe["max_tokens"] = max_tokens
     try:
-        return await session.snapshot(compact=compact, delta=delta, observe=observe)
+        result = await session.snapshot(compact=compact, delta=delta, observe=observe)
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
+    if gaps:
+        from backend.modules.security_gaps import scan
+        result["security"] = await scan(session)
+    return result
+
+
+@router.get("/{session_id}/gaps")
+async def session_gaps(session_id: str, probe: Optional[bool] = None):
+    """Deterministic security-gap report for the session's current page.
+
+    Passive checks always run. Same-origin GET probes run when ``probe=true``
+    or, with ``probe`` omitted, when the session is in offline/local mode.
+    """
+    session = _get(session_id)
+    from backend.modules.security_gaps import scan
+    return await scan(session, probe=probe)
 
 
 @router.post("/{session_id}/act")
@@ -532,6 +558,7 @@ async def matrix_flow(req: MatrixRequest):
             stop_on_failure=req.stop_on_failure,
             resolve_sources=req.resolve_sources,
             trace=req.trace, har=req.har, video=req.video,
+            network_mode=req.network_mode,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
@@ -551,6 +578,7 @@ async def test_flow(req: TestFlowRequest):
             steps=req.steps or None,
             allow_domains=req.allow_domains,
             local=req.local,
+            network_mode=req.network_mode,
             approve=req.approve,
             stop_on_failure=req.stop_on_failure,
             privacy_level=req.privacy_level,

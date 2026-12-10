@@ -9,6 +9,7 @@ without an MCP server in the loop.
 from __future__ import annotations
 
 import json
+
 from backend.mcp_tools import _shared
 
 
@@ -100,7 +101,8 @@ async def browser_test_flow(url: str, steps: str = "[]", allow_domains: str = ""
                             storage_state: str = "",
                             forbid_evaluate: bool = False,
                             clock: str = "", throttle: str = "",
-                            coverage: bool = False) -> str:
+                            coverage: bool = False,
+                            network_mode: str = "") -> str:
     """
     Test a web app end-to-end in ONE call: opens a browser session, runs a
     declarative step list (navigate / click / type / press / wait / assert_*),
@@ -141,6 +143,9 @@ async def browser_test_flow(url: str, steps: str = "[]", allow_domains: str = ""
         throttle: Optional JSON network shaping (Chromium/CDP), e.g.
             {"offline":true} or {"download_kbps":400,"latency_ms":300}
         coverage: Capture JS coverage and summarise used bytes per script
+        network_mode: "" uses the engine default (offline); "offline" allows
+            loopback only, "local" adds private LAN, "online" is explicit
+            internet access
     """
     import json as _json
 
@@ -165,6 +170,7 @@ async def browser_test_flow(url: str, steps: str = "[]", allow_domains: str = ""
         "forbid_evaluate": forbid_evaluate,
         "clock": _load(clock, None), "throttle": _load(throttle, None),
         "coverage": coverage,
+        **({"network_mode": network_mode.strip().lower()} if network_mode else {}),
     }, timeout=300.0)
     if "error" in result:
         return f"Test flow failed: {result['error']}"

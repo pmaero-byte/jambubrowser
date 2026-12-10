@@ -4,7 +4,10 @@ services:
     build: .
     container_name: jambu-engine
     ports:
-      - "8001:8001"
+      # Bind to loopback only. The engine is an admin surface (credential
+      # reveal, tool execution, browser sessions); publishing it on 0.0.0.0
+      # made every unauthenticated local route remotely reachable.
+      - "127.0.0.1:8001:8001"
     environment:
       - JAMBU_LLM_PROVIDER=ollama
       - SEARXNG_URL=http://searxng:8080/search

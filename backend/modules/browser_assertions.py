@@ -17,6 +17,7 @@ XPath probes, ``evaluate_assert`` for page/API state) and keep the
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Optional
 
@@ -718,8 +719,15 @@ async def assert_api_response(session, kind: str, step: dict, value: str) -> tup
             return ok, (f"json {path or '<root>'} present" if ok
                         else f"json {path or '<root>'} missing")
         ok = str(got) == str(expected)
-        return ok, (f"json {path or '<root>'}: {got!r}"
-                    + ("" if ok else f" != {expected!r}"))
+        if ok:
+            return True, f"json {path or '<root>'}: matched"
+        # Never echo the observed value: an API step can read local service
+        # responses, and an assertion message is fed straight back to the
+        # model. A fingerprint keeps the failure debuggable without turning
+        # the assertion into a secret oracle.
+        fingerprint = hashlib.sha256(str(got).encode("utf-8")).hexdigest()[:12]
+        return False, (f"json {path or '<root>'}: value did not match "
+                       f"(observed sha256:{fingerprint})")
 
     if kind in ("schema", "api_schema"):
         if session._last_api is None:

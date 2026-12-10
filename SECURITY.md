@@ -1,8 +1,12 @@
 # Security Model
 
-Jambubrowser v3.3.0 ships a defense-in-depth security model designed
+Jambubrowser v3.4.0 ships a defense-in-depth security model designed
 for a localhost autonomous research agent. This document covers the
 threat model, the mitigations, and how to verify them.
+
+The browser-specific controls added in November 2026 (engine-origin denylist,
+ref identity validation, credential-reveal gate, secret masking) are
+described in **Browser-session controls** below.
 
 ## Threat Model
 
@@ -14,7 +18,7 @@ messages, and the response payloads themselves.
 | Threat | Example | Mitigation |
 |---|---|---|
 | SSRF via user-supplied URLs | `scrape_url("http://169.254.169.254/...")` | `is_safe_url()` blocks private IPs, localhost, link-local |
-| DNS rebinding | Public hostname resolves to private IP | Same as SSRF — IP is checked at validation time |
+| DNS rebinding | Public hostname resolves to private IP | Route-level `is_safe_url()` checks literal IPs; the browser request policy resolves hostnames and rejects non-public addresses. Resolve-then-connect still has a TOCTOU window, so this is mitigation, not a proof. |
 | Host header injection | `Host: evil.com` from upstream proxy | `TrustedHostMiddleware` rejects unknown hosts |
 | Body-size DoS | POST 100 MB JSON to `/research` | `BodySizeLimitMiddleware` (2 MB cap) |
 | Slow request DoS | Long-running endpoint holds connection | `RequestTimeoutMiddleware` (30 s default) |
@@ -71,8 +75,28 @@ Blocked ranges:
 - `::1/128`, `fc00::/7`, `fe80::/10` (IPv6 equivalents)
 
 Hosts in `{localhost, 127.0.0.1, 0.0.0.0}` are also blocked by
-default. The dev environment uses `allow_private=True` so
-`http://localhost:8001` works from the same machine.
+default. A local dev server can opt in with `allow_private=True`, but the
+engine's own origin remains denied for browser sessions (next section).
+
+## Browser-session controls
+
+These controls apply to agent-driven browser sessions, not to ordinary
+outbound HTTP from the engine.
+
+| Control | Behaviour |
+|---|---|
+| **Engine-origin denylist** | `is_engine_url()` treats loopback spellings, the configured `JAMBU_ENGINE_URL`/`JAMBU_MCP_PUBLIC_URL` host and port, and DNS aliases that resolve to loopback on an engine port as a hard deny. Enforced in navigation, per-request routing, and `api` steps. |
+| **Single egress mode** | `offline` (default) allows loopback only; `local` adds RFC1918/ULA; `online` is explicit public internet. Enforced in browser routing, navigation, redirects, WebSockets, `api` steps and engine HTTP clients. Metadata/link-local addresses are blocked in every mode. Application-layer, not a kernel firewall. |
+| **Security-gap report** | Deterministic checks for missing headers, cookie flags, unsafe forms, mixed content, DOM anti-patterns, storage keys and a bounded same-origin exposure list. Non-exploiting; a clean report is not a guarantee. |
+| **Ref identity** | The snapshot clears stale `data-jambu-ref` attributes. Before dispatch, the live tag and accessible name are compared with the catalog; a moved or changed element fails `stale_ref` instead of receiving the action. |
+| **Approval gate** | Risky element names (`buy`, `pay`, `delete`, `send`, …) require explicit `approve=true`. A session can require approval for all input actions. |
+| **Credential reveal** | `/vault/credential/full` returns 403 unless `JAMBU_VAULT_REVEAL_TOKEN` is configured and presented in `X-Jambu-Vault-Token`, or `JAMBU_ALLOW_CREDENTIAL_REVEAL=1` is set. |
+| **Secret masking** | `type=password`, `autocomplete=one-time-code` and `cc-*` values are omitted from snapshots; typed values are redacted from receipts. |
+| **Receipts** | Every recorded step carries a SHA-256 chain link; sessions expose a Merkle root and can sign an Ed25519 evidence bundle. Coverage gaps are documented in the readiness report. |
+
+The working assumption is that page content may be adversarial. These
+controls limit what a hijacked model can reach; they do not make prompt
+injection impossible, and the project does not claim that.
 
 ## WebSocket Hardening
 

@@ -13,20 +13,18 @@ Security Features:
 - Zero-knowledge session management
 """
 
-import asyncio
+import base64
+import hashlib
 import json
 import logging
 import os
-import time
-import base64
-import hashlib
 import secrets
-from typing import Optional, List, Dict, Literal
-from pathlib import Path
-from threading import Lock
+import time
 from enum import Enum
+from threading import Lock
+from typing import Dict, List, Optional
 
-from backend.core.database import get_db, get_db_cursor
+from backend.core.database import get_db_cursor
 from backend.modules.fingerprint_rotator import get_rotator
 
 log = logging.getLogger("jambu.browser")
@@ -187,12 +185,14 @@ class BrowserSession:
         mode: SessionMode = SessionMode.EPHEMERAL,
         privacy_level: PrivacyLevel = PrivacyLevel.ENHANCED,
         context_options: Optional[dict] = None,
+        egress_mode: str = "online",
     ):
         self.session_id = session_id
         self.name = name
         # An explicitly supplied proxy always wins; otherwise we consult the
         # dynamic VPN manager at launch time (see _resolve_proxy()).
         self.proxy = proxy
+        self.egress_mode = (egress_mode or "online").lower()
         self.mode = mode
         self.privacy_level = privacy_level
         # Caller-supplied Playwright context options (storage_state, HAR/video
@@ -234,6 +234,10 @@ class BrowserSession:
         """
         if self.mode == SessionMode.TOR_ISOLATED:
             return self.proxy or "socks5://127.0.0.1:9050"
+        if self.egress_mode in ("offline", "local"):
+            # A local test must not be routed through a remote proxy or VPN:
+            # the egress policy promises the request stays on this machine.
+            return None
         if self.proxy:
             return self.proxy
         try:
@@ -680,11 +684,17 @@ class BrowserManager:
         mode: SessionMode = SessionMode.EPHEMERAL,
         privacy_level: PrivacyLevel = PrivacyLevel.ENHANCED,
         context_options: Optional[dict] = None,
+        egress_mode: str = "online",
+        reap: bool = True,
     ) -> BrowserSession:
-        """Get or create a browser session with specified privacy mode."""
-        # Active process reaper: reap idle sessions (default 5 min TTL) before
-        # enforcing the cap so zombies never accumulate.
-        await self.reap_idle()
+        """Get or create a browser session with specified privacy mode.
+
+        ``reap=False`` is used by the agent service, which owns its own idle
+        clock and in-flight state. The manager's reaper uses a different clock
+        and used to close an actively used agent session after five minutes.
+        """
+        if reap:
+            await self.reap_idle()
         # Enforce session limits
         if len(self._sessions) >= self._session_limits["max_concurrent"]:
             # Cleanup oldest ephemeral session
@@ -697,6 +707,7 @@ class BrowserManager:
                 mode=mode,
                 privacy_level=privacy_level,
                 context_options=context_options,
+                egress_mode=egress_mode,
             )
             await session.start()
             self._sessions[session_id] = session

@@ -1065,6 +1065,22 @@ class PlaywrightPage:
     def _ref_selector(ref: str) -> str:
         return f'[data-jambu-ref="{ref}"]'
 
+    async def describe_ref(self, ref: str) -> Optional[dict]:
+        """Return the live identity of a ref for stale/forged-ref detection.
+
+        The catalog is a snapshot; the DOM is not. Immediately before an
+        action, the session compares this live identity with the catalog row
+        and refuses the action if they differ. A page that moves a ref onto a
+        different element (or a later snapshot that reuses the same positional
+        ref) therefore fails closed instead of clicking the wrong thing.
+        """
+        frame = self._target_frame(ref)
+        try:
+            return await frame.evaluate(DESCRIBE_REF_JS, ref)
+        except Exception:
+            log.debug("describe_ref failed for %s", ref, exc_info=True)
+            return None
+
     def _target_frame(self, ref: str):
         """The frame that owns ``ref`` in the last snapshot (main frame default)."""
         index = self._ref_frames.get(ref, 0)
@@ -1763,21 +1779,42 @@ SNAPSHOT_JS = """
   let truncated = false;
   const interactive = (el) => TAGS.has(el.tagName)
     || ROLES.has((el.getAttribute('role') || '').toLowerCase());
+  // Refs are positional and issued once per snapshot. Clearing every
+  // previous ref before issuing new ones is what makes a stale ref fail
+  // instead of silently resolving to whatever now sits in that position.
+  const clear = (root) => {
+    let stale;
+    try { stale = root.querySelectorAll('[data-jambu-ref]'); } catch (e) { return; }
+    for (const el of stale) el.removeAttribute('data-jambu-ref');
+    let all;
+    try { all = root.querySelectorAll('*'); } catch (e) { return; }
+    for (const el of all) { if (el.shadowRoot) clear(el.shadowRoot); }
+  };
   const collect = (el, shadow) => {
     const ref = `@e${++i}`;
     el.setAttribute('data-jambu-ref', ref);
-    const name = (el.innerText || el.value || el.getAttribute('aria-label')
-                  || el.getAttribute('placeholder') || el.getAttribute('title')
-                  || '').trim().slice(0, 120);
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+    // Password, OTP and payment-card fields must never put their value (or a
+    // value-derived accessible name) into an observation. The label is the
+    // only safe name source for them.
+    const secret = type === 'password'
+      || autocomplete.indexOf('one-time-code') !== -1
+      || autocomplete.indexOf('cc-') === 0;
+    const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder')
+                   || el.getAttribute('title') || '').trim().slice(0, 120);
+    const name = secret
+      ? label
+      : (el.innerText || el.value || label || '').trim().slice(0, 120);
     const rect = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
     const visible = rect.width > 0 && rect.height > 0
                     && style.visibility !== 'hidden' && style.display !== 'none';
     out.elements.push({
       ref, tag: el.tagName.toLowerCase(),
-      role: el.getAttribute('role') || '', type: el.getAttribute('type') || '',
+      role: el.getAttribute('role') || '', type,
       name, href: el.href || '',
-      value: (typeof el.value === 'string' ? el.value.slice(0, 200) : ''),
+      value: secret ? '' : (typeof el.value === 'string' ? el.value.slice(0, 200) : ''),
       visible, disabled: !!el.disabled, checked: !!el.checked,
       shadow: !!shadow,
     });
@@ -1795,6 +1832,7 @@ SNAPSHOT_JS = """
     }
     return false;
   };
+  clear(document);
   walk(document, false);
   out.truncated = truncated;
   out.text = (document.body ? document.body.innerText : '').slice(0, %d);
@@ -1802,6 +1840,37 @@ SNAPSHOT_JS = """
 }
 """ % (MAX_ELEMENTS, MAX_TEXT_CHARS)
 
+DESCRIBE_REF_JS = """
+(ref) => {
+  const find = (root) => {
+    let hit = null;
+    try { hit = root.querySelector('[data-jambu-ref="' + ref + '"]'); } catch (e) { return null; }
+    if (hit) return hit;
+    let all;
+    try { all = root.querySelectorAll('*'); } catch (e) { return null; }
+    for (const el of all) {
+      if (el.shadowRoot) {
+        const nested = find(el.shadowRoot);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+  const el = find(document);
+  if (!el) return null;
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+  const secret = type === 'password'
+    || autocomplete.indexOf('one-time-code') !== -1
+    || autocomplete.indexOf('cc-') === 0;
+  const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder')
+                 || el.getAttribute('title') || '').trim().slice(0, 120);
+  const name = secret
+    ? label
+    : (el.innerText || el.value || label || '').trim().slice(0, 120);
+  return {tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '', name};
+}
+"""
 
 def _merged_length(intervals: list) -> int:
     """Total length of the union of (start, end) byte ranges."""

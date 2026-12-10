@@ -11,7 +11,8 @@ from __future__ import annotations
 from backend.mcp_tools import _shared
 
 
-async def browser_session_open(allow_domains: str, require_approval: bool = True) -> str:
+async def browser_session_open(allow_domains: str, require_approval: bool = True,
+                               network_mode: str = "") -> str:
     """
     Open an isolated browser session for agent-driven work, restricted to a
     domain allowlist. Navigations outside it are refused; irreversible-looking
@@ -20,13 +21,20 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
     Args:
         allow_domains: Comma-separated domains the session may visit (subdomains allowed)
         require_approval: Require approve=true for input actions inside the allowlist
+        network_mode: "" uses the engine default (offline); "offline" allows
+            loopback only, "local" adds private LAN, "online" is explicit
+            internet access. Use "offline" to test a local web app with no
+            outbound network.
     """
     domains = [d.strip() for d in (allow_domains or "").split(",") if d.strip()]
     if not domains:
         return "allow_domains must be a non-empty comma-separated list (sessions fail closed)."
-    result = await _shared.call_engine("POST", "/browser/sessions", {
+    payload = {
         "allow_domains": domains, "require_approval": require_approval,
-    }, timeout=60.0)
+    }
+    if network_mode:
+        payload["network_mode"] = network_mode.strip().lower()
+    result = await _shared.call_engine("POST", "/browser/sessions", payload, timeout=60.0)
     if "error" in result:
         return f"Session open failed: {result['error']}"
     return (
@@ -85,13 +93,55 @@ def _render_compact(view: dict) -> str:
         footer.append(view["hint"])
     if footer:
         lines.append("\n(" + " — ".join(footer) + ")")
+    security = view.get("security")
+    if isinstance(security, dict) and not security.get("error"):
+        counts = security.get("counts") or {}
+        lines.append(
+            f"\nSecurity gaps: {security.get('grade', '?')} "
+            f"({security.get('score', 0)}/100) — "
+            + ", ".join(f"{k}:{v}" for k, v in counts.items() if v)
+        )
+        for gap in (security.get("gaps") or [])[:5]:
+            lines.append(f"- [{gap.get('severity')}] {gap.get('title')}")
     lines.append(f"\n~{view.get('tokens_estimate', 0)} tokens")
+    return "\n".join(lines)
+
+
+def _render_full(result: dict) -> str:
+    """Render the full catalog plus the optional security report.
+
+    The full path is deliberately separate from ``_render_compact``: the
+    compact renderer expects ``columns``/``rows`` and a dictionary-shaped
+    ``text`` projection, while the full engine response has ``elements`` and
+    a string ``text``. Asking for ``gaps=true`` without ``compact`` used to
+    route to the compact renderer, which either raised on the string or
+    dropped the catalog.
+    """
+    lines = [f"# {result.get('title', '')} — {result.get('url', '')}\n"]
+    for e in (result.get("elements") or [])[:25]:
+        risk = f" ⚠{e['risk']}" if e.get("risk") else ""
+        lines.append(f"- `{e['ref']}` {e.get('tag')} {e.get('name', '')[:60]}{risk}")
+    if result.get("count", 0) > 25:
+        lines.append(f"… and {result['count'] - 25} more")
+    if result.get("text"):
+        lines.append(f"\nPage text (scrubbed):\n{result['text'][:600]}")
+    security = result.get("security")
+    if isinstance(security, dict) and not security.get("error"):
+        counts = security.get("counts") or {}
+        lines.append(
+            f"\nSecurity gaps: {security.get('grade', '?')} "
+            f"({security.get('score', 0)}/100) — "
+            + ", ".join(f"{k}:{v}" for k, v in counts.items() if v)
+        )
+        for gap in (security.get("gaps") or [])[:5]:
+            lines.append(f"- [{gap.get('severity')}] {gap.get('title')}")
     return "\n".join(lines)
 
 
 async def browser_session_snapshot(session_id: str, compact: bool = False,
                                    delta: bool = False, query: str = "",
-                                   roles: str = "", max_tokens: int = 0) -> str:
+                                   roles: str = "", max_tokens: int = 0,
+                                   gaps: bool = False) -> str:
     """
     Perception step: accessibility-style snapshot with a typed element
     catalog (refs @e1…). Act on refs, never on selector guesses.
@@ -112,9 +162,11 @@ async def browser_session_snapshot(session_id: str, compact: bool = False,
         query: Only elements matching these words (compact mode)
         roles: Comma-separated role/tag allowlist, e.g. "button,input" (compact mode)
         max_tokens: Shrink the compact view until it fits this budget
+        gaps: Attach the deterministic security-gap report for the current page
     """
+    use_compact = compact or delta
     params: dict = {}
-    if compact or delta:
+    if use_compact:
         params = {"compact": compact, "delta": delta}
         if query:
             params["query"] = query
@@ -122,23 +174,17 @@ async def browser_session_snapshot(session_id: str, compact: bool = False,
             params["roles"] = roles
         if max_tokens:
             params["max_tokens"] = max_tokens
+    if gaps:
+        params["gaps"] = "true"
     result = await _shared.call_engine(
         "GET", f"/browser/sessions/{session_id}/snapshot", json_data=params or None,
         timeout=60.0,
     )
     if "error" in result:
         return f"Snapshot failed: {result['error']}"
-    if params:
+    if use_compact:
         return _render_compact(result)
-    lines = [f"# {result.get('title', '')} — {result.get('url', '')}\n"]
-    for e in (result.get("elements") or [])[:25]:
-        risk = f" ⚠{e['risk']}" if e.get("risk") else ""
-        lines.append(f"- `{e['ref']}` {e.get('tag')} {e.get('name', '')[:60]}{risk}")
-    if result.get("count", 0) > 25:
-        lines.append(f"… and {result['count'] - 25} more")
-    if result.get("text"):
-        lines.append(f"\nPage text (scrubbed):\n{result['text'][:600]}")
-    return "\n".join(lines)
+    return _render_full(result)
 
 
 async def browser_session_act(session_id: str, action: str, ref: str,

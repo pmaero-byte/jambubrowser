@@ -565,7 +565,15 @@ pub async fn vault_get_credential(
 ) -> Result<Option<serde_json::Value>, String> {
     let backend = state.backend_url.clone();
     let endpoint = format!("{backend}/vault/credential/full?url={}", urlencode(&url));
-    match reqwest::get(&endpoint).await {
+    let token = std::env::var("JAMBU_VAULT_REVEAL_TOKEN").ok();
+    let client = reqwest::Client::new();
+    let mut request = client.get(&endpoint);
+    if let Some(token) = token.as_deref() {
+        if !token.is_empty() {
+            request = request.header("X-Jambu-Vault-Token", token);
+        }
+    }
+    match request.send().await {
         Ok(resp) if resp.status().is_success() => {
             let cred: serde_json::Value = resp
                 .json()
@@ -574,6 +582,9 @@ pub async fn vault_get_credential(
             Ok(Some(cred))
         }
         Ok(resp) if resp.status().as_u16() == 404 => Ok(None),
+        Ok(resp) if resp.status().as_u16() == 403 => Err(
+            "vault credential reveal is disabled; set JAMBU_VAULT_REVEAL_TOKEN".to_string(),
+        ),
         Ok(resp) => Err(format!("vault http {}", resp.status())),
         Err(e) => Err(format!("vault unreachable: {e}")),
     }

@@ -59,6 +59,11 @@ async def call_engine(
                     json=json_data or {},
                     timeout=timeout,
                 )
+            elif method == "DELETE":
+                resp = await client.delete(
+                    f"{ENGINE_URL}{path}",
+                    timeout=timeout,
+                )
             else:
                 return {"error": f"Unsupported method: {method}"}
 

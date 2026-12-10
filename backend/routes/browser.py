@@ -1,19 +1,19 @@
 """Browser automation, vision, forms, computer control, and login endpoints."""
+import base64
 import json
 import logging
 import os
 import subprocess
-import base64
-import platform
 
 log = logging.getLogger("jambu.browser")
+
+from typing import List, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, validator
-from typing import Optional, List
 
-from backend.core.audit import get_audit_logger, ActionCategory
+from backend.core.audit import ActionCategory, get_audit_logger
 from backend.core.privacy import sanitize_content_for_storage
 from backend.core.security import is_safe_url
 from backend.core.vault import get_vault
@@ -135,7 +135,7 @@ async def browser_privacy_summary():
 @router.post("/privacy/mode")
 async def set_privacy_mode(req: PrivacyModeRequest):
     """Set privacy mode: standard, enhanced, maximum, or local_only."""
-    from backend.core.privacy import get_privacy_manager, PrivacyMode
+    from backend.core.privacy import PrivacyMode, get_privacy_manager
     privacy_mgr = get_privacy_manager()
     try:
         mode = PrivacyMode(req.mode.lower())
@@ -368,7 +368,7 @@ async def vision_grounding(req: VisionGroundRequest):
             f"Page snippet: {page_text[:3000]}"
         )
 
-        async with httpx.AsyncClient() as cl:
+        async with make_async_client() as cl:
             ai_resp = await cl.post(
                 f"{base_url.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {LATEST_LLM_CONFIG.get('apiKey', '')}"},
@@ -472,8 +472,8 @@ async def generate_fill_script(req: FormDetectRequest):
 async def computer_capture(region: str = "full"):
     """Capture the current screen (macOS only)."""
     try:
-        import Quartz
         import CoreGraphics
+        import Quartz
 
         display_id = Quartz.CGMainDisplayID()
         image = CoreGraphics.CGDisplayCreateImage(display_id)
@@ -488,8 +488,8 @@ async def computer_capture(region: str = "full"):
         return {"success": True, "image": b64, "format": "png"}
     except ImportError:
         # Fallback: use screencapture CLI
-        import tempfile
         import os
+        import tempfile
         tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
         tmp_path = tmp.name
         tmp.close()

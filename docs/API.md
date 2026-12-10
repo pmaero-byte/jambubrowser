@@ -290,6 +290,46 @@ Autonomous login using the Credential Vault.
 
 ---
 
+## Browser sessions, egress and gaps
+
+The hardened session API is documented in
+[`BROWSER_SESSIONS.md`](BROWSER_SESSIONS.md); the egress modes and the
+security-gap report are documented in [`EGRESS.md`](EGRESS.md).
+
+### POST /browser/sessions
+
+Open a session. `network_mode` is `offline` (loopback only), `local`
+(loopback + private LAN), or `online` (explicit internet). Omitted uses
+`JAMBU_EGRESS_MODE` (default `offline`).
+
+```json
+{
+  "allow_domains": ["127.0.0.1"],
+  "network_mode": "offline",
+  "require_approval": true,
+  "scrub_pii": true
+}
+```
+
+### GET /browser/sessions/{id}/gaps
+
+Deterministic security-gap report for the current page. Passive checks always
+run; `?probe=true` adds the bounded same-origin exposure probes.
+
+### GET /egress
+
+Current process egress mode and flags.
+
+### POST /egress/mode
+
+```json
+{"mode": "offline"}
+```
+
+Switch the process-wide mode. Browser sessions may be stricter, never looser.
+
+---
+
 ## Web extract (zero-LLM, for cloud models)
 
 Deterministic page → context extraction with **no model call**

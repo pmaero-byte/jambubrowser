@@ -20,11 +20,14 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import json
+import logging
 import re
 import socket
 from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import urlparse
+
+log = logging.getLogger("jambu.browser_debug")
 
 _ALLOWED_REQUEST_SCHEMES = {"http", "https", "ws", "wss"}
 _BROWSER_INTERNAL_SCHEMES = {"about", "data", "blob"}
@@ -72,9 +75,23 @@ class NetworkPolicy:
     """
 
     def __init__(self, allow_domains: list[str], *, allow_private: bool = False,
-                 resolver=None, max_events: int = 100):
+                 resolver=None, max_events: int = 100,
+                 network_mode: Optional[str] = None):
         self.allow_domains = [str(d).strip().lower() for d in allow_domains if str(d).strip()]
         self.allow_private = bool(allow_private)
+        if network_mode is None:
+            try:
+                from backend.core.egress import current_mode
+                network_mode = current_mode().value
+            except Exception:
+                network_mode = "offline"
+        self.network_mode = str(network_mode)
+        # In offline/local mode the egress policy is the authority on which
+        # private destinations are allowed. The legacy private-address gate
+        # must not second-guess it, or a localhost dev server would be blocked
+        # by the very mode that exists to permit it.
+        if self.network_mode in ("offline", "local"):
+            self.allow_private = True
         self._resolver = resolver or self._default_resolver
         self.max_events = max_events
         self.seen: list[dict] = []
@@ -118,6 +135,38 @@ class NetworkPolicy:
                                        detail="URL is empty or exceeds 8192 characters")
             self._record(decision, method, kind)
             return decision
+        try:
+            from backend.core.security import is_engine_url
+            if is_engine_url(raw):
+                decision = NetworkDecision(
+                    False, "engine_origin", scheme=scheme, host=host,
+                    detail="the engine's own HTTP surface is never reachable from a page",
+                )
+                self._record(decision, method, kind)
+                return decision
+        except Exception:
+            log.warning("engine-origin policy check errored; continuing", exc_info=True)
+        if scheme not in _BROWSER_INTERNAL_SCHEMES and scheme != "file":
+            try:
+                from backend.core.egress import EgressPolicy
+                port = int(parsed.port) if parsed.port else (
+                    443 if scheme == "https" else 80
+                )
+                egress = EgressPolicy(self.network_mode).check_host(
+                    host, port, allow_private=False,
+                )
+                if not egress.allowed:
+                    decision = NetworkDecision(
+                        False, f"egress_{egress.reason}", scheme=scheme, host=host,
+                        detail=(
+                            f"destination is outside egress mode "
+                            f"{egress.mode!r} ({egress.reason})"
+                        ),
+                    )
+                    self._record(decision, method, kind)
+                    return decision
+            except Exception:
+                log.warning("egress policy check errored; continuing", exc_info=True)
         if scheme in _BROWSER_INTERNAL_SCHEMES and not host:
             decision = NetworkDecision(True, "browser_internal", scheme=scheme, host=host)
             self._record(decision, method, kind)
@@ -196,6 +245,7 @@ class NetworkPolicy:
             "enforced": self._routing_installed,
             "allow_domains": list(self.allow_domains),
             "allow_private": self.allow_private,
+            "network_mode": self.network_mode,
             "allowed_protocols": sorted(_ALLOWED_REQUEST_SCHEMES),
             "browser_internal_protocols": sorted(_BROWSER_INTERNAL_SCHEMES),
             "websocket_supported": self._websocket_supported,
@@ -585,21 +635,52 @@ def compact_observation(
                      if k not in ("tokens_estimate", "truncated", "omitted", "hint")}
             return max(1, len(json.dumps(probe, separators=(",", ":"), default=str)) // 4)
 
-        while size() > max_tokens:
+        # Halving a one-row list does not shrink it, and fixed overhead
+        # (URL/title/columns) may already exceed the budget. Bound the loop,
+        # drop the last row when it cannot shrink, and record what was cut.
+        for _ in range(12):
+            if size() <= max_tokens:
+                break
             if view.get("rows"):
-                view["rows"] = view["rows"][:max(1, len(view["rows"]) // 2)]
-                view["shown"] = len(view["rows"])
+                rows = view["rows"]
+                if len(rows) <= 1:
+                    view["rows"] = []
+                    view["shown"] = 0
+                    omitted.append("rows")
+                else:
+                    view["rows"] = rows[: max(1, len(rows) // 2)]
+                    view["shown"] = len(view["rows"])
             elif view.get("delta", {}).get("changed"):
-                view["delta"]["changed"] = view["delta"]["changed"][:1]
-                view["shown"] = 1 + len(view["delta"]["added"])
+                changed = view["delta"]["changed"]
+                if len(changed) <= 1:
+                    view["delta"]["changed"] = []
+                    view["shown"] = len(view["delta"].get("added") or [])
+                    omitted.append("delta")
+                else:
+                    view["delta"]["changed"] = changed[: max(1, len(changed) // 2)]
+                    view["shown"] = len(view["delta"]["changed"]) + len(
+                        view["delta"].get("added") or []
+                    )
             elif view.get("delta", {}).get("added"):
-                view["delta"]["added"] = view["delta"]["added"][:1]
-                view["shown"] = 1
+                added = view["delta"]["added"]
+                if len(added) <= 1:
+                    view["delta"]["added"] = []
+                    view["shown"] = 0
+                    omitted.append("delta")
+                else:
+                    view["delta"]["added"] = added[: max(1, len(added) // 2)]
+                    view["shown"] = len(view["delta"]["added"])
             elif view.get("text"):
                 view.pop("text", None)
                 omitted.append("text")
             else:
                 break
+        else:
+            # The fixed wrapper itself exceeds the requested budget. Say so
+            # rather than spinning or silently pretending the view fits.
+            omitted.append("budget")
+        if max_tokens and size() > max_tokens and "budget" not in omitted:
+            omitted.append("budget")
         if "text" in view and view["text"].get("truncated"):
             omitted.append("text truncated")
         if "delta" not in view and view.get("matched", 0) > view.get("shown", 0):

@@ -1,18 +1,18 @@
 """
 Encrypted Credential Vault
 =========================
-AES-256-GCM encrypted local credential storage with hardware-backed
-key derivation. Uses PBKDF2 with high iteration count and per-credential
-nonce for maximum security.
+Fernet (AES-128-CBC + HMAC-SHA256) encrypted local credential storage with
+PBKDF2-HMAC-SHA256 key derivation. Each record carries its own nonce inside
+the Fernet token, so tampering is detected.
 
 Security Features:
-- AES-256-GCM encryption (authenticated encryption)
+- Fernet authenticated encryption (AES-128-CBC + HMAC-SHA256)
 - PBKDF2-HMAC-SHA256 key derivation (480,000 iterations)
-- Per-credential unique nonce
+- Per-credential token (nonce included by Fernet)
 - Memory-only password handling (no disk persistence)
 - Auto-lock after inactivity
 - Secure key erasure on lock
-- Hardware-bound key derivation (machine-specific salt)
+- Optional machine-specific salt for a password-derived key
 """
 
 import logging
@@ -142,11 +142,10 @@ class SecureBuffer:
 
 class CredentialVault:
     """
-    Encrypted credential storage with AES-256-GCM encryption.
+    Encrypted credential storage using Fernet (AES-128-CBC + HMAC-SHA256).
     Thread-safe singleton with auto-lock and secure memory handling.
 
     Security Features:
-    - Per-credential unique nonce
     - Authenticated encryption (tamper-evident)
     - Auto-lock after inactivity
     - Memory-only password handling

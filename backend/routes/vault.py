@@ -1,12 +1,39 @@
 """Credential vault endpoints."""
 import os
+import secrets
+from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
+from pydantic import BaseModel
 
 from backend.core.security import is_safe_url
 from backend.core.vault import get_vault
 
 router = APIRouter(tags=["vault"])
+
+# Decrypted-password reveal is a local admin operation, not a browsing
+# primitive. It is disabled unless the operator opts in: either a reveal
+# token is configured (and must be presented) or the explicit allow flag is
+# set for a trusted single-user desktop install.
+_REVEAL_TOKEN_ENV = "JAMBU_VAULT_REVEAL_TOKEN"
+_REVEAL_ALLOW_ENV = "JAMBU_ALLOW_CREDENTIAL_REVEAL"
+
+
+def _reveal_allowed(provided_token: Optional[str]) -> None:
+    configured = (os.environ.get(_REVEAL_TOKEN_ENV) or "").strip()
+    if configured:
+        if not provided_token or not secrets.compare_digest(provided_token, configured):
+            raise HTTPException(status_code=403, detail="Credential reveal token required")
+        return
+    allowed = (os.environ.get(_REVEAL_ALLOW_ENV) or "").strip().lower()
+    if allowed not in ("1", "true", "yes", "on"):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Credential reveal is disabled. Set JAMBU_VAULT_REVEAL_TOKEN "
+                "(and send X-Jambu-Vault-Token) to enable it for a trusted client."
+            ),
+        )
 
 
 def _ensure_vault_unlocked(vault) -> None:
@@ -37,16 +64,25 @@ async def get_vault_credential(url: str):
 
 
 @router.get("/vault/credential/full")
-async def get_vault_credential_full(url: str):
+async def get_vault_credential_full(
+    url: str,
+    x_jambu_vault_token: Optional[str] = Header(default=None),
+):
     """Find the best matching credential for a URL and return the decrypted
     password. Separate endpoint from /vault/credential so callers that
     only need a "is there a saved login" check don't have to be exposed
     to the secret. The Tauri autofill button is the only known caller.
 
+    Disabled by default. A trusted caller must either configure
+    ``JAMBU_VAULT_REVEAL_TOKEN`` and send it in ``X-Jambu-Vault-Token``, or
+    explicitly set ``JAMBU_ALLOW_CREDENTIAL_REVEAL=1`` for a single-user
+    desktop install.
+
     Returns 404 if the vault is locked, has no match, or the URL is
     rejected by the safety filter. We deliberately don't distinguish
     those cases in the response body to avoid leaking the vault state
     to a misbehaving caller."""
+    _reveal_allowed(x_jambu_vault_token)
     if not is_safe_url(url):
         raise HTTPException(status_code=400, detail="Invalid or blocked URL")
     vault = get_vault()
@@ -63,9 +99,6 @@ async def get_vault_credential_full(url: str):
         "password": cred["password"],
         "url_pattern": cred.get("url_pattern") or "",
     }
-
-
-from pydantic import BaseModel
 
 
 class VaultUnlockRequest(BaseModel):

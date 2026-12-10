@@ -217,7 +217,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_open(allow_domains: str, require_approval: bool = True)
+browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '')
 ```
 
 **Description**
@@ -229,6 +229,10 @@ actions need ``approve=true``; PII is scrubbed from snapshots.
 Args:
     allow_domains: Comma-separated domains the session may visit (subdomains allowed)
     require_approval: Require approve=true for input actions inside the allowlist
+    network_mode: "" uses the engine default (offline); "offline" allows
+        loopback only, "local" adds private LAN, "online" is explicit
+        internet access. Use "offline" to test a local web app with no
+        outbound network.
 
 ### `browser_session_receipts`
 
@@ -273,7 +277,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_snapshot(session_id: str, compact: bool = False, delta: bool = False, query: str = '', roles: str = '', max_tokens: int = 0)
+browser_session_snapshot(session_id: str, compact: bool = False, delta: bool = False, query: str = '', roles: str = '', max_tokens: int = 0, gaps: bool = False)
 ```
 
 **Description**
@@ -297,6 +301,7 @@ Args:
     query: Only elements matching these words (compact mode)
     roles: Comma-separated role/tag allowlist, e.g. "button,input" (compact mode)
     max_tokens: Shrink the compact view until it fits this budget
+    gaps: Attach the deterministic security-gap report for the current page
 
 ### `browser_session_telemetry`
 
@@ -342,7 +347,7 @@ Args:
 **Signature**
 
 ```python
-browser_test_flow(url: str, steps: str = '[]', allow_domains: str = '', local: bool = False, approve: bool = False, stop_on_failure: bool = False, network: str = '', trace: bool = False, har: bool = False, video: bool = False, resolve_sources: bool = False, storage_state: str = '', forbid_evaluate: bool = False, clock: str = '', throttle: str = '', coverage: bool = False)
+browser_test_flow(url: str, steps: str = '[]', allow_domains: str = '', local: bool = False, approve: bool = False, stop_on_failure: bool = False, network: str = '', trace: bool = False, har: bool = False, video: bool = False, resolve_sources: bool = False, storage_state: str = '', forbid_evaluate: bool = False, clock: str = '', throttle: str = '', coverage: bool = False, network_mode: str = '')
 ```
 
 **Description**
@@ -386,6 +391,9 @@ Args:
     throttle: Optional JSON network shaping (Chromium/CDP), e.g.
         {"offline":true} or {"download_kbps":400,"latency_ms":300}
     coverage: Capture JS coverage and summarise used bytes per script
+    network_mode: "" uses the engine default (offline); "offline" allows
+        loopback only, "local" adds private LAN, "online" is explicit
+        internet access
 
 ### `browser_test_matrix`
 
