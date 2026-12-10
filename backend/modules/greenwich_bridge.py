@@ -22,6 +22,7 @@ import os
 from typing import Optional
 
 import httpx
+from backend.core.socks import make_async_client
 
 log = logging.getLogger("jambu.greenwich")
 
@@ -95,7 +96,7 @@ async def ingest_memory(*, title: str = "", clean_markdown: str = "",
     traj_body = _trajectory_payload(title=title, clean_markdown=clean_markdown,
                                     url=url, citations=citations, metadata=metadata)
     last_error = ""
-    async with httpx.AsyncClient() as client:
+    async with make_async_client() as client:
         for path in INGEST_PATHS:
             body = spec_body if path == INGEST_PATHS[0] else traj_body
             try:
@@ -116,7 +117,7 @@ async def ingest_memory(*, title: str = "", clean_markdown: str = "",
 async def memory_status(timeout: float = 5.0) -> dict:
     """``GET /v1/project/memory`` — bridge liveness + telemetry, never raises."""
     try:
-        async with httpx.AsyncClient() as client:
+        async with make_async_client() as client:
             r = await client.get(f"{memory_bridge_url()}/v1/project/memory",
                                  timeout=timeout)
             if r.status_code < 300:

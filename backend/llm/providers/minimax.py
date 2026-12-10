@@ -167,7 +167,7 @@ class MiniMaxProvider:
             "stream": True,
         }
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 async with client.stream(
                     "POST",
                     f"{self.base_url}/chat/completions",

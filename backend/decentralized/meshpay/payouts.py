@@ -447,6 +447,8 @@ def execute_batch(batch_id: int, *, keypair_path: Optional[str] = None) -> dict:
 
         import httpx
 
+        from backend.core.egress import wrap_sync_client
+
         from solders.keypair import Keypair
         from solders.message import Message
         from solders.transaction import Transaction
@@ -455,7 +457,7 @@ def execute_batch(batch_id: int, *, keypair_path: Optional[str] = None) -> dict:
         treasury_key = Keypair.from_bytes(bytes(raw))
         built = build_payout_transaction(batch, treasury=str(treasury_key.pubkey()))
 
-        with httpx.Client(timeout=20.0) as client:
+        with wrap_sync_client(httpx.Client(timeout=20.0)) as client:
             response = client.post(cfg.rpc_url, json={
                 "jsonrpc": "2.0", "id": 1, "method": "getLatestBlockhash",
                 "params": [{"commitment": "confirmed"}],

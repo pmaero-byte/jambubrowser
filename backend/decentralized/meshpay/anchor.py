@@ -20,14 +20,16 @@ downgrades**: the record always says which transport produced it.
 """
 
 from __future__ import annotations
-import logging
 
 import hashlib
 import json
+import logging
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
+
+from backend.core.socks import make_async_client
 
 log = logging.getLogger("jambu.anchor")
 
@@ -133,8 +135,6 @@ class SolanaMemoAnchor:
 
     async def anchor(self, memo: str) -> str:
         try:
-            import httpx
-            from solders.hash import Hash
             from solders.instruction import Instruction
             from solders.message import Message
             from solders.pubkey import Pubkey
@@ -145,7 +145,7 @@ class SolanaMemoAnchor:
             ) from e
 
         keypair = self._load_keypair()
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with make_async_client(timeout=20.0) as client:
             blockhash = await self._get_blockhash(client)
             ix = Instruction(
                 program_id=Pubkey.from_string(MEMO_PROGRAM_ID),

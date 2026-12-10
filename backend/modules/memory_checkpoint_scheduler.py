@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
+from backend.core.socks import make_async_client
 
 from backend.modules.greenwich_bridge import memory_bridge_url
 
@@ -80,7 +81,7 @@ class MemoryCheckpointScheduler:
     async def get_current_bridge_tokens(self) -> int:
         """Queries the Memory Bridge for total tokens currently ingested."""
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with make_async_client(timeout=3.0) as client:
                 r = await client.get(f"{self._bridge_url}/status")
                 if r.status_code == 200:
                     data = r.json()
@@ -108,7 +109,7 @@ class MemoryCheckpointScheduler:
         result: Dict[str, Any] = {}
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with make_async_client(timeout=10.0) as client:
                 r = await client.post(
                     f"{self._bridge_url}/v1/project/memory/snapshot",
                     json=payload,

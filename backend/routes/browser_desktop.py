@@ -11,7 +11,6 @@ Exposes streamlined, low-latency, single-round-trip endpoints for desktop apps:
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 import os
 import re
@@ -19,11 +18,11 @@ import time
 from typing import Any, Optional
 from urllib.parse import urlparse
 
-import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from backend.core.security import is_safe_file_url, is_safe_url, local_workspace_roots
+from backend.core.socks import make_async_client
 from backend.modules.browser_agent import (
     BrowserAgentSession,
     SessionRefused,
@@ -136,7 +135,7 @@ def _clean_markdown_text(raw_text: str) -> str:
 
 async def _probe_url(url: str, timeout: float = 1.5) -> bool:
     try:
-        async with httpx.AsyncClient() as client:
+        async with make_async_client() as client:
             r = await client.get(url, timeout=timeout)
             return r.status_code in (200, 404)
     except Exception:
@@ -334,7 +333,7 @@ async def desktop_act(req: DesktopActRequest) -> dict[str, Any]:
     svc = get_browser_agent_service()
     try:
         session = svc.get(req.session_id)
-    except SessionRefused as ref:
+    except SessionRefused:
         raise HTTPException(status_code=404, detail=f"No such session: {req.session_id}")
 
     # Action dispatch

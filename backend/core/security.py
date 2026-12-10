@@ -2,6 +2,7 @@
 import ipaddress
 import os
 import re
+import socket
 from urllib.parse import urlparse
 
 # Private / loopback IP ranges that should be blocked for SSRF prevention
@@ -18,6 +19,89 @@ _BLOCKED_IPS = [
 
 # Allowed URL schemes for external requests
 _ALLOWED_SCHEMES = {"http", "https"}
+
+# The engine's own HTTP surface. An agent-driven browser must never be able
+# to reach it: the engine exposes local admin routes (credential reveal,
+# tool execution, session control) that are not part of the web being
+# browsed. Host matching is deliberately explicit rather than a wildcard.
+_ENGINE_HOSTS = {
+    "localhost", "127.0.0.1", "::1", "0.0.0.0",
+    "host.docker.internal", "host.containers.internal",
+}
+
+
+def engine_origins() -> set[tuple[str, int]]:
+    """Return the ``(host, port)`` pairs that belong to this engine.
+
+    The configured ``JAMBU_ENGINE_URL`` is authoritative, but the conventional
+    dev ports are always included: a deployment that moves the engine must not
+    silently un-block the old address, and a test that points the engine at a
+    free port must still be protected.
+    """
+    ports: set[int] = {8001}
+    hosts: set[str] = set(_ENGINE_HOSTS)
+    for env_key in ("JAMBU_ENGINE_URL", "JAMBU_MCP_PUBLIC_URL"):
+        raw = (os.environ.get(env_key) or "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = urlparse(raw)
+            if parsed.hostname:
+                hosts.add(parsed.hostname.lower().rstrip("."))
+            if parsed.port:
+                ports.add(int(parsed.port))
+            elif parsed.scheme == "https":
+                ports.add(443)
+            elif parsed.scheme == "http":
+                ports.add(80)
+        except (TypeError, ValueError):
+            pass
+    return {(host, port) for host in hosts for port in ports}
+
+
+def is_engine_url(url: str) -> bool:
+    """True when ``url`` targets the engine's own HTTP surface.
+
+    This is a hard deny, not an SSRF heuristic: page content must not be able
+    to call the engine that is driving the browser, regardless of whether the
+    caller passed ``allow_private=True`` for a local dev server.
+    """
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+    except (TypeError, ValueError):
+        return False
+    if (parsed.scheme or "").lower() not in _ALLOWED_SCHEMES:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        port = int(parsed.port) if parsed.port else (
+            443 if parsed.scheme.lower() == "https" else 80
+        )
+    except (TypeError, ValueError):
+        return False
+    if (host, port) in engine_origins():
+        return True
+    # A DNS name that resolves to loopback is still the engine. Only resolve
+    # when the port is an engine port, so ordinary browsing pays no DNS cost
+    # here (the request policy does its own resolution for SSRF).
+    if port not in {p for _, p in engine_origins()}:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    for info in infos:
+        try:
+            address = ipaddress.ip_address(str(info[4][0]))
+        except ValueError:
+            continue
+        if address.is_loopback or address.is_private or address.is_link_local:
+            return True
+    return False
 
 # Blocked file extensions for uploads
 _BLOCKED_EXTENSIONS = {".exe", ".dll", ".so", ".dylib", ".bat", ".cmd", ".sh", ".bin"}

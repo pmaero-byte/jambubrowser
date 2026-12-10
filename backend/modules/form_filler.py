@@ -10,13 +10,11 @@ credentials from the encrypted vault. Handles:
 """
 
 import re
-import json
-import asyncio
-from typing import Optional, List, Dict, Tuple
-from urllib.parse import urlparse
 from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+from urllib.parse import urlparse
 
-from backend.core.database import get_db_cursor
+from backend.core.socks import make_async_client
 from backend.core.vault import get_vault
 
 
@@ -33,7 +31,7 @@ class FormField:
     options: List[str] = field(default_factory=list)
 
 
-@dataclass 
+@dataclass
 class DetectedForm:
     """A complete form detected on a page."""
     url: str
@@ -192,7 +190,7 @@ class FormDetector:
 
         return fields
 
-    def _classify_field(self, input_type: str, name: str, 
+    def _classify_field(self, input_type: str, name: str,
                          label: str, placeholder: str) -> str:
         """Classify a field's semantic type from its attributes."""
         combined = f"{name} {label} {placeholder}".lower()
@@ -340,7 +338,7 @@ class FormFiller:
 
         return 'generic'
 
-    def _generate_fill_data(self, form: DetectedForm, 
+    def _generate_fill_data(self, form: DetectedForm,
                              credential: dict) -> Dict[str, str]:
         """Generate selector→value mappings for form filling."""
         fill_data = {}
@@ -348,19 +346,19 @@ class FormFiller:
         for field in form.fields:
             if field.field_type == 'email':
                 fill_data[field.selector] = credential.get('username', '')
-                fill_data[f'input[type="email"]'] = credential.get('username', '')
+                fill_data['input[type="email"]'] = credential.get('username', '')
             elif field.field_type == 'username':
                 fill_data[field.selector] = credential.get('username', '')
             elif field.field_type == 'password':
                 fill_data[field.selector] = credential.get('password', '')
-                fill_data[f'input[type="password"]'] = credential.get('password', '')
+                fill_data['input[type="password"]'] = credential.get('password', '')
             elif field.field_type == 'name':
                 metadata = credential.get('metadata', {})
                 fill_data[field.selector] = metadata.get('full_name', credential.get('username', ''))
 
         return fill_data
 
-    def generate_js_fill_script(self, fill_data: Dict[str, str], 
+    def generate_js_fill_script(self, fill_data: Dict[str, str],
                                   submit: bool = True) -> str:
         """Generate JavaScript to fill form fields and optionally submit."""
         lines = []
@@ -388,9 +386,8 @@ class FormFiller:
 
 async def detect_and_classify(url: str) -> dict:
     """Fetch a page, detect forms, and match with vault credentials."""
-    import httpx
 
-    async with httpx.AsyncClient(
+    async with make_async_client(
         follow_redirects=True, timeout=30.0,
         headers={
             "User-Agent": (
@@ -409,9 +406,8 @@ async def detect_and_classify(url: str) -> dict:
 
 async def generate_fill_js(url: str) -> dict:
     """Generate JavaScript to fill a form with vault credentials."""
-    import httpx
 
-    async with httpx.AsyncClient(
+    async with make_async_client(
         follow_redirects=True, timeout=30.0,
         headers={
             "User-Agent": (

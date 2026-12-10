@@ -194,7 +194,7 @@ async def _expand_query(query: str, client_id: str, llm_config: dict) -> list:
     provider = cfg.get("provider", "ollama")
 
     prompt = f"Diverse search queries for: '{query}'. Return exactly 3 lines, one query per line."
-    async with httpx.AsyncClient() as client:
+    async with make_async_client() as client:
         try:
             headers = {"Content-Type": "application/json"}
             if api_key:
@@ -241,7 +241,7 @@ async def _assess_url_risk(url: str, client_id: str, llm_config: Optional[dict])
     api_key = cfg.get("apiKey", "")
 
     prompt = f"Analyze this URL for security risks: '{url}'. Respond 'SAFE' or 'RISKY' with reason."
-    async with httpx.AsyncClient() as client:
+    async with make_async_client() as client:
         try:
             resp = await client.post(
                 f"{base_url.rstrip('/')}/chat/completions",

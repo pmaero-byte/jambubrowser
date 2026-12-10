@@ -12,6 +12,8 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
+from backend.core.socks import make_async_client
+
 from ..base import (
     ChatMessage,
     ChatResponse,
@@ -51,7 +53,7 @@ class MLXProvider:
         """
 
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 r = await client.get(f"{self.base_url}/v1/models", timeout=self.config.health_timeout)
                 if r.status_code == 200:
                     return True
@@ -86,7 +88,7 @@ class MLXProvider:
         }
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 r = await client.post(
                     f"{self.base_url}/v1/chat/completions",
                     json=payload,
@@ -143,7 +145,7 @@ class MLXProvider:
             "stream": True,
         }
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 async with client.stream(
                     "POST",
                     f"{self.base_url}/v1/chat/completions",

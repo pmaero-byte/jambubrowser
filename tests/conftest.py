@@ -3,9 +3,10 @@ Pytest configuration for Jambubrowser test suite.
 Uses pytest-asyncio for async endpoint testing.
 """
 
-import pytest
 import os
 import sys
+
+import pytest
 
 # Add project root to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -20,6 +21,35 @@ os.environ["JAMBU_ENABLE_DECENTRALIZED"] = "1"  # Enable crypto/decentralized la
 # engine's /search endpoint 404s and the tests fail for the wrong reason.
 # Run with `JAMBU_SKIP_NETWORK_TESTS=0 pytest` to opt in.
 os.environ.setdefault("JAMBU_SKIP_NETWORK_TESTS", "1")
+# The runtime default is offline (loopback only). Existing tests use example
+# URLs and mock transports, so they opt into the online mode explicitly; the
+# egress policy has its own tests that reset the mode and assert the default.
+os.environ.setdefault("JAMBU_EGRESS_MODE", "online")
+
+
+@pytest.fixture(autouse=True)
+def _reset_egress_override():
+    try:
+        from backend.core import egress
+        egress.reset_mode()
+        yield
+        egress.reset_mode()
+    except Exception:
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _isolate_local_workspace_flags(monkeypatch):
+    """Keep the checkout's `.env` from leaking into security tests.
+
+    `backend.engine` calls `load_dotenv()` at import time, and the developer
+    `.env` sets `ALLOW_LOCAL_WORKSPACES=true` for Greenwich previews. Any test
+    that imports the engine therefore widened `is_safe_url()` for every later
+    test in the session, making SSRF and local-mode tests pass or fail based
+    on collection order. Tests that need the relaxation opt in explicitly.
+    """
+    monkeypatch.delenv("ALLOW_LOCAL_WORKSPACES", raising=False)
+    monkeypatch.delenv("JAMBU_ALLOW_LOCAL_WORKSPACES", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -68,7 +98,7 @@ def pytest_collection_modifyitems(config, items):
 @pytest.fixture
 def test_db():
     """Provides a clean in-memory database for each test."""
-    from backend.core.database import init_db, clear_all
+    from backend.core.database import clear_all, init_db
     conn = init_db(":memory:")
     yield conn
     try:
@@ -82,6 +112,7 @@ def test_db():
 def test_client():
     """Provides a FastAPI test client for endpoint testing."""
     from fastapi.testclient import TestClient
+
     from backend.engine import app
     with TestClient(app) as client:
         yield client
@@ -102,11 +133,11 @@ def _isolate_module_singletons():
     - MCP session manager (the SDK allows one run per FastMCP instance;
       each engine TestClient lifespan must start a fresh one)
     """
-    from backend.core.rate_limiter import get_limiter
     from backend.core.audit import reset_audit_logger
-    from backend.memory import reset_memory
+    from backend.core.rate_limiter import get_limiter
     from backend.llm import reload_config
     from backend.mcp_http import reset_session_manager
+    from backend.memory import reset_memory
     get_limiter().reset()
     reload_config()
     reset_audit_logger()

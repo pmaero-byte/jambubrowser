@@ -13,15 +13,15 @@ import logging
 import re
 import time
 import urllib.parse
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
 
-from backend.core.security import is_safe_url
-from backend.core.response_cache import ResponseCache, CachedResponse
 from backend.core.proxy_log import get_proxy_log
+from backend.core.response_cache import CachedResponse, ResponseCache
+from backend.core.security import is_safe_url
+from backend.core.socks import make_async_client
 
 log = logging.getLogger("jambu.proxy")
 router = APIRouter(tags=["proxy"])
@@ -193,7 +193,7 @@ async def fetch_upstream(upstream_url: str):
 
 
     try:
-        async with httpx.AsyncClient(
+        async with make_async_client(
             follow_redirects=True,
             timeout=30.0,
             headers={

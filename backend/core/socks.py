@@ -19,6 +19,10 @@ h variant.
 The engine's search / scrape paths call `make_async_client()` instead
 of `httpx.AsyncClient()` directly. Every existing call site that
 already uses `httpx.AsyncClient()` keeps working unchanged.
+
+`make_async_client()` also installs the single egress guard
+(`backend/core/egress.py`), so a request is refused when the operator has
+selected `offline` or `local` mode and the destination is outside it.
 """
 
 from __future__ import annotations
@@ -27,6 +31,8 @@ import os
 from typing import Any, Optional
 
 import httpx
+
+from backend.core.egress import wrap_async_client
 
 
 def get_socks_url() -> Optional[str]:
@@ -110,12 +116,12 @@ def make_async_client(
     """
     socks_url = proxy_url or _resolve_dynamic_proxy(session_key) or get_socks_url()
     if socks_url is None:
-        return httpx.AsyncClient(
+        return wrap_async_client(httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=follow_redirects,
             headers=headers or {},
             **kwargs,
-        )
+        ))
 
     # Lazy-import httpx-socks so the dep is only required when Tor is
     # actually enabled (CI users who never set JAMBU_TOR_SOCKS_URL don't
@@ -123,10 +129,10 @@ def make_async_client(
     from httpx_socks import AsyncProxyTransport
 
     transport = AsyncProxyTransport.from_url(_normalize_socks_url(socks_url))
-    return httpx.AsyncClient(
+    return wrap_async_client(httpx.AsyncClient(
         transport=transport,
         timeout=timeout,
         follow_redirects=follow_redirects,
         headers=headers or {},
         **kwargs,
-    )
+    ))

@@ -14,8 +14,11 @@ Priority:
 
 import logging
 import os
+from typing import Dict, Optional
+
 import psutil
-from typing import Optional, Dict
+
+from backend.core.socks import make_async_client
 
 log = logging.getLogger("jambu.llm_config")
 
@@ -75,12 +78,11 @@ class LLMConfig:
 
         # 2. Check for Ollama
         try:
-            import httpx
             # Quick check if Ollama is running
             import asyncio
             async def check_ollama():
                 try:
-                    async with httpx.AsyncClient() as c:
+                    async with make_async_client() as c:
                         r = await c.get("http://localhost:11434/api/tags", timeout=2.0)
                         return r.status_code == 200
                 except Exception:

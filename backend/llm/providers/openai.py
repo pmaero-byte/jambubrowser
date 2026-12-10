@@ -11,6 +11,8 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
+from backend.core.socks import make_async_client
+
 from ..base import (
     ChatMessage,
     ChatResponse,
@@ -102,7 +104,7 @@ class OpenAIProvider:
         if not self.api_key:
             return False
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 r = await client.get(
                     f"{self.base_url}/models",
                     headers=self._headers(),
@@ -134,7 +136,7 @@ class OpenAIProvider:
         payload = self._payload(messages, model=mdl, max_tokens=max_tokens, temperature=temperature, tools=tools)
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 r = await client.post(
                     f"{self.base_url}/chat/completions",
                     headers=self._headers(),
@@ -192,7 +194,7 @@ class OpenAIProvider:
         mdl = model or self.default_model
         payload = self._payload(messages, model=mdl, max_tokens=max_tokens, temperature=temperature, tools=tools, stream=True)
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 async with client.stream(
                     "POST",
                     f"{self.base_url}/chat/completions",

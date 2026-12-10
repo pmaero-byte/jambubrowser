@@ -28,13 +28,12 @@ import logging
 import os
 import threading
 import time
-from typing import Any, AsyncIterator, Optional
+from typing import AsyncIterator, Optional
 
 from ..base import (
     ChatMessage,
     ChatResponse,
     ProviderError,
-    ProviderUnavailable,
     StreamChunk,
     Usage,
 )

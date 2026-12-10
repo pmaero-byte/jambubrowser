@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, AsyncIterator, Optional
+from typing import AsyncIterator, Optional
 
 import httpx
+
+from backend.core.socks import make_async_client
 
 from ..base import (
     ChatMessage,
@@ -67,7 +69,7 @@ class OllamaProvider:
         """
 
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 r = await client.get(f"{self._root}/api/tags", timeout=self.config.health_timeout)
                 return r.status_code == 200
         except Exception:
@@ -89,7 +91,7 @@ class OllamaProvider:
         mdl = model or self.default_model
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 # Use native /api/chat (handles system+user+assistant correctly)
                 url = f"{self._root}/api/chat"
                 payload = {
@@ -153,7 +155,7 @@ class OllamaProvider:
             elif m.role.value == "assistant":
                 parts.append(f"Assistant: {m.content}")
         prompt = "\n\n".join(parts) + "\n\nAssistant:"
-        async with httpx.AsyncClient() as client:
+        async with make_async_client() as client:
             r = await client.post(
                 f"{self._root}/api/generate",
                 json={
@@ -197,7 +199,7 @@ class OllamaProvider:
 
         mdl = model or self.default_model
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 async with client.stream(
                     "POST",
                     f"{self._root}/api/chat",

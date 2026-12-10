@@ -19,6 +19,8 @@ import re
 from typing import Optional
 from urllib.parse import urlparse
 
+from backend.core.socks import make_async_client
+
 log = logging.getLogger("jambu.dev_server")
 
 # Common dev-server ports across ecosystems (Vite, CRA, Next, Astro, Nuxt,
@@ -68,11 +70,7 @@ def _base_url(host: str, port: int) -> str:
 async def probe_url(url: str, timeout: float = 2.0) -> dict:
     """Fetch a URL and report reachability, framework, title, server header."""
     try:
-        import httpx
-    except Exception:  # pragma: no cover - httpx is a core dep
-        return {"url": url, "reachable": False, "error": "httpx unavailable"}
-    try:
-        async with httpx.AsyncClient(
+        async with make_async_client(
             timeout=timeout, follow_redirects=True, verify=False,
         ) as client:
             resp = await client.get(url)

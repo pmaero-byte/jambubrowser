@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from backend.core.socks import make_async_client
+
 from ..base import (
     ChatResponse,
     ProviderError,
@@ -57,7 +59,7 @@ class GreenwichProvider:
     async def health(self) -> bool:
         for base in self._candidate_bases():
             try:
-                async with httpx.AsyncClient() as client:
+                async with make_async_client() as client:
                     r = await client.get(f"{base}/models", headers=self._headers(), timeout=self.config.health_timeout)
                     if r.status_code in (200, 404):
                         return True
@@ -69,7 +71,7 @@ class GreenwichProvider:
         try:
             connect_timeout = min(3.0, float(timeout) if timeout else 3.0)
             req_timeout = httpx.Timeout(timeout, connect=connect_timeout)
-            async with httpx.AsyncClient(timeout=req_timeout) as client:
+            async with make_async_client(timeout=req_timeout) as client:
                 return await client.post(f"{base}/chat/completions", headers=self._headers(), json=payload)
         except httpx.TimeoutException as e:
             raise ProviderTimeout(f"Greenwich timeout: {e}") from e
@@ -107,7 +109,7 @@ class GreenwichProvider:
         last_err = None
         for base in self._candidate_bases():
             try:
-                async with httpx.AsyncClient(timeout=req_timeout) as client:
+                async with make_async_client(timeout=req_timeout) as client:
                     async with client.stream("POST", f"{base}/chat/completions", headers=self._headers(), json=payload) as r:
                         if r.status_code != 200:
                             body = await r.aread()

@@ -13,6 +13,8 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
+from backend.core.socks import make_async_client
+
 from ..base import (
     ChatMessage,
     ChatResponse,
@@ -107,7 +109,7 @@ class AnthropicProvider:
         if not self.api_key:
             return False
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 r = await client.post(
                     f"{self.base_url}/v1/messages",
                     headers=self._headers(),
@@ -144,7 +146,7 @@ class AnthropicProvider:
             payload["tools"] = _tools_to_anthropic(tools)
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 r = await client.post(
                     f"{self.base_url}/v1/messages",
                     headers=self._headers(),
@@ -217,7 +219,7 @@ class AnthropicProvider:
         if tools:
             payload["tools"] = _tools_to_anthropic(tools)
         try:
-            async with httpx.AsyncClient() as client:
+            async with make_async_client() as client:
                 async with client.stream(
                     "POST",
                     f"{self.base_url}/v1/messages",

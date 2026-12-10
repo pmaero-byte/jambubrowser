@@ -71,9 +71,9 @@ async def p2p_register(req: P2PRegisterRequest):
         raise HTTPException(status_code=400, detail="node_url must be an http(s) URL")
     from backend.decentralized.p2p_discovery import get_p2p
     p2p = get_p2p()
-    import httpx as _httpx
+    from backend.core.socks import make_async_client
     try:
-        async with _httpx.AsyncClient(timeout=5.0) as client:
+        async with make_async_client(timeout=5.0) as client:
             resp = await client.get(f"{url}/peer/info")
     except Exception as exc:
         raise HTTPException(

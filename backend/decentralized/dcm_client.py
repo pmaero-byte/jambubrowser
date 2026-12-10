@@ -17,6 +17,8 @@ from typing import Any, Optional
 
 import httpx
 
+from backend.core.socks import make_async_client
+
 DEFAULT_BASE_URL = "http://127.0.0.1:3001"
 
 
@@ -61,7 +63,7 @@ class DcmClient:
         return headers
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=self._transport)
+        return make_async_client(transport=self._transport)
 
     async def _get(
         self,

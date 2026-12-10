@@ -32,6 +32,8 @@ from typing import Any, AsyncIterator, Optional
 
 import httpx
 
+from backend.core.socks import make_async_client
+
 from ..base import (
     ChatMessage,
     ChatResponse,
@@ -91,7 +93,7 @@ class DCMProvider:
         return headers
 
     def _client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(transport=self._transport)
+        return make_async_client(transport=self._transport)
 
     def _status_url(self) -> str:
         return f"{self.base_url}{_API_PREFIX}/status"

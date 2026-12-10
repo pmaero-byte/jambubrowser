@@ -38,7 +38,8 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
 import httpx
-from fastapi import HTTPException, Request, Response
+
+from backend.core.socks import make_async_client
 
 log = logging.getLogger("jambu.x402")
 
@@ -303,7 +304,7 @@ class HttpFacilitator:
             "paymentPayload": payload,
             "paymentRequirements": requirements,
         }
-        async with httpx.AsyncClient(transport=self._transport, timeout=self.timeout) as client:
+        async with make_async_client(transport=self._transport, timeout=self.timeout) as client:
             resp = await client.post(f"{self.base_url}{path}", json=body)
         if resp.status_code != 200:
             raise RuntimeError(

@@ -1,16 +1,15 @@
 """System, privacy, audit, and security endpoints."""
 import psutil
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
-from fastapi import HTTPException
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from backend import __version__
-from backend.core.database import get_db_cursor, get_stats as db_stats
-from backend.core.vault import get_vault
-from backend.core.privacy import get_privacy_manager
 from backend.core.audit import get_audit_logger
-from backend.core.supply_chain import get_verifier
+from backend.core.database import get_stats as db_stats
+from backend.core.privacy import get_privacy_manager
 from backend.core.security import is_safe_url
+from backend.core.supply_chain import get_verifier
+from backend.core.vault import get_vault
 
 router = APIRouter(tags=["system"])
 
@@ -167,8 +166,8 @@ async def regenerate_supply_chain_baseline():
 @router.get("/llm/config")
 async def get_llm_config_info():
     """Get current LLM configuration with auto-detection."""
-    from backend.llm import get_config, get_registry
     from backend.engine_runtime import LATEST_LLM_CONFIG
+    from backend.llm import get_config, get_registry
     cfg = get_config()
     reg = get_registry()
     return {
@@ -183,3 +182,36 @@ async def get_llm_config_info():
         "available_providers": reg.list_available(),
         "endpoint_overrides": cfg.endpoint_overrides,
     }
+
+
+# ── Egress mode ──
+
+
+class EgressModeRequest(BaseModel):
+    mode: str
+
+
+@router.get("/egress")
+async def get_egress_status():
+    """Current single-egress mode: offline, local, or online."""
+    from backend.core.egress import status
+    return status()
+
+
+@router.post("/egress/mode")
+async def set_egress_mode(req: EgressModeRequest):
+    """Switch the process-wide egress policy.
+
+    ``offline`` allows loopback only, ``local`` adds private LAN, and
+    ``online`` is the explicit internet opt-in. Browser sessions may set a
+    stricter per-session mode; they cannot set a looser one than this.
+    """
+    from backend.core.egress import set_mode, status
+    try:
+        set_mode(req.mode)
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="mode must be one of: offline, local, online",
+        )
+    return status()

@@ -1,14 +1,15 @@
 """Custom tool, plugin, skill, and API discovery endpoints."""
+import asyncio
 import os
 import re
-import json
-import asyncio
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, validator
 
 from backend.core.database import get_db_cursor
 from backend.core.security import is_safe_url
+from backend.core.socks import make_async_client
 from backend.routes.research import ScrapeRequest
 
 router = APIRouter(tags=["tools"])
@@ -108,8 +109,7 @@ class DynamicApiRequest(BaseModel):
 @router.post("/discover_api")
 async def discover_api(req: ScrapeRequest):
     """Scan a URL for OpenAPI/Swagger specifications."""
-    import httpx
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with make_async_client(timeout=10.0) as client:
         try:
             resp = await client.get(req.url, timeout=10.0)
             if "openapi" in resp.text.lower() or "swagger" in resp.text.lower():
@@ -125,8 +125,7 @@ async def discover_api(req: ScrapeRequest):
 @router.post("/api/call")
 async def call_dynamic_api(req: DynamicApiRequest):
     """Execute a structured request against a discovered API."""
-    import httpx
-    async with httpx.AsyncClient() as client:
+    async with make_async_client() as client:
         resp = await client.request(
             req.method, req.url,
             json=req.body if req.body else None,
@@ -154,6 +153,7 @@ async def analytics_summary(days: int = 7):
 async def benchmark():
     """Run a simple system benchmark."""
     import time
+
     import psutil
 
     start = time.time()
