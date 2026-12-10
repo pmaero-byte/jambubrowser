@@ -1,8 +1,8 @@
 name: "Jambubrowser Audit"
 description: >-
-  AI-employee web audits (security, performance, accessibility, SEO, UX,
-  code quality) driven by a real headless browser. Writes SARIF and can
-  upload it to GitHub code scanning.
+  Web audits (security, performance, accessibility, SEO, UX, code quality)
+  driven by a real headless browser. Writes SARIF and can upload it to
+  GitHub code scanning.
 author: "Jambu AI"
 branding:
   icon: "shield"
@@ -13,7 +13,7 @@ inputs:
     description: "URL to audit (e.g. https://staging.example.com)"
     required: true
   mode:
-    description: "Audit mode: quick (3 employees) or full (6 employees)"
+    description: "Audit mode: quick (3 reviewers) or full (6 reviewers)"
     required: false
     default: "quick"
   fail-on:

@@ -5,17 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jambubrowser"
 version = "3.4.0"
-description = "Jambubrowser — AI-employee web audit & autonomous research engine"
+description = "Local-first, auditable browser runtime and research harness for AI agents"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "pmaero-byte" }]
-keywords = ["browser", "playwright", "testing", "ai-agents", "mcp",
-            "web-audit", "accessibility", "privacy"]
+keywords = ["browser", "playwright", "testing", "ai-agents", "web-agents",
+            "mcp", "ai-safety", "prompt-injection", "accessibility-tree",
+            "auditability", "local-first", "web-audit", "privacy"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -55,6 +57,7 @@ dependencies = [
 Homepage = "https://github.com/pmaero-byte/jambubrowser"
 Repository = "https://github.com/pmaero-byte/jambubrowser"
 Documentation = "https://github.com/pmaero-byte/jambubrowser#readme"
+Research = "https://github.com/pmaero-byte/jambubrowser/blob/main/docs/RESEARCH.md"
 Issues = "https://github.com/pmaero-byte/jambubrowser/issues"
 
 [project.optional-dependencies]

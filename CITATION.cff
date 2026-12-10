@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use this software or its research protocol, please cite it using these metadata."
+title: "Jambubrowser: A Local-First, Auditable Browser Runtime for AI Agents"
+abstract: >-
+  Jambubrowser is a local-first browser runtime and research harness for AI
+  agents. It studies whether ref-addressed observation with live identity
+  validation, observation-driven action selection, capability-scoped sessions,
+  typed quarantine of untrusted page content, and tamper-evident receipts can
+  make agentic browsing identifiable, bounded, and auditable. The repository
+  includes a deterministic web-app testing engine, an MCP tool surface, and a
+  protocol for reproducible evaluation against local suites and
+  WebArena-Verified.
+type: software
+authors:
+  - name: "pmaero-byte"
+version: "3.4.0"
+date-released: "2026-11-13"
+license: MIT
+repository-code: "https://github.com/pmaero-byte/jambubrowser"
+url: "https://github.com/pmaero-byte/jambubrowser"
+keywords:
+  - AI agents
+  - browser automation
+  - web agents
+  - AI safety
+  - prompt injection
+  - accessibility tree
+  - auditability
+  - local-first
+  - Model Context Protocol
