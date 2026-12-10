@@ -17,10 +17,11 @@ the same SSRF guard as the rest of the product.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field as PField
 
 from backend.core.api_guard import require_api_key
@@ -613,4 +614,211 @@ async def extract_structured(req: ExtractRequest):
         "problems": result.problems,
         "injection_markers": result.injection_markers,
         "receipt": receipt.to_dict(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# web extract — deterministic zero-LLM page → cloud-LLM context
+# ---------------------------------------------------------------------------
+#
+# The third v1 surface, mirroring the Node design that never landed in this
+# repo: fetch a page and return clean Markdown, the pruned AX tree, PII and
+# injection reports, token savings and a SHA-256 digest — with **no model
+# call anywhere** (``llm_dependencies: "none"`` in every payload). It exists
+# for external cloud models that do their own reasoning and just need a
+# fast, safe, token-cheap way to *read* the web.
+
+_WEB_BATCH_MAX = 5
+
+
+class WebExtractRequest(BaseModel):
+    # Optional on purpose: a missing URL must be a 400 with our detail, not
+    # FastAPI's 422, because that is the contract the Node spec promised.
+    url: Optional[str] = None
+    scrub_pii: bool = True
+    max_tokens: Optional[int] = None
+    # "never" preserves the deterministic fast path. "auto"/"always" reuse
+    # the fetcher's existing JS-shell escalation for client-rendered pages.
+    render: str = PField("never", pattern="^(never|auto|always)$")
+
+
+class WebBatchExtractRequest(BaseModel):
+    urls: Optional[List[str]] = None
+    scrub_pii: bool = True
+    max_tokens: Optional[int] = None
+    render: str = PField("never", pattern="^(never|auto|always)$")
+
+
+def _validate_max_tokens(max_tokens: Optional[int]) -> None:
+    if max_tokens is not None and max_tokens < 1:
+        raise HTTPException(status_code=400, detail="max_tokens must be a positive integer")
+
+
+async def _web_extract_one(url_raw: str, scrub_pii_flag: bool,
+                           max_tokens: Optional[int], render: str) -> Dict[str, Any]:
+    """Guard, fetch and extract one URL. Raises HTTPException / fetch errors."""
+    seed = _guard(url_raw)
+    fetched = await _fetch_page(seed, render, 0.0)
+    status, body = fetched["status"], fetched["body"]
+
+    from backend.modules.web_extract import extract_web_page
+
+    result = extract_web_page(
+        body or "", seed,
+        scrub_pii=scrub_pii_flag, max_tokens=max_tokens, final_url=seed,
+    )
+    result.update({
+        "success": status == 200,
+        "http_status": status,
+        "transport": fetched["transport"],
+        "rendered": fetched["rendered"],
+    })
+    if fetched.get("note"):
+        result["note"] = fetched["note"]
+    return result
+
+
+def _map_fetch_error(exc: Exception) -> HTTPException:
+    """Transport/egress failures → HTTP, without leaking a stack trace."""
+    from backend.core.egress import EgressBlocked
+
+    if isinstance(exc, EgressBlocked):
+        return HTTPException(status_code=403, detail=f"egress blocked: {exc}")
+    return HTTPException(
+        status_code=502, detail=f"fetch failed ({type(exc).__name__})")
+
+
+@router.post("/v1/web/extract")
+async def web_extract(req: WebExtractRequest):
+    """Fetch one URL and return its deterministic StructuredPageExtract.
+
+    Zero-LLM: clean Markdown, AX ``@ref`` tree, headings/links/forms/tables/
+    JSON-LD, PII redaction report, prompt-injection findings, token savings
+    and a SHA-256 digest of the returned Markdown.
+    """
+    if not req.url or not req.url.strip():
+        raise HTTPException(status_code=400, detail="url is required")
+    _validate_max_tokens(req.max_tokens)
+    try:
+        return await _web_extract_one(req.url, req.scrub_pii, req.max_tokens, req.render)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — boundary mapping, see _map_fetch_error
+        raise _map_fetch_error(exc) from exc
+
+
+@router.post("/v1/web/batch")
+async def web_batch_extract(req: WebBatchExtractRequest):
+    """Extract up to 5 URLs in parallel; one bad URL never fails the batch."""
+    if not req.urls:
+        raise HTTPException(status_code=400, detail="urls is required (1-5 URLs)")
+    if len(req.urls) > _WEB_BATCH_MAX:
+        raise HTTPException(
+            status_code=400,
+            detail=f"at most {_WEB_BATCH_MAX} URLs per batch (got {len(req.urls)})",
+        )
+    _validate_max_tokens(req.max_tokens)
+
+    async def _one(raw: str) -> Dict[str, Any]:
+        try:
+            result = await _web_extract_one(raw, req.scrub_pii, req.max_tokens, req.render)
+            return {"ok": True, "url": raw, "result": result}
+        except HTTPException as exc:
+            return {"ok": False, "url": raw, "error": exc.detail,
+                    "status_code": exc.status_code}
+        except Exception as exc:  # noqa: BLE001 — per-URL isolation is the contract
+            mapped = _map_fetch_error(exc)
+            return {"ok": False, "url": raw, "error": mapped.detail,
+                    "status_code": mapped.status_code}
+
+    results = await asyncio.gather(*(_one(u) for u in req.urls))
+    succeeded = sum(1 for r in results if r["ok"])
+    return {
+        "success": succeeded == len(results),
+        "count": len(results),
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "results": results,
+        "llm_dependencies": "none",
+    }
+
+
+@router.get("/v1/web/tool-schema")
+async def web_tool_schema(request: Request):
+    """Ready-to-paste OpenAI / Anthropic / MCP tool definitions.
+
+    Pre-populated with this server's live origin so a cloud model (or an MCP
+    client) can call the extract endpoints without hand-editing URLs.
+    """
+    origin = f"{request.url.scheme}://{request.url.netloc}"
+    extract_params: Dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "format": "uri",
+                    "description": "Public http(s) URL to fetch and extract."},
+            "scrub_pii": {"type": "boolean", "default": True,
+                          "description": "Redact emails, phones, SSNs, cards and common API keys/tokens."},
+            "max_tokens": {"type": "integer", "minimum": 1,
+                           "description": "Optional cap on returned Markdown tokens; omit for the full page."},
+        },
+        "required": ["url"],
+        "additionalProperties": False,
+    }
+    batch_params: Dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "urls": {"type": "array", "items": {"type": "string", "format": "uri"},
+                     "minItems": 1, "maxItems": _WEB_BATCH_MAX,
+                     "description": "Public URLs to extract in parallel (max 5)."},
+            "scrub_pii": {"type": "boolean", "default": True},
+            "max_tokens": {"type": "integer", "minimum": 1},
+        },
+        "required": ["urls"],
+        "additionalProperties": False,
+    }
+    extract_desc = (
+        "Fetch a web page and return deterministic, zero-LLM context for a "
+        "cloud model: clean Markdown, a pruned accessibility tree with @refs, "
+        "headings/links/forms/tables/JSON-LD, a PII redaction report, "
+        "prompt-injection findings, token savings vs the raw HTML, and a "
+        "SHA-256 digest of the returned Markdown."
+    )
+    batch_desc = (
+        "Extract up to 5 web pages in parallel with the same deterministic "
+        "zero-LLM extraction as jambubrowser_extract_web_page. Each result "
+        "is isolated: a blocked or failed URL reports its own error."
+    )
+
+    def _openai(name: str, desc: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {"type": "function",
+                "function": {"name": name, "description": desc, "parameters": params}}
+
+    def _anthropic(name: str, desc: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {"name": name, "description": desc, "input_schema": params}
+
+    def _mcp(name: str, desc: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {"name": name, "description": desc, "inputSchema": params}
+
+    extract_tool = "jambubrowser_extract_web_page"
+    batch_tool = "jambubrowser_extract_web_pages_batch"
+    return {
+        "llm_dependencies": "none",
+        "origin": origin,
+        "endpoints": {
+            "extract": {"method": "POST", "url": f"{origin}/v1/web/extract"},
+            "batch": {"method": "POST", "url": f"{origin}/v1/web/batch"},
+            "tool_schema": {"method": "GET", "url": f"{origin}/v1/web/tool-schema"},
+        },
+        "openai_tools": [
+            _openai(extract_tool, extract_desc, extract_params),
+            _openai(batch_tool, batch_desc, batch_params),
+        ],
+        "anthropic_tools": [
+            _anthropic(extract_tool, extract_desc, extract_params),
+            _anthropic(batch_tool, batch_desc, batch_params),
+        ],
+        "mcp_tools": [
+            _mcp(extract_tool, extract_desc, extract_params),
+            _mcp(batch_tool, batch_desc, batch_params),
+        ],
     }

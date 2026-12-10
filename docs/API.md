@@ -290,6 +290,55 @@ Autonomous login using the Credential Vault.
 
 ---
 
+## Web extract (zero-LLM, for cloud models)
+
+Deterministic page → context extraction with **no model call**
+(`llm_dependencies: "none"` in every payload), for external cloud LLMs that
+do their own reasoning. Pure extractor:
+`backend/modules/web_extract.py`; routes live on the API-key-guarded
+webdata router (`backend/routes/webdata.py`), so the webdata auth policy
+applies (`Authorization: Bearer <jambu_...>` from non-loopback peers).
+
+### POST /v1/web/extract
+
+```json
+{"url": "https://example.com/page", "scrub_pii": true, "max_tokens": 4000}
+```
+
+`url` required (missing → 400); `scrub_pii` defaults to `true`;
+`max_tokens` optional. Private/loopback/link-local and non-HTTP URLs are
+refused (400) by the same SSRF guard as `/v1/scrape`, and the guarded
+transport re-checks every redirect hop against the egress policy.
+Optional `render`: `"never"` (default, deterministic fast path), `"auto"`
+or `"always"` to reuse the fetcher's JS-shell browser escalation.
+
+Returns a StructuredPageExtract: clean `markdown`, `ax_tree` (the frontend's
+`@ref` format) + `ax_elements`, `title`/`description`/`canonical`/`language`,
+`headings`, `links`, `forms`, `tables`, `json_ld`, a PII report
+(`pii.counts`), prompt-injection findings (`injections[]` with severity and
+excerpt, plus receipt-compatible `injection_markers`), token savings
+(`tokens.raw_html` → `tokens.markdown`, `saved_pct`), and `digest` — the
+SHA-256 of the returned Markdown, so a caller can verify exactly what it
+received.
+
+### POST /v1/web/batch
+
+```json
+{"urls": ["https://a.test/", "https://b.test/"], "scrub_pii": true}
+```
+
+Up to 5 URLs, extracted in parallel. Per-URL failures are isolated
+(`results[i].ok == false` with `error`/`status_code`) — one blocked URL
+never fails the batch. Empty list or more than 5 URLs → 400.
+
+### GET /v1/web/tool-schema
+
+Ready-to-paste OpenAI function-calling, Anthropic tool-use and MCP tool
+definitions for both endpoints, pre-populated with the server's live
+origin (`openai_tools`, `anthropic_tools`, `mcp_tools`, `endpoints`).
+
+---
+
 ## Privacy
 
 ### GET /privacy/report
