@@ -4,7 +4,7 @@ Generate docs/MCP_TOOLS.md from the live MCP tool registry.
 Why this exists
 ---------------
 The MCP server (``backend/mcp_server.py`` plus the ``backend/mcp_tools/``
-family modules) registers 52 tools. Without this generator, the only way
+family modules) registers 54 tools. Without this generator, the only way
 to learn what
 tools are available is to read the source. This script introspects the
 module at import time and emits a Markdown reference so:

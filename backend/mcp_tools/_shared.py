@@ -10,6 +10,14 @@ separately.
 The error contract matters as much as the transport: a tool must never raise.
 Callers get ``{"error": ...}`` describing what went wrong, because the consumer
 of an MCP tool is a model, not a try/except block.
+
+Auth: when ``JAMBU_API_KEY`` is set in the MCP server's environment, every
+engine call carries it as ``Authorization: Bearer …``. That is what lets
+the guarded web-data routes (``/v1/web/extract`` et al.) work through MCP
+when the engine runs with ``JAMBU_WEBDATA_AUTH=required`` or is reached
+from a non-loopback peer; with it unset, calls rely on the loopback
+exemption of the default ``auto`` mode, exactly as before. Read at call
+time, not import time, so tests can patch the env.
 """
 from __future__ import annotations
 
@@ -17,6 +25,8 @@ import logging
 import os
 
 import httpx
+
+from backend.core.socks import make_async_client
 
 log = logging.getLogger("jambu.mcp_tools")
 
@@ -33,7 +43,9 @@ async def call_engine(
     timeout: float = DEFAULT_TIMEOUT,
 ) -> dict:
     """Call the engine API and return its JSON, or ``{"error": ...}``."""
-    async with httpx.AsyncClient() as client:
+    api_key = (os.environ.get("JAMBU_API_KEY") or "").strip()
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+    async with make_async_client(headers=headers) as client:
         try:
             if method == "GET":
                 resp = await client.get(

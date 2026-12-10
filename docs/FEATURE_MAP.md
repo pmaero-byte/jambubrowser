@@ -382,7 +382,7 @@ service, or agent — via CLI, MCP, eval framework, or plugins.
 ### What exists today
 - **CLI tool** (`cli/`) — `jambu` command-line client + GitHub Action
   for CI/CD (`dd61dd7 feat(cli): jambu CLI tool + GitHub Action`).
-- **MCP server** (`tools/mcp/`) — 52 tools exposed over Model Context
+- **MCP server** (`tools/mcp/`) — 54 tools exposed over Model Context
   Protocol, so Claude / Cursor / other MCP clients can drive Jambubrowser.
   Tests: `tests/test_mcp_server.py` (stdio smoke).
 - **Eval framework** (`backend/eval/`, ~1.5k LOC) — harness, metrics,
@@ -414,7 +414,7 @@ service, or agent — via CLI, MCP, eval framework, or plugins.
    point (`audit`, `quick`, `history`, `share`, `tiers`, `health`,
    `status`, `diff`), with 13 tests in `tests/test_cli_jambu.py`.
    Remaining: publish to PyPI/Homebrew and add `jambu watch`.
-2. **MCP docs shipped** — `docs/MCP_TOOLS.md` documents the 52 canonical
+2. **MCP docs shipped** — `docs/MCP_TOOLS.md` documents the 54 canonical
    tools from `backend/mcp_tools/` (one module per family, registered by
    `backend/mcp_server.py`), with a drift test
    (`tests/test_mcp_docs_generator.py`). The undocumented second server

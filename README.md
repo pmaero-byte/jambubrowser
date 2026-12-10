@@ -462,7 +462,7 @@ cd browser-app && npm run build && npm run typecheck && npm run lint && npm test
 
 The CI workflow (`.github/workflows/test.yml`) runs all passing test categories on every push:
 core backend, LLM layer, memory, agent loop, security middleware stack (9 files),
-engine runtime, MCP server (stdio + remote Streamable HTTP, 52 tools), eval, CLI, AI employees (6 specialist auditors),
+engine runtime, MCP server (stdio + remote Streamable HTTP, 54 tools), eval, CLI, AI employees (6 specialist auditors),
 and more. Tests requiring live services (E2E, real LLM, SearXNG, SOCKS proxy)
 are excluded from CI — run those manually when the corresponding service is up.
 

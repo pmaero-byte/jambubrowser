@@ -1,9 +1,9 @@
-"""MCP server for Jambubrowser — 52 tools over the engine API.
+"""MCP server for Jambubrowser — 54 tools over the engine API.
 
 This module is the *registry*: it builds the FastMCP server, hands it to every
 tool family in `backend/mcp_tools/`, applies the configured tool profile, and
 runs. The tools themselves live in the family modules, one per domain, because
-52 tools plus their renderers did not fit in a file anyone could read.
+54 tools plus their renderers did not fit in a file anyone could read.
 
 Tool profiles (``JAMBU_MCP_PROFILE``):
 - ``full`` (default for stdio installs) — every tool.

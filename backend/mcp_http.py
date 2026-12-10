@@ -2,7 +2,7 @@
 Remote MCP server — Streamable HTTP transport with token auth.
 
 `backend/mcp_server.py` is the stdio server (Claude Desktop / Cursor local
-install). This module exposes the same 28-tool surface over **Streamable
+install). This module exposes the same tool surface over **Streamable
 HTTP** (the 2026 MCP transport; SSE is deprecated) so remote clients and
 hosted agents can connect without installing anything:
 
@@ -49,7 +49,7 @@ PUBLIC_PATHS = {
 }
 
 DEFAULT_DESCRIPTION = (
-    "Audit web apps, drive a real browser, run mesh compute — 28 MCP tools."
+    "Audit web apps, drive a real browser, run mesh compute — 54 MCP tools."
 )
 
 

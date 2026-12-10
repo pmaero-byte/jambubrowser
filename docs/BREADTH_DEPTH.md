@@ -20,7 +20,7 @@ Legend: **●** wired + tested | **◐** wired, partial/inert in practice | **�
 | 8 | MeshPay / USDC settlement (epochs, Merkle, receipts, payouts) | ● | Audited receipts + reconciliation windows; **paging still caps at 200 receipts/fetch (docs/MESHPAY.md)** |
 | 9 | x402 paywall | ● | DEFAULT_PAID_ROUTES honored, nonce-claim atomicity fixed earlier |
 | 10 | DCM provider (inference, ReceiptLedger) | ● | Routes + 5 MCP tools + CLI |
-| 11 | Remote MCP (Streamable HTTP + server card) | ● | 52 tools, auth boundary, `--check` docs freshness gate |
+| 11 | Remote MCP (Streamable HTTP + server card) | ● | 54 tools, auth boundary, `--check` docs freshness gate |
 | 12 | Agent loop (ReAct, tools, memory) | ● | Procedural-memory hints wired; plan library added this pass |
 | 13 | Plan library | ● | 9 tests; advisory templates + per-template success rates |
 | 14 | AEGIS evolution | ◐ | Now has read surface (`/agent/aegis/configs*`); mutation stays library-only **by product decision** |

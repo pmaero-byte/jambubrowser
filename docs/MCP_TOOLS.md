@@ -2,7 +2,7 @@
 
 Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/generate_docs.py`. Do not edit by hand — re-run the generator after adding or renaming a tool.
 
-**Total tools:** 52
+**Total tools:** 54
 
 ## Table of contents
 
@@ -58,6 +58,8 @@ Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/genera
 - [`vpn_probe`](#vpn_probe)
 - [`vpn_select`](#vpn_select)
 - [`vpn_status`](#vpn_status)
+- [`web_extract_batch`](#web_extract_batch)
+- [`web_extract_page`](#web_extract_page)
 
 ## Tools
 
@@ -941,3 +943,57 @@ Show the dynamic VPN state: tunnel, pool size, and per-endpoint health.
 
 Credentials are redacted in every output. When VPN is disabled the pool
 is empty and resolution falls through to a direct connection.
+
+### `web_extract_batch`
+
+**Signature**
+
+```python
+web_extract_batch(urls: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never')
+```
+
+**Description**
+
+Extract up to 5 public pages in parallel with the same deterministic
+zero-LLM extraction as web_extract_page. Each page is isolated: a
+blocked or failed URL reports its own error and never fails the batch.
+
+Batch view truncates each page's Markdown at 6000 chars to bound the
+total response — call web_extract_page for a full page.
+
+Args:
+    urls: Comma-separated public URLs (1-5), e.g.
+        "https://a.test/, https://b.test/"
+    scrub_pii: Redact emails/phones/SSNs/cards/common secrets per page
+    max_tokens: Per-page Markdown token cap (0 = no cap)
+    render: "never" (default), "auto" or "always" — see web_extract_page
+
+### `web_extract_page`
+
+**Signature**
+
+```python
+web_extract_page(url: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never')
+```
+
+**Description**
+
+Fetch one public page and return deterministic zero-LLM context for
+reasoning: clean Markdown, the pruned accessibility tree with @refs,
+a PII redaction report, prompt-injection findings (surfaced first),
+token savings vs the raw HTML, and a SHA-256 digest of the Markdown.
+
+This is the fast reading path — no browser is launched unless
+``render`` asks for it. Prefer it over full browser sessions when you
+only need to read a page. Private/loopback/link-local and non-HTTP
+URLs are refused by the engine's SSRF guard.
+
+Args:
+    url: Public http(s) URL to fetch and extract
+    scrub_pii: Redact emails, phones, SSNs, card numbers and common
+        API keys/tokens from the Markdown before returning it
+    max_tokens: Cap the returned Markdown at ~this many tokens
+        (0 = no cap; the engine estimates at ~4 chars/token)
+    render: "never" (default, plain HTTP — the deterministic fast
+        path), "auto" (escalate to the real browser only if the page
+        looks like a JavaScript shell), or "always" (always render)

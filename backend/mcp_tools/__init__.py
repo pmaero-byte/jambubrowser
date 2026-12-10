@@ -25,6 +25,7 @@ TOOL_MODULES = (
     "browser_sessions",
     "browser_testing",
     "agent_eval",
+    "web_extract",
 )
 
 

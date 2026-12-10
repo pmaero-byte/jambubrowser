@@ -53,7 +53,7 @@ ENGINE_URL_ENV = "JAMBU_ENGINE_URL"
 # ---------------------------------------------------------------------------
 
 def _expected_tool_names() -> set[str]:
-    """The canonical 42-tool surface exposed by backend/mcp_server.py.
+    """A canonical subset of the tool surface exposed by backend/mcp_server.py.
 
     Listed here (not imported) because the server uses @mcp.tool() decorators
     at module-import time; we want this test to fail loudly if any tool is
@@ -91,6 +91,8 @@ def _expected_tool_names() -> set[str]:
         "browser_task",
         # Agent Evaluation (2)
         "agent_eval_certify", "agent_eval_verify",
+        # Web Extract (2)
+        "web_extract_page", "web_extract_batch",
     }
 
 

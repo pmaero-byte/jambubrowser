@@ -4,7 +4,7 @@
 # Purpose: lets a local AI tool (Claude Desktop, Cursor, Cline, Windsurf,
 # Zed, …) drive every Jambubrowser use case — audits, browser sessions,
 # deep research, memory, DCM mesh inference, simulation compute, VPN —
-# through the 52-tool MCP surface, using the SAME Python backend the
+# through the 54-tool MCP surface, using the SAME Python backend the
 # macOS desktop app talks to.
 #
 # The launcher resolves, in order:
@@ -20,6 +20,8 @@
 #
 # Env knobs:
 #   JAMBU_ENGINE_URL     reuse a running engine (e.g. the macOS app's)
+#   JAMBU_API_KEY        engine API key forwarded as Bearer to guarded
+#                        routes (needed when JAMBU_WEBDATA_AUTH=required)
 #   JAMBU_MCP_PROFILE    full (default) | curated | developer
 #   JAMBU_DB_PATH        engine DB (launcher default: ~/.jambubrowser/rag_data.db)
 #   JAMBU_VAULT_KEY      vault key (else the engine prompts/fails closed)
