@@ -25,7 +25,6 @@ produce config variants and run them through the agent without code changes.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
@@ -33,9 +32,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Optional
 
-from backend.llm import ChatMessage, Role, Usage, get_default
 from backend.core.untrusted import fence_untrusted
+from backend.llm import ChatMessage, Role, Usage, get_default
 
+from .builtin_tools import _teardown_browser
 from .events import (
     AgentEvent,
     EventType,
@@ -52,17 +52,27 @@ from .events import (
     tool_failed,
 )
 from .plan import Plan, PlanStep, StepStatus, decompose_goal, replan
-from .tools import ToolRegistry, get_registry as get_tool_registry
+from .tools import ToolRegistry
+from .tools import get_registry as get_tool_registry
 from .verifier import StepVerdict, verify_step
-from .builtin_tools import _teardown_browser
 
 # Optional harness config import — only used when config-driven mode is active
 try:
-    from .harness import HarnessConfig, MemoryPolicy, ControlFlowSpec, LLMRoutingSpec, PromptConfig  # noqa: F401
+    from .harness import ControlFlowSpec, HarnessConfig, LLMRoutingSpec, MemoryPolicy, PromptConfig  # noqa: F401
 except ImportError:
     HarnessConfig = None  # type: ignore
 
 log = logging.getLogger("jambu.agent.loop")
+
+
+# Tools whose result is *evidence about the live web*. When one of these ran,
+# a plan-time final answer is stale by construction, so the run synthesises
+# from the observations even if the planner wrote an answer.
+_OBSERVATION_TOOLS = frozenset({
+    "browser_task", "browser_navigate", "browser_click", "browser_extract",
+    "browser_test_flow", "web_search", "scrape_url", "deep_research",
+    "research_web", "search_multi_engine",
+})
 
 
 
@@ -322,6 +332,7 @@ class Agent:
                     self._prompts.planner_user_template if self._prompts else None
                 ),
             )
+            total_usage = total_usage + getattr(plan, "usage", Usage())
             yield plan_created(run_id, plan.to_dict())
         except Exception as e:
             log.exception("Plan decomposition failed")
@@ -329,8 +340,27 @@ class Agent:
             return
 
         # Step 1..N: Execute the plan.
+        #
+        # The queue is deliberately mutable. A replan used to rebind ``plan``
+        # while the ``for`` loop kept iterating the original list, so every
+        # replacement step was silently skipped. A ``while`` over an index into
+        # the current queue makes the replan real; ``done`` prevents a revised
+        # plan from re-running work that already succeeded, and ``replans`` caps
+        # the recovery loop so a planner that keeps returning the same failure
+        # cannot spin.
         answer_produced = False
-        for step_idx, step in enumerate(plan.steps):
+        queue = list(plan.steps)
+        index = 0
+        done_descriptions: set[str] = set()
+        replans = 0
+        max_replans = 3
+        observed_evidence = False
+        while index < len(queue):
+            step = queue[index]
+            if step.description in done_descriptions and step.tool != "final_answer":
+                step.status = StepStatus.SUCCEEDED
+                index += 1
+                continue
             stopped = budget_exhausted(
                 steps_executed=steps_executed,
                 total_tokens=total_usage.total_tokens,
@@ -345,7 +375,7 @@ class Agent:
 
             outcome = StepOutcome()
             remaining = [
-                s for s in plan.steps[step_idx + 1:] if s.status == StepStatus.PENDING
+                s for s in queue[index + 1:] if s.status == StepStatus.PENDING
             ]
             async for event in self._execute_step(
                 step,
@@ -357,8 +387,6 @@ class Agent:
             ):
                 yield event
 
-            if outcome.plan is not None:
-                plan = outcome.plan
             if outcome.counted:
                 steps_executed += 1
             total_usage = total_usage + outcome.usage
@@ -367,11 +395,33 @@ class Agent:
                 answer_text = outcome.answer_text
                 answer_produced = True
                 break
+            if step.status == StepStatus.SUCCEEDED and step.description:
+                done_descriptions.add(step.description)
+            if (step.tool in _OBSERVATION_TOOLS and step.status == StepStatus.SUCCEEDED
+                    and step.result):
+                observed_evidence = True
+            if outcome.plan is not None:
+                replans += 1
+                if replans > max_replans:
+                    yield log_event(run_id, "warn", f"max_replans={max_replans} reached")
+                    break
+                plan = outcome.plan
+                total_usage = total_usage + getattr(plan, "usage", Usage())
+                queue = list(plan.steps)
+                index = 0
+                continue
+            index += 1
 
         # If no final_answer step ran, synthesize an answer from what was
-        # observed rather than reporting nothing.
-        if not answer_produced:
-            answer_text = await self._synthesize(query, plan, total_usage)
+        # observed rather than reporting nothing. The same synthesis runs when
+        # a browsing tool produced evidence, because a plan-time answer cannot
+        # contain anything the browser learned.
+        observed = observed_evidence
+        if not answer_produced or observed:
+            synthesized = await self._synthesize(query, plan, total_usage)
+            synthesis_ok = bool(synthesized.strip()) and not synthesized.startswith("(synthesis")
+            if synthesis_ok or not answer_produced:
+                answer_text = synthesized
             total_usage = total_usage + Usage(
                 prompt_tokens=int(getattr(self, "_last_synth_usage", Usage()).prompt_tokens),
                 completion_tokens=int(getattr(self, "_last_synth_usage", Usage()).completion_tokens),
@@ -480,9 +530,15 @@ class Agent:
         step.result = tool_result.to_dict()
         yield tool_called(run_id, step.tool, step.args, tool_result.to_dict())
         outcome.counted = True
-        outcome.usage = Usage(  # rough attribution from whatever the tool reported
-            prompt_tokens=int(tool_result.metadata.get("prompt_tokens", 0) or 0),
-            completion_tokens=int(tool_result.metadata.get("completion_tokens", 0) or 0),
+        tool_usage = tool_result.metadata.get("usage") or {}
+        prompt_tokens = int(tool_usage.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(tool_usage.get("completion_tokens", 0) or 0)
+        outcome.usage = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=int(tool_usage.get("total_tokens") or
+                             prompt_tokens + completion_tokens),
+            cost_usd=float(tool_usage.get("cost_usd", 0.0) or 0.0),
         )
         collect_sources(tool_result, outcome.sources)
 
@@ -493,6 +549,7 @@ class Agent:
             ),
         )
         step.verification = verdict.to_dict()
+        outcome.usage = outcome.usage + getattr(verdict, "usage", Usage())
         yield step_verified(run_id, step.to_dict(), verdict.to_dict())
 
         # A verdict that says the step did not advance replans the rest of the
@@ -514,6 +571,10 @@ class Agent:
 
         if step.tool == "final_answer":
             text, extra = extract_answer(tool_result)
+            if not str(text or "").strip():
+                # The planner was told to leave the answer empty; the
+                # synthesis pass fills it from the observations.
+                return
             outcome.answer_text = text
             outcome.sources.extend(extra)
             outcome.answer_produced = True
@@ -612,7 +673,9 @@ class Agent:
         """Synthesize a final answer from the plan's observations when no
         explicit final_answer step was provided."""
         from backend.core.observations import (
-            quarantine_enabled, quarantine_observation, registry_chat,
+            quarantine_enabled,
+            quarantine_observation,
+            registry_chat,
         )
 
         obs_parts: list[str] = []

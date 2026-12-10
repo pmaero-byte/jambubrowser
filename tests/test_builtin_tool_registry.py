@@ -57,6 +57,7 @@ EXPECTED_TOOLS = {
     "final_answer",
     # browser actions
     "browser_navigate", "browser_click", "browser_extract", "browser_fill",
+    "browser_task",
     # browser testing
     "browser_test_flow", "browser_test_plan", "browser_import_playwright",
 }
@@ -116,7 +117,8 @@ class TestGrouping:
         (_register_goals, {"goal_set", "risk_check"}),
         (_register_answer, {"final_answer"}),
         (_register_browser_actions, {"browser_navigate", "browser_click",
-                                     "browser_extract", "browser_fill"}),
+                                     "browser_extract", "browser_fill",
+                                     "browser_task"}),
         (_register_browser_testing, {"browser_test_flow", "browser_test_plan",
                                      "browser_import_playwright"}),
     ]

@@ -72,7 +72,7 @@ class TestLocalWorkspaces:
         monkeypatch.delenv("ALLOW_LOCAL_WORKSPACES", raising=False)
         monkeypatch.delenv("JAMBU_ALLOW_LOCAL_WORKSPACES", raising=False)
         from backend.core.security import is_safe_file_url
-        assert is_safe_file_url("file:///Users/prabaharan/x.html") is False
+        assert is_safe_file_url("file:///Users/example/x.html") is False
 
 
 class TestIdleTTL:

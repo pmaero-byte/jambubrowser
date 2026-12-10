@@ -106,6 +106,31 @@ ACTION_OUTCOME = ExtractionSchema("action_outcome", [
           description="Any error message shown to the user, verbatim."),
 ])
 
+BROWSER_TASK_RESULT = ExtractionSchema("browser_task_result", [
+    Field("status", "enum", choices=("done", "max_steps", "needs_approval",
+                                     "blocked", "error"), role="control",
+          description="How the browser task ended."),
+    Field("steps", "int", role="control",
+          description="How many browser actions were attempted."),
+    Field("answer", "str", 600,
+          description="What the browsing run concluded, as data."),
+    Field("target", "str", 200,
+          description="The element name that needed approval, if any."),
+    Field("reason", "str", 200,
+          description="The refusal reason, if any."),
+    Field("security_grade", "enum", choices=("A", "B", "C", "D", "F"),
+          role="control",
+          description="Deterministic security-gap grade for the tested page."),
+    Field("security_score", "int", role="control",
+          description="Security-gap score from 0 to 100."),
+    Field("critical_gaps", "int", role="control",
+          description="Number of critical gaps reported."),
+    Field("high_gaps", "int", role="control",
+          description="Number of high-severity gaps reported."),
+    Field("top_gaps", "list[str]", 200, 6,
+          description="At most six gap titles, as data."),
+])
+
 
 # --------------------------------------------------------------------------
 # Registry
@@ -113,6 +138,7 @@ ACTION_OUTCOME = ExtractionSchema("action_outcome", [
 
 ALL_SCHEMAS: List[ExtractionSchema] = [
     PAGE_FACTS, SEARCH_RESULTS, ARTICLE_FACTS, LISTING, ACTION_OUTCOME,
+    BROWSER_TASK_RESULT,
 ]
 
 BY_NAME: Dict[str, ExtractionSchema] = {s.name: s for s in ALL_SCHEMAS}
@@ -145,7 +171,7 @@ SCHEMA_FOR_TOOL: Dict[str, ExtractionSchema] = {
     "scrape": PAGE_FACTS,
     "research": ARTICLE_FACTS,
     "browse": PAGE_FACTS,
-    "browser_task": PAGE_FACTS,
+    "browser_task": BROWSER_TASK_RESULT,
     "browser_test_flow": ACTION_OUTCOME,
 }
 

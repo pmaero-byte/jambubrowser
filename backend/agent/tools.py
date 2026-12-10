@@ -10,9 +10,7 @@ or OpenAI) and dispatches calls back through the registry.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
-import json
 import logging
 import time
 import traceback
@@ -79,10 +77,36 @@ class Tool:
         started = time.monotonic()
         try:
             data = await self.handler(**kwargs)
-            self.success_count += 1
             duration = (time.monotonic() - started) * 1000
             self.total_duration_ms += duration
-            return ToolResult(success=True, data=data, duration_ms=duration)
+            metadata: dict = {}
+            if isinstance(data, dict):
+                usage = data.get("usage")
+                if isinstance(usage, dict):
+                    metadata["usage"] = usage
+            # Browser helpers historically returned {"error": ...} or a
+            # status such as "blocked"/"needs_approval" as a *successful*
+            # Python value. The loop's deterministic failure branch never
+            # fired, and the UI labelled the step "succeeded". Treat those
+            # shapes as typed failures; the data is still available.
+            status = ""
+            error = None
+            if isinstance(data, dict):
+                status = str(data.get("status") or "").lower()
+                error = data.get("error")
+            failed = bool(error) or status in {
+                "error", "blocked", "failed", "needs_approval",
+            }
+            if failed:
+                self.failure_count += 1
+                return ToolResult(
+                    success=False, data=data,
+                    error=str(error or status or "tool reported failure"),
+                    duration_ms=duration, metadata=metadata,
+                )
+            self.success_count += 1
+            return ToolResult(success=True, data=data, duration_ms=duration,
+                              metadata=metadata)
         except Exception as e:
             self.failure_count += 1
             duration = (time.monotonic() - started) * 1000

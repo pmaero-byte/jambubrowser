@@ -1084,8 +1084,11 @@ class TestArtifactsAndContext:
                 return cls()
 
             async def get_session(self, sid, mode=None, privacy_level=None,
-                                  context_options=None):
+                                  context_options=None, egress_mode=None,
+                                  reap=True):
                 captured["context_options"] = context_options
+                captured["egress_mode"] = egress_mode
+                captured["reap"] = reap
                 return FakeBrowserSession()
 
         monkeypatch.setattr(browser_mod.BrowserManager, "get_instance",
@@ -1100,6 +1103,7 @@ class TestArtifactsAndContext:
         assert captured["context_options"]["storage_state"] == {"cookies": [], "origins": []}
         assert captured["context_options"]["record_har_path"].endswith("network.har")
         assert captured["context_options"]["service_workers"] == "block"
+        assert captured["reap"] is False
         assert captured["trace_started"] is True
 
         result = run(service.close(session.id))

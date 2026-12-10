@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
-from backend.llm import ChatMessage, Role, get_default
+from backend.llm import Usage, get_default
 
 
 class StepStatus(str, Enum):
@@ -54,6 +54,9 @@ class PlanStep:
 class Plan:
     steps: list[PlanStep] = field(default_factory=list)
     raw_response: str = ""
+    #: Token/cost usage of the completion that produced this plan. The loop
+    #: adds it to the run budget; previously planner tokens were discarded.
+    usage: Usage = field(default_factory=Usage)
 
     def is_empty(self) -> bool:
         return len(self.steps) == 0
@@ -95,9 +98,10 @@ Respond with a JSON object (no markdown fencing) of the form:
 Rules:
 - 1 to {max_steps} steps, no more
 - Each step must either call a tool OR be a final synthesis step (tool=null, args={{"text": "<final answer>"}})
-- The last step's tool should typically be "final_answer" with text="<your final answer to the user>"
+- The last step should typically be "final_answer" with text="" — the runtime fills it from the observations. Do not guess the answer before the tools have run.
 - Be concrete. If the goal requires research, include a "web_search" step first.
-- If the goal is just a question, you can have a single "final_answer" step.
+- If the goal requires interacting with a live page, use "browser_task" with the URL and the goal.
+- If the goal is just a question, you can have a single "final_answer" step with text.
 """
 
 
@@ -152,7 +156,9 @@ async def decompose_goal(
             temperature=0.2,
             max_tokens=1500,
         )
-        return _parse_plan_response(resp.content, raw=resp.content)
+        plan = _parse_plan_response(resp.content, raw=resp.content)
+        plan.usage = resp.usage
+        return plan
     except Exception as e:
         # Fallback: single-step plan that just synthesizes an apology
         return Plan(
@@ -246,14 +252,16 @@ async def replan(
         tool_descriptions=_describe_tools(available_tools),
     )
     try:
-        from backend.llm import get_default, ChatMessage, Role
+        from backend.llm import ChatMessage, Role, get_default
         llm = get_default()
         resp = await llm.chat(
             [ChatMessage(role=Role.USER, content=prompt)],
             temperature=0.2,
             max_tokens=1500,
         )
-        return _parse_plan_response(resp.content, raw=resp.content)
+        plan = _parse_plan_response(resp.content, raw=resp.content)
+        plan.usage = resp.usage
+        return plan
     except Exception as e:
         # Last-resort: terminate with apology
         return Plan(steps=[

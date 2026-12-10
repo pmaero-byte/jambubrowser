@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from backend.llm import ChatMessage, Role, get_default
+from backend.llm import ChatMessage, Role, Usage, get_default
 
 from .plan import PlanStep
 
@@ -21,6 +21,8 @@ class StepVerdict:
     confidence: float = 0.0
     feedback: str = ""
     suggested_next_action: str = ""
+    #: Usage of the verification completion, if one ran.
+    usage: Usage = field(default_factory=Usage)
 
     def to_dict(self) -> dict:
         return {
@@ -94,7 +96,9 @@ async def verify_step(
             temperature=0.1,
             max_tokens=400,
         )
-        return _parse_verdict(resp.content)
+        verdict = _parse_verdict(resp.content)
+        verdict.usage = resp.usage
+        return verdict
     except Exception as e:
         # On verification failure, default to "advanced=True" with low confidence
         return StepVerdict(advanced=True, confidence=0.4, feedback=f"verification error: {e}")
