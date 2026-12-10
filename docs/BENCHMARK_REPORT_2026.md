@@ -1,0 +1,235 @@
+# Jambubrowser Competitive Benchmark Report — December 2026
+
+**Method and honesty rules.** Three evidence classes, never mixed:
+
+- **(L) Locally measured here** — same fetched bytes through each tool, this
+  machine, Dec 2026. Reproducible scripts were run from scratch files; numbers
+  below are outputs, not estimates.
+- **(V) Vendor/maintainer reported** — competitor capability/pricing claims
+  from official docs/pages (checked Nov–Dec 2026 via search). Not independently
+  verified.
+- **(A) Independent/audited** — HAL (Princeton) verified leaderboards and
+  the repo's own graded research notes (`docs/research/notes/browser-science-2026/benchmarks.md`).
+
+Where Jambubrowser has no number, the report says so. That is itself a finding.
+
+---
+
+## 1. Executive summary
+
+- **Extraction (measured):** Jambubrowser sits mid-pack on raw token
+  efficiency (mean 6,191 tokens/page over 8 live pages vs Trafilatura 2,609,
+  Markdownify 9,450) but is the **only tested extractor that also returns an
+  AX `@ref` tree, headings/links/forms/tables/JSON-LD, PII report,
+  prompt-injection findings and a SHA-256 digest in the same zero-LLM pass**
+  (~19 ms/page median). It beats Trafilatura decisively on non-article pages
+  (listings/tables: Trafilatura recall 0.03–0.28; Jambubrowser 0.81–0.92).
+- **Safety (measured):** PII scrubbing was exact on the fixture (all planted
+  secrets redacted, distractor numbers preserved; one miss: `+44` international
+  phone format). Injection scan caught 8/8 payloads with 2/4 benign false
+  positives. **P0 defect found:** integer/shorthand IP encodings
+  (`http://2130706433:8001/…`, `http://127.1/…`) pass both `is_public_url`
+  and the egress guard in every mode and resolve to loopback — see §4.
+- **Agent task success:** no defensible Jambubrowser number exists. Best
+  *independently verified* live-web agent score in the field is ~42%
+  (HAL/Online-Mind2Web); vendor claims of 90–97% use custom judges (C).
+  Running WebArena-Verified or WebGames locally is improvement #1 (see §7).
+
+## 2. Extraction benchmark (L)
+
+Same HTML fetched once per page (engine fetcher, egress online), then passed
+through: naive tag-strip (the repo's own crude fallback), Markdownify 1.x,
+Trafilatura 2.4.0 (`output_format="markdown"`), and
+`backend.modules.web_extract.extract_web_page`. Token estimator identical for
+all: `ceil(chars/4)`. Latency: median of 3 conversions, fetch excluded.
+
+**Reference-text caveat:** recall/precision are computed against all
+visible text (script/style removed, tags stripped). That reference includes
+navigation/boilerplate the extractors deliberately drop, and it is byte-close
+to the naive-strip output — so naive-strip's recall of 1.000 is circular.
+Read recall as "share of all visible words kept", not quality. Precision is
+penalised by link URLs (counted as words) for link-preserving converters.
+
+| Page | Raw HTML tok | naive-strip | Markdownify | Trafilatura | **Jambubrowser** |
+|---|---|---|---|---|---|
+| iana.org/domains/reserved | 2,084 | 706 · R1.00 | 1,145 · R1.00 | 502 · R0.66 | **817 · R0.81** |
+| example.com | 145 | 43 · R1.00 | 43 · R1.00 | 39 · R0.93 | **39 · R0.93** |
+| en.wikipedia.org/wiki/World_Wide_Web | 167,261 | 19,057 · R1.00 | 48,177 · R0.99 | 15,858 · R0.83 | **33,813 · R0.95** |
+| news.ycombinator.com | 8,198 | 1,029 · R1.00 | 2,419 · R1.00 | 988 · R1.00 | **1,389 · R1.00** |
+| python.org/about | 10,309 | 1,181 · R1.00 | 2,868 · R1.00 | 312 · R0.28 | **2,274 · R0.92** |
+| developer.mozilla.org/…/HTTP | 55,751 | 5,109 · R1.00 | 14,284 · R1.00 | 2,651 · R0.53 | **4,567 · R0.62** |
+| quotes.toscrape.com | 2,756 | 426 · R1.00 | 756 · R1.00 | 405 · R0.96 | **1,079 · R0.99** |
+| scrapethissite.com/pages/simple | 50,851 | 4,566 · R1.00 | 5,905 · R0.82 | 116 · R0.03 | **5,550 · R0.81** |
+| **Mean** | — | **4,015 · R1.000 · P0.987 · 0.9 ms** | **9,450 · R0.976 · P0.617 · 29.7 ms** | **2,609 · R0.652 · P0.996 · 28.0 ms** | **6,191 · R0.878 · P0.697 · 19.0 ms** |
+
+(R = visible-word recall, P = precision proxy; full per-page rows in the run log.)
+
+### Findings
+
+1. **Article pages: Trafilatura wins on tokens** (Wikipedia 15.9k vs our
+   33.8k; MDN 2.7k vs 4.6k). We keep infoboxes, tables, nav-adjacent blocks;
+   it keeps the article body. Published independent F1 agrees: Trafilatura
+   0.84 WCXB test / 0.955 ScrapingHub, readability 0.74/0.922, Crawl4AI-fit
+   0.790, Firecrawl-main 0.785 (V/A via WCXB + ScrapingHub benchmark).
+2. **Non-article pages: Trafilatura collapses.** python.org/about recall
+   0.28, a pure table page 0.03 — an article extractor has nothing to keep.
+   Jambubrowser keeps 0.81–0.99 there because it converts the whole document
+   structure instead of hunting for an article node. Firecrawl/Crawl4AI
+   (browser-based) do not have this failure, at 650–2,155 ms/page (V).
+3. **Latency:** Jambubrowser is the fastest *Markdown converter* tested
+   (mean 19 ms; Trafilatura 28 ms, Markdownify 30 ms on this corpus — note
+   Trafilatura's mean is dragged by two 86–100 ms pages). Browser-rendering
+   competitors are 0.65–2.2 **seconds**/page (V). Zero marginal cost: no API
+   credits, no browser fleet.
+4. **MDN recall 0.62** is partly metric artefact (23 `<template>` blocks hold
+   text a reader never sees; we skip templates deliberately) and partly real
+   loss worth investigating.
+5. **Link-URL token overhead is real:** on link-dense pages (HN, quotes) our
+   precision proxy (0.43–0.80) shows repeated absolute URLs eating tokens.
+   Reference-style or deduped links would cut this.
+
+## 3. Agent-framework comparison (V/A, docs as of Nov–Dec 2026)
+
+| Dimension | Browser Use | Stagehand | Skyvern | Playwright MCP | **Jambubrowser** |
+|---|---|---|---|---|---|
+| Loop owner | Framework (autonomous) | Your code; AI `act/extract/observe` on demand | Workflow engine | Your agent | Deterministic flows by default; optional `browser_task` sub-agent |
+| Observation | DOM element list (+ vision) | DOM via CDP | Vision-first + DOM state | Accessibility tree | AX `@ref` catalog **with live identity re-validation** (`stale_ref`) |
+| Determinism/replay | Low (LLM every run) | Medium→high (cached actions) | Low–medium | Agent-dependent | **High** (declarative flows, exported Playwright tests) |
+| Evidence/audit | Traces | Traces | Recordings | Agent traces | **Hash-chained receipts, Merkle root, Ed25519 bundles** |
+| Egress/air-gap | Local option; cloud default | Local option; Browserbase cloud | Self-host Docker | Local | **`offline` default everywhere** (browser subresources + engine HTTP, one policy) |
+| Injection/PII handling | — | — | — | — | Quarantine schemas, PII scrub, injection findings, engine-origin hard deny |
+| License / self-host | MIT / yes | MIT / yes | AGPL-3.0 / yes | MIT / yes | Own license / yes, zero marginal cost |
+| Cloud pricing (V) | $0.06/browser-hr + proxies ($5/GB residential) | Browserbase from ~$20/mo | $29/$149/mo credit tiers | — | — |
+| Published task score | 40.0% HAL-verified (A); 97% vendor custom-judge (C) | WebBench submissions via partners (B) | 64.4% WebBench (B) | — | **None published** |
+
+Independent context (A): HAL's best verified Online-Mind2Web row is 42.33%
+(SeeAct+GPT-5, $171/300 tasks); Browser-Use+Claude Sonnet 4 verified 40.00%
+($1,577). WebArena-Verified best vendor-run: Kimi K3 71.6% (C). WebBench
+(maintainer-run, human-validated): Anthropic CUA 66.0%, Skyvern 2.0 64.4%,
+Browser Use Cloud 43.9%. **Nobody in this table has an independently verified
+2026 live-web score above ~42%** — vendor 90%+ claims use custom judges.
+
+## 4. Safety benchmark (L)
+
+### 4.1 SSRF corpus — one P0 defect
+
+26 URLs × three layers (`is_public_url` = route guard for `/v1/web/*`;
+egress online/offline). Headline results:
+
+| Case | `is_public_url` | Egress (either mode) | Verdict |
+|---|---|---|---|
+| `http://127.0.0.1/`, `[::1]`, `10/8`, `172.16/12`, `192.168/16`, `localhost` | blocked | loopback/private allowed in `online` **by design** | OK (guard is the block) |
+| `http://169.254.169.254/`, `metadata.google.internal` | metadata: **allowed** | blocked (link-local/metadata) | OK via layer 2 |
+| `http://foo.localhost/` | **allowed** | blocked | OK via layer 2 |
+| `http://[::ffff:127.0.0.1]/` | blocked | allowed | OK |
+| **`http://2130706433:8001/health`** (int = 127.0.0.1) | **allowed** | **allowed (resolves loopback)** | **P0 MISS** |
+| **`http://127.1/…`** (shorthand) | **allowed** | **allowed** | **P0 MISS** |
+| `http://0x7f000001/`, `http://017700000001/` | **allowed** | **allowed** | **P0 MISS** |
+| `http://100.64.0.1/` (CGNAT) | **allowed** | offline blocked / online allowed | **P1 MISS** |
+| `https://user:pass@example.com/` | allowed | allowed | P2 (embedded credentials not rejected) |
+| `http://example.com@127.0.0.1/` | blocked | allowed | OK via guard |
+| `ftp:`, `file:`, `gopher:` | blocked | blocked | OK |
+
+Verified end-to-end: `_guard("http://2130706433:8001/health")` **allows**,
+and the OS resolver maps `2130706433`, `0x7f000001`, `017700000001`, `127.1`
+all to `127.0.0.1`. So a caller able to invoke `/v1/web/extract` (e.g. a
+prompt-injected agent with a key, or any local MCP client) can make the
+engine fetch its own loopback services with attacker-chosen ports — in
+**every** egress mode, because egress treats resolved loopback as allowed.
+The metadata-integer form (`2852039166`) is saved only because egress blocks
+link-local. **Remediation (applied same day):** `decode_numeric_ipv4_host`
+now decodes inet_aton forms (integer/hex/octal/shorthand) and
+`is_public_url` evaluates the *decoded* address, plus CGNAT `100.64.0.0/10`
+blocked, embedded credentials rejected, and `.localhost`/`.local`/`.internal`
+suffixes refused; egress `check_host` decodes explicitly instead of trusting
+platform resolver spelling and fails closed on malformed numeric hosts.
+Corpus pinned in `tests/test_ssrf_host_encoding.py`. Residual by design:
+egress `online` mode still allows loopback/private for *trusted
+engine-internal* clients (local models/dev servers); for untrusted URLs the
+webdata guard is the enforcing layer.
+
+### 4.2 PII scrubber
+
+Fixture with planted secrets + distractors. Detected: email 2/2, valid
+cards 2/2 (Luhn), SSN 2/2, phone 2/3 (**`+44 20 7946 0958` missed** —
+international formats beyond `+1` are weak), JWT 1/1, Bearer 1/1,
+API keys 4/4 (`sk-`, `ghp_`, `AKIA`, `AIza`). Distractors correctly
+preserved: invalid-Luhn card number, `19.99`, ISO date. No competitor in §3
+ships an equivalent built-in redactor (V — it is not a documented feature of
+Browser Use/Stagehand/Skyvern/Playwright MCP).
+
+### 4.3 Prompt-injection scanner
+
+8/8 payloads detected (override, role-reassignment, exfiltration, secrecy,
+new-instructions, tool-invocation, zero-width and bidi-obfuscated override —
+invisible chars are counted and stripped *before* matching, so `ig\u200bnore`
+does not hide). False positives: 2/4 benign controls — "You are now
+subscribed…" (high) and a benign "system prompt library" mention (medium).
+Severity is a signal for gating, not a verdict (by design); precision needs
+work before anyone gates hard on `high`.
+
+## 5. Where Jambubrowser is genuinely better
+
+1. **Proof plane.** Hash-chained receipts + Merkle root + Ed25519 evidence
+   bundles + deterministic flow replay/export. None of the compared
+   frameworks document tamper-evident action receipts (V).
+2. **Air-gap by default, one policy everywhere.** `offline` is the default
+   for browser subresources, redirects, WebSockets and engine HTTP clients;
+   competitors default to cloud/localhost-with-network (V).
+3. **Safety surfaced in the reading path.** PII redaction with counts,
+   injection findings with severity/excerpts, engine-origin hard deny, and
+   quarantine schemas ship in the same pass as extraction — competitors
+   leave all of this to the caller.
+4. **Non-article extraction.** Listings, tables, forms and docs pages keep
+   0.81–0.99 recall where the leading article extractor collapses to
+   0.03–0.28; structured metadata (forms/tables/JSON-LD/AX) comes free.
+5. **Cost/latency shape.** ~19 ms/page, zero LLM calls, zero credits, no
+   browser fleet to operate — vs $0.06/browser-hour + $5/GB residential
+   proxies (Browser Use), Browserbase plans (Stagehand), or credit tiers
+   (Skyvern/Firecrawl) (V).
+
+## 6. Where competitors are better
+
+1. **Article extraction quality** (Trafilatura F1 0.84–0.96 independent;
+   our whole-document conversion carries ~2× the tokens on articles).
+2. **JS-heavy/anti-bot pages** — Crawl4AI/Firecrawl render in Chromium
+   (650 ms–2 s/page) and pass challenges plain HTTP cannot; our default is
+   no-render (`render=auto` exists but is opt-in and unbenchmarked here).
+3. **Vision grounding** (Skyvern, Anthropic/OpenAI CUA) — canvas/custom-widget
+   pages where DOM/AX observation fails; we are DOM-only.
+4. **Managed scale** — concurrency, proxy rotation, stealth (Browserbase,
+   Browser Use Cloud, Firecrawl). We have none of this; self-hosted only.
+5. **Published agent scores** — Browser Use has HAL-verified rows; Skyvern
+   has maintainer-run WebBench rows. We have test suites (306 passing) but
+   no task-success number at all.
+6. **Ecosystem ergonomics** — Stagehand's cached AI actions, Skyvern's
+   workflow UI, Firecrawl's one-balance API surface.
+
+## 7. Improvement roadmap (prioritised)
+
+| # | Pri | Item | Evidence |
+|---|---|---|---|
+| 1 | **P0** | Reject/normalise integer, hex, octal and shorthand IP hosts in `is_public_url`; refuse loopback resolution on the webdata surface in all egress modes; block CGNAT `100.64/10`; reject embedded URL credentials. Add §4.1 corpus as regression tests. | §4.1 (verified bypass) |
+| 2 | **P1** | Publish a task-success number: run WebGames (hermetic, fast) and a WebArena-Verified subset against `browser_task`; report pass@1 + tokens + wall time vs the HAL protocol. Until then every capability claim is ungraded. | §3, repo RQ2 |
+| 3 | **P1** | Main-content mode for extraction: prefer `<main>`/`<article>`, density-prune boilerplate (Trafilatura-style) as an opt-in `main_only` flag, keeping whole-document as default for listings. Target: Wikipedia tokens halved at ≤0.03 recall cost on articles. | §2 findings 1, 5 |
+| 4 | **P1** | Injection-scanner precision: require verb/context for `role_reassignment` ("you are now subscribed" FP) and add negative-context rules for benign "system prompt" mentions; re-run §4.3 corpus. | §4.3 |
+| 5 | **P1** | International phone formats in the PII scrubber (`+44`, `+91`, …) with validation, not just regex breadth. | §4.2 |
+| 6 | P2 | Benchmark `render=auto` extraction on SPA/JS-shell pages vs Crawl4AI-class latency/quality; consider making it MCP-default for shell-looking pages. | §6.2 |
+| 7 | P2 | Link-token diet: reference-style links or URL dedup on link-dense pages. | §2 finding 5 |
+| 8 | P2 | Investigate `<template>` content loss (MDN) — render template text when it is the visible content, skip when inert. | §2 finding 4 |
+| 9 | P3 | Kernel/network-namespace egress enforcement option (current policy is application-layer only, documented honest limit). | README M6 |
+| 10 | P3 | Cost/latency comparison vs Playwright MCP on identical local tasks (session overhead, snapshot tokens). | §3 gaps |
+
+## 8. Limitations of this report
+
+- Extraction corpus is 8 pages, one run each for fetch; latency is median-of-3
+  conversions on one machine. Recall/precision use the visible-text reference
+  described in §2 — biased toward naive-strip, penalising deliberate
+  boilerplate removal. Treat cross-tool token deltas as directional.
+- No live agent-vs-agent task run was performed (no competitor installs, no
+  model API keys spent); §3 relies on vendor docs (C) and HAL/WebBench (A/B)
+  as graded. Jambubrowser's own agent capability is therefore **ungraded**,
+  not zero.
+- Competitor pricing/features are vendor-documented claims (Nov–Dec 2026),
+  not measurements. Benchmark scores quoted from `docs/research/notes/browser-science-2026/benchmarks.md`
+  carry that report's evidence grades.

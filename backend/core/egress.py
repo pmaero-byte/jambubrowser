@@ -198,12 +198,25 @@ class EgressPolicy:
         if host in _LOOPBACK_HOSTS:
             return EgressDecision(True, "loopback", mode.value, host=host, port=port)
 
-        # Literal IPs are checked without DNS.
+        # inet_aton numeric spellings (2130706433, 0x7f000001, 127.1 …) decode
+        # deterministically here rather than trusting the platform resolver
+        # to spell them the same way the connect path will. Malformed numeric
+        # forms fail closed instead of falling through to a DNS lookup.
         try:
-            literal = ipaddress.ip_address(host)
-            addresses = [str(literal)]
+            from backend.core.security import decode_numeric_ipv4_host
+
+            decoded = decode_numeric_ipv4_host(host)
         except ValueError:
-            addresses = self._resolve(host, port)
+            return EgressDecision(False, "invalid_host_encoding", mode.value, host=host, port=port)
+        if decoded is not None:
+            addresses = [str(decoded)]
+        else:
+            # Literal IPs are checked without DNS.
+            try:
+                literal = ipaddress.ip_address(host)
+                addresses = [str(literal)]
+            except ValueError:
+                addresses = self._resolve(host, port)
 
         if not addresses:
             # Cannot prove the destination is local. Fail closed for the two
