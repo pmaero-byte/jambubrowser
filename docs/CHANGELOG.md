@@ -4,6 +4,127 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Fixed — P0 truth and availability tranche (2026-11-14)
+
+- **`browser_session_snapshot(gaps=true)` works.** The MCP wrapper now routes
+  full snapshots to a full-catalog renderer and only uses the compact
+  renderer when `compact`/`delta` is requested. The gap report no longer
+  crashes on a string `text` field or silently drops the catalog.
+- **`compact_observation(max_tokens=…)` terminates.** The halving loop now
+  bounds iterations, drops the last row instead of keeping it forever, and
+  records `rows`/`delta`/`budget` omission. A 300-character URL with
+  `max_tokens=1` returns in milliseconds instead of blocking the event loop.
+- **The manager reaper no longer kills active agent sessions.**
+  `BrowserManager.get_session(..., reap=False)` is used by the agent service;
+  the service's own idle clock and in-flight state remain authoritative.
+- **Token and cost budgets are real.** Planner, verifier, replanner and
+  `browser_task` inner calls propagate `Usage`; the loop adds
+  `total_tokens`/`cost_usd`, and `max_tokens` can actually fire.
+- **Browser failures are typed.** A tool returning `{"error": ...}` or
+  `status` in `error|blocked|failed|needs_approval` is now a failed
+  `ToolResult`, so the deterministic replan path and the UI no longer report
+  “succeeded” for a blocked or failed browser action.
+- Regression coverage: `tests/test_p0_truth.py` plus the browser/MCP/agent
+  suites (692 passed, 2 skipped in the targeted run).
+
+### Research — browser science and gap report (2026-11-14)
+
+- Added `docs/research/browser-science-gaps-2026.md`: a 2026 review of browser
+  agent benchmarks, observation/grounding, architectures, local models,
+  platform/protocols, security/air-gap and products, followed by 19
+  evidence-backed gaps in the current `agent-browser-p0` working tree and a
+  90-day plan.
+- Added ten supporting notes under
+  `docs/research/notes/browser-science-2026/` (six external reviews, four
+  code audits).
+- Corrected the public evidence framing: independent live-web capability is
+  ~42%, not 90–97%; Playwright 1.63/1.64 already ships the AX snapshot/ref
+  primitives Jambu hand-rolled; MCP 2026-07-28 and WebMCP are current.
+
+### Added — single egress, air-gapped local mode, and security gaps (2026-11-13)
+
+- **One egress policy.** `backend/core/egress.py` defines `offline`
+  (loopback only, the default), `local` (loopback + RFC1918/ULA), and
+  `online` (explicit public internet). Browser navigation, subresources,
+  redirects, WebSockets and `api` steps use it through `NetworkPolicy`; engine
+  HTTP clients use it through `make_async_client`/`GuardedAsyncTransport`.
+- **Per-session network mode.** `POST /browser/sessions`,
+  `/browser/sessions/run`, `/browser/sessions/matrix`, the MCP tools and the
+  native `browser_task` accept `network_mode`; the Agent Browser pane exposes
+  Offline / Local LAN / Online.
+- **Egress API.** `GET /egress` and `POST /egress/mode` expose and switch the
+  process policy. `JAMBU_EGRESS_MODE` and `JAMBU_ALLOW_INTERNET` configure it.
+- **Deterministic security-gap report.** `backend/modules/security_gaps.py`
+  reports missing headers, cookie flags, unsafe forms, mixed content, DOM
+  anti-patterns, credential-like storage keys, and — in local modes — a bounded
+  same-origin probe list for exposed development artifacts. It is attached to
+  every `browser_task` result and exposed at
+  `GET /browser/sessions/{id}/gaps` and `?gaps=true`.
+- **UI.** The Agent Browser pane shows the current security grade and top gaps,
+  defaults to `offline`, and refuses pointer input unless Approve is on.
+- **Tests.** `tests/test_egress.py` (mode matrix, DNS, transport guard, browser
+  policy) and `tests/test_security_gaps.py` (passive, active, score).
+
+### Documentation — public research framing (2026-11-13)
+
+- README rewritten as a research project page: abstract, five research
+  questions, six mechanisms under test, an evidence-status table, and an
+  explicit limitations section. Feature inventories now live in the
+  architecture/API references instead of the front page.
+- Added `docs/RESEARCH.md`, a versioned experimental protocol with
+  conditions, metrics, baselines, falsifiers, statistics and threats to
+  validity.
+- Added `CITATION.cff` and a BibTeX entry.
+- Moved the November 2026 readiness report and its ten supporting research
+  notes into `docs/research/`.
+- Replaced the marketing landing page (`docs/index.html`) with a
+  research-oriented page that states what is implemented, what is tested,
+  and what is not claimed.
+- Updated package metadata and sanitised personal filesystem paths from
+  public examples.
+
+### Security — agent-browser P0 hardening (2026-11-13)
+
+- **The engine's own HTTP surface is now unreachable from a browser
+  session.** `is_engine_url()` treats `localhost`, `127.0.0.1`, `::1`,
+  `0.0.0.0`, `host.docker.internal` and the configured
+  `JAMBU_ENGINE_URL` port (plus 8001) as a hard deny in both
+  `BrowserAgentSession._check_navigation()` and the per-request
+  `NetworkPolicy`. This closes the `browser_test_flow(local=true)` →
+  `api GET /vault/credential/full` → `assert_json` oracle.
+- **Assertion messages no longer echo observed values.** `assert_json`
+  reports a SHA-256 fingerprint on mismatch, so an API response cannot be
+  exfiltrated one character at a time.
+- **Decrypted credential reveal is opt-in.** `/vault/credential/full` returns
+  403 unless `JAMBU_VAULT_REVEAL_TOKEN` is configured and presented in
+  `X-Jambu-Vault-Token`, or `JAMBU_ALLOW_CREDENTIAL_REVEAL=1` is set. The
+  Tauri autofill caller forwards the token when present.
+- **Password/OTP/card values are removed from snapshots.** `SNAPSHOT_JS`
+  masks `type=password`, `autocomplete=one-time-code` and `cc-*` values and
+  never derives their accessible name from the value.
+- **Typed text is redacted from receipts.** Receipt details now record
+  length only, not the value.
+- **Refs fail closed on mutation.** Every snapshot clears stale
+  `data-jambu-ref` attributes; before dispatch, `describe_ref()` compares
+  the live tag/name with the catalog and returns `stale_ref` if the element
+  changed. A page can no longer move an approved ref onto "Delete account".
+- **`browser_session_close` works.** The MCP transport now supports
+  `DELETE`, so closing a session no longer leaks it until TTL.
+- **Docker publishes the engine on loopback**, not `0.0.0.0`.
+- **The native agent can browse.** New `browser_task(url, goal)` builtin runs
+  the hardened session in a bounded observe→act loop, returns
+  `needs_approval` for risky elements, and synthesises the final answer
+  from the observations instead of a plan-time guess.
+- **Replanning executes.** The agent loop now iterates a mutable queue, so
+  replacement steps actually run, with a three-replan cap and
+  already-succeeded steps skipped.
+- **Test isolation:** the checkout `.env` no longer leaks
+  `ALLOW_LOCAL_WORKSPACES=true` into security tests.
+
+Still open from the P0 roadmap: consolidation to one browsing surface,
+Snapshot v2 on CDP `Accessibility.getFullAXTree`, MCP 2026-07-28, tabs and
+persistent auth, and the reproducible evaluation harness.
+
 ### Fixed — release readiness (2026-11-10)
 
 - **CDP back/forward navigation** used the history index as the CDP

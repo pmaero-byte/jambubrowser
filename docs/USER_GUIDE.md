@@ -87,7 +87,7 @@ Click **Vault** in the header to access the credential vault.
 1. Enter your master password
 2. Click "Unlock Vault"
 3. Store credentials for websites via the `/login` endpoint
-4. Credentials are encrypted with AES-256-GCM
+4. Credentials are encrypted with Fernet (AES-128-CBC + HMAC-SHA256)
 
 ### Security Features
 - PBKDF2 key derivation (480,000 iterations)

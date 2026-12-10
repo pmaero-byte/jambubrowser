@@ -261,7 +261,7 @@ resolved.
   calls), `local_only` (no network at all).
 - **PII redaction** (email, phone, SSN, card, IP, MAC, passport) and
   **tracking protection** (blocks GA, Facebook Pixel, Mixpanel, …).
-- **Credential vault**: AES-256-GCM, PBKDF2 at 480,000 iterations.
+- **Credential vault**: Fernet (AES-128-CBC + HMAC-SHA256), PBKDF2 at 480,000 iterations.
 - **Tamper-evident audit log**: SHA-256 hash chain over all actions.
 - **SSRF protection**: `is_safe_url()` on every URL-accepting endpoint —
   private IPs, DNS rebinding, unsafe schemes.

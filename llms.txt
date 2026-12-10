@@ -1,0 +1,49 @@
+# Jambubrowser
+
+> A local-first, auditable browser runtime for AI agents, and a research harness
+> for observation identity, bounded authority, and tamper-evident evidence.
+
+Repository: https://github.com/pmaero-byte/jambubrowser
+License: MIT
+Status: research prototype. No standard web-agent benchmark score is claimed.
+
+## Start here
+
+- Research agenda: https://github.com/pmaero-byte/jambubrowser/blob/main/docs/RESEARCH.md
+- Readiness report (November 2026): https://github.com/pmaero-byte/jambubrowser/blob/main/docs/research/agent-browser-readiness-2026.md
+- Browser science and gaps (November 2026): https://github.com/pmaero-byte/jambubrowser/blob/main/docs/research/browser-science-gaps-2026.md
+- Research artifacts index: https://github.com/pmaero-byte/jambubrowser/blob/main/docs/research/README.md
+- Architecture: https://github.com/pmaero-byte/jambubrowser/blob/main/docs/ARCHITECTURE.md
+- Browser sessions: https://github.com/pmaero-byte/jambubrowser/blob/main/docs/BROWSER_SESSIONS.md
+- Air-gap and single egress: https://github.com/pmaero-byte/jambubrowser/blob/main/docs/EGRESS.md
+- MCP tools: https://github.com/pmaero-byte/jambubrowser/blob/main/docs/MCP_TOOLS.md
+- Evidence bundles: https://github.com/pmaero-byte/jambubrowser/blob/main/docs/EVIDENCE.md
+
+## Mechanisms under test
+
+- Ref-addressed observation with live identity validation (`stale_ref`).
+- Observation-driven browser sub-agent (`browser_task`), bounded and approval-aware.
+- Capability-scoped sessions: allowlist, engine-origin denylist, risk gates.
+- Typed quarantine of untrusted web content before synthesis.
+- Hash-chained receipts, Merkle roots, and Ed25519 evidence bundles.
+- Deterministic flow language with clock, throttle, network mocks, and assertions.
+
+## Reproduce
+
+    git clone https://github.com/pmaero-byte/jambubrowser.git
+    cd jambubrowser
+    python3 -m venv .venv && source .venv/bin/activate
+    pip install -r requirements-dev.txt
+    python -m playwright install chromium
+    pytest tests/test_agent_browser_p0.py -q
+
+## Claims we do not make
+
+- No standard web-agent benchmark success rate.
+- No prompt-injection immunity.
+- No production readiness as a general consumer browser.
+- No cross-browser guarantee beyond Chromium.
+
+## Citation
+
+https://github.com/pmaero-byte/jambubrowser/blob/main/CITATION.cff

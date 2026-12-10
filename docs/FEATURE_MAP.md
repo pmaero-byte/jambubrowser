@@ -52,7 +52,7 @@ verifier) with shared memory and budgets, instead of trusting a single model.
   (`backend/agent/evolution.py`) and co-evolution trainer
   (`backend/agent/coevolution.py`) are EXPERIMENTAL: not wired into any
   route, CLI command, or MCP tool — importable as a library only.
-- **6 AI Employees** (`backend/employees/`, 8 files) — SecurityAuditor,
+- **6 specialist reviewers** (`backend/employees/`, 8 files) — SecurityAuditor,
   PerformanceInspector, UXUIReviewer, SEOAnalyzer, AccessibilityAuditor,
   CodeQualityScout. Parallel dispatch from `backend/routes/audit.py`.
 - **Goal orchestrator** (`backend/modules/goal_orchestrator.py`, 593 LOC) —
@@ -273,10 +273,12 @@ federation — the information-access surface a normal browser can't offer.
 - **Privacy manager** (`backend/core/privacy.py`, 433 LOC) — 4 modes
   (Standard / Enhanced / Maximum / Local-Only), PII detection,
   tracking protection, network isolation.
-- **Vault** (`backend/core/vault.py`, 567 LOC) — AES-256-GCM credential
-  storage with PBKDF2 (480k iterations), machine-specific salt.
-- **SSRF protection** (`backend/core/security.py`, 124 LOC) — `is_safe_url`
-  blocks private IPs, DNS rebinding, unsafe schemes on every URL endpoint.
+- **Vault** (`backend/core/vault.py`, 567 LOC) — Fernet (AES-128-CBC +
+  HMAC-SHA256) credential storage with PBKDF2 (480k iterations),
+  machine-specific salt.
+- **SSRF protection** (`backend/core/security.py`) — `is_safe_url`
+  blocks private IPs and unsafe schemes on URL endpoints; the browser
+  request policy additionally resolves hostnames and pins the decision.
 - **Missions** (`backend/modules/missions.py`) — cron-based background
   research scheduler. Fixed 2026-09: create/list/stop round-trip through
   one store, `/mission/start-scheduler` actually starts the loop, the

@@ -1,6 +1,6 @@
 # Jambubrowser in CI
 
-Run AI-employee audits (security, performance, accessibility, SEO, UX,
+Run specialist web audits (security, performance, accessibility, SEO, UX,
 code quality) on every pull request or deploy, gate the build on findings,
 and surface results in GitHub code scanning.
 
@@ -23,7 +23,7 @@ SARIF Viewer already understand.
 - uses: pmaero-byte/jambubrowser@main
   with:
     url: https://staging.example.com
-    mode: quick        # quick = 3 employees, full = 6
+    mode: quick        # quick = 3 reviewers, full = 6
     fail-on: high      # critical | high | medium | low | none
   env:
     OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -34,7 +34,7 @@ SARIF Viewer already understand.
 | Input          | Default            | Description |
 |----------------|--------------------|-------------|
 | `url`          | — (required)       | Page to audit |
-| `mode`         | `quick`            | `quick` (3 employees) or `full` (6 employees) |
+| `mode`         | `quick`            | `quick` (3 reviewers) or `full` (6 reviewers) |
 | `fail-on`      | `high`             | Fail the job at or above this severity; `none` never fails |
 | `engine-url`   | `""`               | Skip installation and use an already-running engine |
 | `llm-provider` | `openai`           | Provider for the locally-started engine |
@@ -69,7 +69,7 @@ remote host), skip installation entirely:
 
 The engine itself is a FastAPI app: `python -m uvicorn
 backend.engine:app --port 8001`. It needs an LLM provider — env vars are
-documented in the [README](../README.md#llm-provider-configuration-v3).
+documented in the [README](../README.md#model-providers).
 
 ---
 

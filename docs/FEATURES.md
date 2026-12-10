@@ -17,7 +17,7 @@ what actually ships, see `FEATURE_MAP.md`.
 - **Deep Web Routing**: Optional SOCKS5 client wrapper (`backend/core/socks.py`) that routes traffic through a user-supplied Tor proxy via `JAMBU_TOR_SOCKS_URL`. No integrated Tor daemon — you bring your own proxy.
 - **Forensic Safety**: Isolated browser sessions with four privacy modes (Standard / Enhanced / Maximum / Local-Only).
 - **Autonomous Risk Assessment**: URL risk pre-screening before visiting (`risk_shield`).
-- **Credential Vault**: Local-only AES-256-GCM encrypted credential storage with auto form-fill.
+- **Credential Vault**: Local-only Fernet (AES-128-CBC + HMAC) encrypted credential storage with auto form-fill.
 
 ## ⚡ Action & Precision (Computer Use)
 - **Visual Grounding**: The agent "sees" the page and identifies buttons/forms.

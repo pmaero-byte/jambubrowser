@@ -12,7 +12,7 @@ jambubrowser/
 │   │   ├── database.py        # SQLite + migrations + memory
 │   │   ├── privacy.py         # PII detection + network isolation
 │   │   ├── audit.py           # Tamper-evident logging
-│   │   ├── vault.py           # AES-256-GCM credential storage
+│   │   ├── vault.py           # Fernet (AES-128-CBC + HMAC) credential storage
 │   │   ├── vector_search.py   # sqlite-vec / numpy fallback
 │   │   ├── sandbox.py         # Sandboxed code execution
 │   │   ├── rate_limiter.py    # Per-endpoint rate limiting

@@ -4,7 +4,7 @@ Date: 2026-10-13 · Machine: M-series macOS · Engine under test: this checkout.
 
 ## What was tested
 
-The Yaadhum AI desktop app (`/Users/prabaharan/yaadhum_ncp/macos_app`, file
+The Yaadhum AI desktop app (`$HOME/yaadhum_ncp/macos_app`, file
 `JambuBrowserView.swift`) drives JambuBrowser through four HTTP calls, all
 against `http://127.0.0.1:8001`:
 

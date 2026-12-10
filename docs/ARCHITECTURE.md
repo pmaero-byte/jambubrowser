@@ -25,41 +25,57 @@ first). Each middleware is pure ASGI and lives under `backend/core/`.
 | `BodySizeLimitMiddleware` | Reject bodies > 2 MB |
 | `RateLimitMiddleware` | Per-IP + per-endpoint token bucket |
 
-SSRF protection runs at the Pydantic layer: every URL-accepting
-endpoint validates through `is_safe_url()` (blocks private IPs,
-localhost, link-local, non-HTTP schemes). See `SECURITY.md` for the
-full threat model.
+URL validation runs through `is_safe_url()` at the route layer (private
+IPs, localhost, link-local, non-HTTP schemes), and browser sessions
+additionally apply a per-request `NetworkPolicy` that resolves hostnames.
+Coverage is not universal: some legacy tool paths still lack a validator.
+See `SECURITY.md` for the current threat model and known gaps.
+
+### Browser egress and security gaps
+
+`backend/core/egress.py` is the single egress policy. `offline` (default)
+allows loopback only; `local` adds RFC1918/ULA; `online` is explicit public
+internet. Browser navigation, subresources, redirects, WebSockets and `api`
+steps consult it through `NetworkPolicy`; engine HTTP clients consult it
+through `make_async_client`/`GuardedAsyncTransport`. The engine's own HTTP
+surface is a separate hard deny for browser sessions.
+
+`backend/modules/security_gaps.py` is the deterministic gap scanner. It reads
+the current DOM, response headers, cookies and a bounded same-origin probe
+list, then returns scored findings with evidence and remediation. It is
+attached to `browser_task` and exposed at `/browser/sessions/{id}/gaps`.
+Neither layer is a kernel firewall or a penetration test; see
+[`EGRESS.md`](EGRESS.md) for the exact claim and limits.
 
 ### Three Pillars (v3.0.0)
 
 The backend was reorganized in v3.0.0 around three core modules that back the `/v2/*` endpoints:
 
-- **`backend/llm/`** — Unified LLM provider layer. One `Provider` protocol, six implementations (Anthropic, OpenAI, Ollama, MLX, MiniMax, Mock), registry + routing.
+- **`backend/llm/`** — Unified LLM provider layer. One `Provider` protocol, provider implementations for Anthropic, OpenAI, Ollama, MLX, MiniMax, DCM, MoA and Mock, plus registry and routing.
 - **`backend/agent/`** — ReAct/Plan-Execute loop. Tool registry with auto-derived JSON Schema, plan/verify/replan cycle, SSE event stream.
 - **`backend/memory/`** — Persistent identity + knowledge. Four sub-stores (user profile, session, semantic, procedural), hybrid retrieval.
 
 The legacy `engine.py` (60+ endpoints) is preserved and unchanged in behavior; new code routes through the three pillars via thin shims.
 
-In v3.3.0, the 176 route handlers were extracted from `engine.py`
-into 20 domain-specific modules under `backend/routes/` (research,
-browser, vault, knowledge, memory, missions, tools, etc.). Shared
-runtime state (`ConnectionManager`, `safe_task`, broadcast helpers,
-LLM config) lives in `backend/engine_runtime.py`. The application
-factory `backend/engine.py` is now ~250 lines and only handles
-middleware registration and router includes.
+In v3.3.0, route handlers were extracted from `engine.py` into
+domain-specific routers under `backend/routes/` (research, browser,
+vault, knowledge, memory, missions, tools, etc.). Shared runtime state
+(`ConnectionManager`, `safe_task`, broadcast helpers, LLM config) lives in
+`backend/engine_runtime.py`. The application factory `backend/engine.py` is
+now a thin composition root for middleware and router includes.
 
 ## Backend Architecture
 
 ### FastAPI Application (`engine.py`)
 
-The backend is a single FastAPI application serving 76+ endpoints across these categories:
+The backend is a single FastAPI application with domain routers. The current surface is generated in [`API.md`](API.md) and served at `/docs` when the engine is running.
 
 - **System**: Health, stats, model management
 - **Research**: Query expansion, multi-engine search, LLM synthesis (with `use_agent` opt-in)
 - **Browser**: Scraping (crawl4ai → Playwright fallback), automation
 - **Privacy**: Mode management, URL checking, content sanitization
 - **Audit**: Tamper-evident logging with SHA-256 hash chain
-- **Vault**: AES-256-GCM encrypted credential storage
+- **Vault**: Fernet (AES-128-CBC + HMAC-SHA256) encrypted credential storage
 - **Security**: Supply chain verification, fingerprint rotation
 - **Knowledge**: Entity extraction, relationship inference, graph storage
 - **V2 LLM** (`/v2/llm/*`): Unified chat + provider listing
@@ -107,7 +123,7 @@ Four privacy modes:
 ### Credential Vault
 
 ```
-Master Password → PBKDF2 (480k iterations) → Fernet Key → AES-256-GCM
+Master Password → PBKDF2 (480k iterations) → Fernet key → AES-128-CBC + HMAC-SHA256 (Fernet token)
                                                        │
                                     Machine-specific salt (~/.jambu/vault.salt)
 ```

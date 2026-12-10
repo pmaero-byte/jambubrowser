@@ -9,7 +9,7 @@ This guide details the sovereign integration between **JambuBrowser Engine** (`b
 ```
 +-----------------------------------------------------------------------------------+
 |                            YaadhumAI macOS Desktop App                            |
-|                            (/Users/prabaharan/yaadhum_ncp)                         |
+|                            ($HOME/yaadhum_ncp)                         |
 |                                                                                   |
 |  Tab 1: Sovereign Chat  |  Tab 2: Radiography  |  Tab 3: JambuBrowser  |  Tab 4: Kaniyan  |
 +-------------------------------------------------------+---------------------------+
@@ -19,7 +19,7 @@ This guide details the sovereign integration between **JambuBrowser Engine** (`b
                                                         v
 +-----------------------------------------------------------------------------------+
 |                        JambuBrowser Engine (Port 8001 / 8011)                     |
-|                        (/Users/prabaharan/My_projects/browser_project)             |
+|                        ($HOME/browser_project)             |
 |                                                                                   |
 |  - Headless Playwright / Chromium Sandbox                                         |
 |  - Semantic Accessibility Tree (@ref badges)                                      |
@@ -56,7 +56,7 @@ Located in `backend/routes/browser_desktop.py` and mounted in `backend/engine.py
   },
   "local_workspaces": {
     "allowed": true,
-    "workspace_roots": ["/Users/prabaharan", "/tmp"]
+    "workspace_roots": ["$HOME", "/tmp"]
   },
   "memory_bridge": {
     "url": "http://127.0.0.1:8095",
@@ -81,7 +81,7 @@ Located in `backend/routes/browser_desktop.py` and mounted in `backend/engine.py
 - **Request**:
 ```json
 {
-  "url": "file:///Users/prabaharan/yaadhum_ncp/openmodels/webapp/brave_dom_dump.html",
+  "url": "file://$HOME/yaadhum_ncp/openmodels/webapp/brave_dom_dump.html",
   "capture_frame": true,
   "auto_sync_memory": true
 }
@@ -91,7 +91,7 @@ Located in `backend/routes/browser_desktop.py` and mounted in `backend/engine.py
 {
   "ok": true,
   "session_id": "sess-a9b8c7d6e5",
-  "url": "file:///Users/prabaharan/yaadhum_ncp/openmodels/webapp/brave_dom_dump.html",
+  "url": "file://$HOME/yaadhum_ncp/openmodels/webapp/brave_dom_dump.html",
   "title": "ReverseAI Studio",
   "ax_tree": "[1] button 'Home'\n[2] textbox 'Search' value=''\n[3] button 'Submit'",
   "ax_count": 11,
@@ -157,7 +157,7 @@ In `.env`:
 # Allow browsing local file:// schemes and loopback daemons
 ALLOW_LOCAL_WORKSPACES=true
 JAMBU_ALLOW_LOCAL_WORKSPACES=true
-JAMBU_LOCAL_WORKSPACE_ROOTS=/Users/prabaharan,/tmp
+JAMBU_LOCAL_WORKSPACE_ROOTS=$HOME,/tmp
 
 # Memory Bridge connection
 GREENWICH_MEMORY_URL=http://127.0.0.1:8095
@@ -177,11 +177,11 @@ JAMBU_LLM_FALLBACK_CHAIN=greenwich,anthropic,openai,groq
 
 ### Recompile YaadhumAI Desktop App:
 ```bash
-cd /Users/prabaharan/yaadhum_ncp/macos_app && ./build_app.sh
+cd $HOME/yaadhum_ncp/macos_app && ./build_app.sh
 ```
 
 ### Launch YaadhumAI App:
 ```bash
-open "/Users/prabaharan/yaadhum_ncp/YaadhumAI.app"
+open "$HOME/yaadhum_ncp/YaadhumAI.app"
 ```
 Navigate to **Tab 3 ("JambuBrowser")** to browse local files or web pages with sovereign memory integration.

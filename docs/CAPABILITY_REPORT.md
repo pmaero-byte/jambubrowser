@@ -10,7 +10,7 @@ Date: 2026-10-03 | Commit: `f81d35b` | Branch: `main` | Version sync: `3.4.0` (p
 - Unified LLM: 7 providers (Anthropic, OpenAI, Ollama, MLX, MiniMax, DCM, Mock) + MoA fan-out (`backend/llm/providers/moa.py`), routing cheapest/fastest/quality/fallback/local_only, cost tracking.
 - ReAct loop (`backend/agent/loop.py`): Plan→Execute→Verify→Replan, SSE, budgets, `/v2/agent/run`, history.
 - 10 built-in tools, 4-store memory (profile/session/semantic-vec/procedural, 60/30/10 hybrid).
-- 6 AI Employees (Security, Performance, UX/UI, SEO, Accessibility, CodeQuality) parallel from `backend/routes/audit.py`.
+- 6 specialist reviewers (Security, Performance, UX/UI, SEO, Accessibility, CodeQuality) parallel from `backend/routes/audit.py`.
 - Goals (593 LOC), Skill synthesizer (failure→LLM tool→sandbox→persist), Consensus, Sandbox (256MB/30s).
 
 ### Browser (eyes + hands) — biggest Sept delta
@@ -28,7 +28,7 @@ Managed cases, NL `POST /qa/from-goal`, datasets `row→env→vault`, flake (ret
 Exports SARIF/JSON/MD/HTML, shared `_audit_event_stream`, monitors (new/resolved/persisting + visual-diff 2%), `jambu monitor`, Monitors/FlowMonitors panels, CI `action.yml` + `jambu audit/quick --fail-on` exit 0/1/2.
 
 ### DeepNet
-SearXNG 90+ engines, swarm `deep_research`, ArXiv/GitHub/YouTube, knowledge-graph + KnowledgeMini, missions + `jambu diff`, Tor/SOCKS, 4 privacy modes, AES-256-GCM vault, SSRF `is_safe_url`, risk-shield.
+SearXNG 90+ engines, swarm `deep_research`, ArXiv/GitHub/YouTube, knowledge-graph + KnowledgeMini, missions + `jambu diff`, Tor/SOCKS, 4 privacy modes, Fernet (AES-128-CBC + HMAC) vault, SSRF `is_safe_url`, risk-shield.
 
 ### Dynamic VPN (`docs/VPN.md`)
 Layered egress: a **tunnel** (WireGuard/OpenVPN) as base + a rotating **proxy pool** on top, behind `VPNManager.resolve_proxy()`. Rotation (`failover`/`round_robin`/`random`/`least_latency`), per-session stickiness independent of policy, consecutive-failure quarantine with self-healing, EWMA latency, optional background health probe. Fail-closed by default (`JAMBU_VPN_FAIL_OPEN=1` opts out); credentials redacted everywhere. Wired into `make_async_client()` (all outbound HTTP) and `BrowserSession` (sticky endpoint at launch). `GET /vpn/status|config`, `POST /vpn/select|probe`, CLI `jambu vpn status|up|down`, MCP `vpn_status|vpn_select|vpn_probe`. Inert unless `JAMBU_VPN_ENABLED=1`; `JAMBU_VPN_DRY_RUN=1` for rootless/CI. 103 tests.

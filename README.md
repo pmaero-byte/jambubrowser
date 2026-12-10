@@ -1,607 +1,372 @@
 # Jambubrowser
 
-**AI employees that audit, research, and improve your web apps — autonomously.**
+**A local-first, auditable browser runtime for AI agents — and a research harness for the questions that make agentic browsing trustworthy.**
 
-Jambubrowser is a privacy-first autonomous AI platform. A team of specialist
-**AI employees** (security, performance, UX, accessibility, SEO, code-quality)
-audits your web apps by driving a real headless browser, then routes findings to
-human teams for resolution. Underneath sits a sovereign research engine
-(multi-engine search, local LLMs, knowledge graph, sandboxed code execution)
-that powers both the audits and free-form research.
+[Research agenda](docs/RESEARCH.md) · [Readiness report, November 2026](docs/research/agent-browser-readiness-2026.md) · [2026 gap report](docs/research/browser-science-gaps-2026.md) · [Research artifacts](docs/research/) · [Architecture](docs/ARCHITECTURE.md) · [Air-gap & egress](docs/EGRESS.md) · [Evidence bundles](docs/EVIDENCE.md) · [MCP tools](docs/MCP_TOOLS.md) · [llms.txt](llms.txt)
 
 ---
 
-## Quick Start
+## Abstract
 
-### Prerequisites
-- Python 3.9+
-- Node.js 20+
-- **Ollama** (for local LLM via Ollama) **or** **MLX** (Apple Silicon-native inference, recommended)
+Agents can already drive browsers. What they cannot yet do reliably is *know what they are acting on*, *stay inside authority granted by an operator*, and *prove what happened afterwards*. Most systems treat those as prompt-engineering problems. This project treats them as systems problems: observation, action, authority, and evidence.
 
-### Backend
+Jambubrowser is a local-first runtime in which a Python engine drives Chromium through Playwright, exposes the browser over HTTP and the Model Context Protocol (MCP), and records the steps it takes in a hash-chained receipt. The repository is also a research harness. It contains the mechanisms we are testing, the tests that currently pass, the live checks we have run, and an explicit list of claims we do **not** yet make.
+
+The current position is deliberately narrow:
+
+- **Usable today:** deterministic web-app testing, air-gapped local browsing (`offline` default), deterministic security-gap reports, scripted flows, telemetry, evidence bundles, and hardened browser sessions with allowlists and approvals.
+- **Prototype:** observation-driven browsing (`browser_task`), the native agent loop, and the security model around model-supplied policy.
+- **Not claimed:** a standard web-agent benchmark score, injection immunity, or production readiness as a general consumer browser.
+
+The strategic bet is that, after the retreat of standalone agentic browsers and the collapse of hosted browser-hour pricing, the durable differentiator is not the renderer. It is the **control and proof plane** around the browser. The evidence for that claim — product landscape, benchmark reality, standards and security — is in the [readiness report](docs/research/agent-browser-readiness-2026.md).
+
+---
+
+## Research questions
+
+| ID | Question | Why it matters | Current status |
+|---|---|---|---|
+| **RQ1** | Can ref-addressed observation with live identity validation eliminate wrong-element actions under DOM mutation? | Wrong-element clicks are a silent, high-consequence failure mode; stale refs are the usual cause. | Mechanism implemented; unit and live-browser checks pass; no controlled study yet. |
+| **RQ2** | Does an observation-driven observe→act loop outperform plan-once tool calling on real websites? | The native agent previously chose tool arguments before seeing a page, which cannot generalise to live UIs. | `browser_task` implements the loop; plan-once remains the default planner. Comparative study specified, not run. |
+| **RQ3** | Can deterministic capability controls contain prompt injection better than classifier-based detection? | Adaptive attacks bypass most detectors; environment controls are the only ones that survive incidents. | Engine-origin denylist, allowlists, approvals and receipting implemented; adaptive evaluation not yet run. |
+| **RQ4** | What is the cost/accuracy frontier of local-first browsing versus cloud-planner architectures? | Local execution preserves sessions and privacy but may lose planning quality; cloud planners see the page but widen the trust boundary. | Local providers supported; no published cost/accuracy curve. |
+| **RQ5** | Can tamper-evident receipts make agent actions independently auditable without trusting the runtime? | Auditability is the product thesis; a log the producer can forge is not evidence. | Hash chain, Merkle root and Ed25519 bundles implemented; independent verifier exists; chain-completeness gaps remain. |
+| **RQ6** | Can one egress policy enforce no-public-egress without breaking local web-app testing? | "Local-first" is meaningless if a subresource, model call or scraper can leave the machine. | `offline` is the default; one policy covers browser routing, navigation and engine HTTP; tested, not yet kernel-enforced. |
+| **RQ7** | Does a deterministic, non-exploiting security-gap report change what developers fix? | Agents should surface openings, not only complete tasks; the report must be useful without being a penetration test. | Passive checks and bounded same-origin probes implemented; developer study not run. |
+
+The full protocol — conditions, metrics, baselines, falsifiers, and threats to validity — is in [`docs/RESEARCH.md`](docs/RESEARCH.md). The November 2026 readiness report, including the code audit and the external literature review, is in [`docs/research/agent-browser-readiness-2026.md`](docs/research/agent-browser-readiness-2026.md).
+
+---
+
+## Mechanisms under test
+
+### M1. Ref-addressed observation with live identity validation
+
+An observation returns a catalog of interactive elements with short refs (`@e1`, `@e2`, …). Actions address the ref, not a CSS selector. Before dispatch, the runtime compares the element's live tag and accessible name with the catalog; if the page moved the ref, changed the element, or a later snapshot reused the position, the action fails with `stale_ref` instead of clicking the wrong thing.
+
+- **Invariant:** an approved action either reaches the element the operator saw, or reaches nothing.
+- **Implementation:** `backend/modules/browser_page.py` (`SNAPSHOT_JS`, `DESCRIBE_REF_JS`), `backend/modules/browser_agent.py` (`act`).
+- **What would falsify it:** a reproducible page that changes an element between snapshot and dispatch while keeping tag and accessible name identical, causing a wrong-element action. The current check is necessary, not sufficient; stable server-side handles are the next step.
+
+### M2. Observation-driven browser sub-agent
+
+`browser_task(url, goal)` opens a hardened session, observes the page, asks the configured model for exactly one action, dispatches it through the session's rails, and repeats up to a bounded step count. Risky elements stop at `approval_required`; the tool never approves on the model's behalf. The result is quarantined as untrusted data before synthesis.
+
+- **Invariant:** the model chooses an action *after* seeing the page, not before.
+- **Implementation:** `backend/agent/builtin_tools.py`; schema `browser_task_result` in `backend/core/schemas.py`.
+- **What would falsify it:** on a controlled task suite, the loop fails to improve success over plan-once at equal token and step budgets, or its gains disappear when the planner is given the same observation.
+
+### M3. Capability-scoped sessions
+
+A session carries an allowlist and approval policy, and the runtime enforces them on every navigation and action. The engine's own HTTP surface is a hard deny, including loopback spellings and DNS aliases that resolve to loopback. Risky element names (`buy`, `pay`, `delete`, `send`, …) require explicit approval. Password, OTP and payment-card values are masked at the snapshot layer; typed values are redacted from receipts.
+
+- **Invariant:** page content cannot widen the session's authority, reach the engine, or read a credential.
+- **Implementation:** `backend/core/security.py` (`is_engine_url`), `backend/modules/browser_agent.py`, `backend/modules/browser_debug.py` (`NetworkPolicy`), `backend/routes/vault.py`.
+- **Honest limit:** `approve=true` is still a normal tool argument in the MCP surface, and the model supplies the allowlist at session creation. A capability token bound to an operator policy is the next step, not a shipped property.
+
+### M4. Quarantine boundary with typed schemas
+
+Web tools are marked untrusted. Their output is extracted into a closed JSON schema by a separate, tool-less model call; free-text fields are capped and rendered as data, never as instructions. If extraction fails, the prose is dropped rather than passed through.
+
+- **Invariant:** raw page prose never reaches the privileged synthesis prompt.
+- **Implementation:** `backend/core/observations.py`, `backend/core/quarantine.py`, `backend/core/schemas.py`.
+- **What would falsify it:** an extraction schema that permits a control field to carry free text, or a tool marked trusted that returns page-derived text.
+
+### M5. Evidence chain
+
+The session appends each recorded browser step to a hash chain. It exposes a Merkle root, and evidence bundles sign a canonical payload with Ed25519 so a third party can verify what was signed without running the engine.
+
+- **Invariant:** a consequential action cannot be removed or altered without breaking the chain.
+- **Implementation:** `backend/modules/browser_agent.py` (receipts), `backend/decentralized/evidence.py`, `scripts/verify_evidence_bundle.py`.
+- **Honest limit:** receipts currently omit some mutating actions, truncate at 200 steps, and drop the genesis record; the verifier checks the signature and payload hash but not the full chain. These are tracked gaps, not solved properties.
+
+### M6. Deterministic flow language
+
+A declarative flow vocabulary (`navigate`, `click`, `type`, `press`, `select`, `upload`, `download`, `wait`, assertions, network mocks, clock and throttle control) makes a browser task replayable. A successful flow can be exported as a Playwright test.
+
+- **Invariant:** a flow that passes once can be re-run against the same fixtures and produce the same result.
+- **Implementation:** `backend/modules/browser_flow.py`, `browser_step_actions.py`, `browser_assertions.py`.
+- **What would falsify it:** a flow whose result depends on wall-clock time, network jitter, or element order that the deterministic controls do not pin.
+
+### M7. Single egress policy with an air-gapped default
+
+`EgressPolicy` is the one definition of reachable: `offline` (loopback only),
+`local` (loopback + private LAN) or `online` (explicit public opt-in). Browser
+subresources, navigation, redirects, WebSockets, `api` steps and the engine's
+own HTTP clients all consult it. The default is `offline`; a public URL is
+refused before the request is issued.
+
+- **Invariant:** with `offline` selected, no browser or engine HTTP request
+  reaches a non-loopback destination.
+- **Implementation:** `backend/core/egress.py`, `make_async_client` in
+  `backend/core/socks.py`, `NetworkPolicy` in
+  `backend/modules/browser_debug.py`.
+- **Honest limit:** this is application-layer enforcement. An OS firewall or
+  network namespace is still required for a hard guarantee.
+- **What would falsify it:** a browser or engine path that reaches a public
+  address in `offline` mode.
+
+### M8. Deterministic security-gap report
+
+Every `browser_task` result carries a `security` block: missing headers, cookie
+flags, unsafe forms, mixed content, DOM anti-patterns, storage of credential-like
+keys, and — in local mode — a bounded same-origin probe list for exposed
+development artifacts. Each finding has evidence, severity and remediation; the
+report is not generated by an LLM.
+
+- **Invariant:** a local-app test reports the gaps it can see without
+  exploiting them or leaving the origin.
+- **Implementation:** `backend/modules/security_gaps.py`; exposed at
+  `GET /browser/sessions/{id}/gaps` and `?gaps=true` on the snapshot.
+- **Honest limit:** passive checks are not a penetration test; a clean report
+  is not a security guarantee.
+- **What would falsify it:** a reported gap with no reproducible evidence, or a
+  probe that leaves the tested origin.
+
+### Iteration note: the November 2026 P0 tranche
+
+The first implementation tranche after the readiness audit landed on
+13 November 2026. It is an engineering change, not a benchmark result:
+
+- an engine-origin denylist that also covers DNS aliases to loopback;
+- assertion messages that report a fingerprint rather than the observed value;
+- an opt-in credential-reveal endpoint;
+- password/OTP/card masking in snapshots and typed-value redaction in receipts;
+- stale-ref clearing plus live identity validation before dispatch;
+- a working MCP `DELETE` for session close;
+- `browser_task`, a bounded observe→act browser tool with approval stops;
+- executable replanning and observation-based synthesis in the agent loop;
+- approval rails on by default in the agent pane, with an explicit Approve checkbox;
+- loopback-only Docker publishing;
+- a single egress policy with `offline` as the default, and per-session
+  `network_mode` for local web apps;
+- a deterministic security-gap report attached to every `browser_task` result,
+  with passive checks and bounded same-origin probes.
+
+The corresponding regression suite is `tests/test_agent_browser_p0.py`. The
+mechanisms remain hypotheses until the protocol in
+[`docs/RESEARCH.md`](docs/RESEARCH.md) is run; the evidence table below records
+what has actually been exercised.
+
+---
+
+## Evidence status
+
+This table is intentionally conservative. "Live" means a real Chromium process was driven on a local fixture or a public page; it does not mean a controlled experiment.
+
+| Area | Implemented | Unit tests | Live browser check | Benchmark | Claim |
+|---|---|---|---|---|---|
+| Ref integrity (`stale_ref`) | Yes | Yes | Yes — mutated DOM refused | Not yet | Mechanism works; sufficiency unproven |
+| `browser_task` observe→act | Yes | Yes | Yes — click and read on a local page | Not yet | Can browse a simple page; comparative gain unknown |
+| Engine-origin denylist | Yes | Yes | Yes — engine URL refused | Not yet | Closes the demonstrated vault path |
+| Single egress / air-gap modes | Yes | Yes | Yes — public URL refused in `offline` | Not yet | Application-layer guarantee; no kernel firewall |
+| Security-gap report | Yes | Yes | Yes — local fixture, exposed `.env` | Not yet | Deterministic gaps + openings; not a pen test |
+| Credential reveal gate | Yes | Yes | Endpoint test | Not yet | Disabled by default |
+| Password/OTP masking | Yes | Static + live snapshot | Yes | Not yet | Values absent from snapshot |
+| Receipt redaction | Yes | Yes | — | Not yet | Typed values absent from receipts |
+| Quarantine boundary | Yes | Yes | — | Not yet | Schema validation; coverage gaps |
+| Evidence bundles | Yes | Yes | Existing verifier | Not yet | Signature valid; chain gap remains |
+| Deterministic flows | Yes | Yes | Yes | Not yet | Usable as a test runner |
+| Standard agent benchmark | No | — | — | — | **No score claimed** |
+
+The reproducible evaluation plan — a 25-task local suite, a snapshot-fidelity suite, an injection suite, and the WebArena-Verified 258-task hard subset — is specified in [`docs/RESEARCH.md`](docs/RESEARCH.md). Results will be published with task hashes, model revisions, seeds, prompts and per-task artifacts.
+
+---
+
+## System at a glance
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│  Clients: React/Tauri UI · CLI (`jambu`) · MCP clients · HTTP API   │
+└───────────────────────────────┬─────────────────────────────────────┘
+                                │
+┌───────────────────────────────▼─────────────────────────────────────┐
+│  FastAPI engine                                                     │
+│  ┌────────────────┐  ┌────────────────┐  ┌───────────────────────┐  │
+│  │ Agent loop     │  │ Browser runtime│  │ Quarantine / evidence │  │
+│  │ plan + observe │  │ sessions, refs │  │ schemas, receipts,    │  │
+│  │ → act → verify │  │ policy, telemetry│ │ Merkle, Ed25519      │  │
+│  └───────┬────────┘  └───────┬────────┘  └───────────┬───────────┘  │
+│          │                   │                       │              │
+│  ┌───────▼───────────────────▼───────────────────────▼───────────┐  │
+│  │ LLM providers (local + cloud) · memory · knowledge graph      │  │
+│  └───────────────────────────────┬───────────────────────────────┘  │
+└──────────────────────────────────┼──────────────────────────────────┘
+                                   │
+                    ┌──────────────▼──────────────┐
+                    │ Playwright / Chromium (CDP) │
+                    │ local browser, real pages   │
+                    └─────────────────────────────┘
+```
+
+The detailed module map is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); the exhaustive capability inventory is in [`docs/FEATURE_MAP.md`](docs/FEATURE_MAP.md).
+
+The runtime still contains legacy one-shot browser tools alongside the hardened session engine. Consolidating them into a single dispatcher is an explicit research-engineering task, not a finished property.
+
+---
+
+## Quick start
+
+Requirements: Python 3.9+, Node.js 20+, and Chromium for Playwright.
+
 ```bash
-# Install backend dependencies
-pip install -r requirements.txt
+git clone https://github.com/pmaero-byte/jambubrowser.git
+cd jambubrowser
 
-# Fetch the headless browser the audit engine drives
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
 python -m playwright install chromium
 
-# Start the engine
-python3 -m uvicorn backend.engine:app --host 127.0.0.1 --port 8001
+python engine.py          # serves http://127.0.0.1:8001
 ```
 
-### MLX LM Setup (Apple Silicon, Recommended)
+The default egress mode is **`offline`**: browser and engine HTTP requests may
+reach loopback only. To test a local web app, keep it. To use cloud models, web
+search, or remote sites, opt in explicitly:
+
 ```bash
-# Create MLX virtual environment (requires Python 3.11+)
-python3.11 -m venv mlx-venv
-mlx-venv/bin/pip install mlx-lm mlx-vlm
-
-# Start the MLX VLM server with Gemma 3 12B (auto-downloads from HuggingFace)
-mlx-venv/bin/python3 backend/scripts/mlx_vlm_server.py \
-  --model mlx-community/gemma-3-12b-it-4bit \
-  --port 8080
+export JAMBU_EGRESS_MODE=local    # add private LAN / Docker
+export JAMBU_EGRESS_MODE=online   # explicit public internet
 ```
 
-Then send research requests with `"llm_provider": "mlx"`.
+See [`docs/EGRESS.md`](docs/EGRESS.md) for the modes, the single choke point,
+and what is not covered.
 
-### Frontend (single canonical UI)
+The frontend is a React 19 + Vite app with a Tauri desktop shell:
+
 ```bash
 cd browser-app
 npm install
-npm run dev     # Vite dev server (port 1420)
-# or for the desktop shell:
-npm run tauri dev
+npm run dev               # web target, port 1420
+npm run tauri dev         # desktop target
 ```
 
-The old `frontend/jambubrowser-ui/` React 18 app has been removed. The Tauri app
-(`browser-app/`) now serves as both the desktop and web target.
-
-### LLM Provider Configuration (v3)
-Configure providers via env vars (all optional, sensible defaults):
+Docker is available for the engine only. The compose file binds the engine to
+loopback because it is an administrative surface:
 
 ```bash
-# Default: "auto" picks the first healthy provider in the fallback chain
-export JAMBU_LLM_PROVIDER="auto"
-
-# Override the fallback chain (order matters — first healthy wins)
-export JAMBU_LLM_FALLBACK_CHAIN="ollama,mlx,anthropic,openai,minimax"
-
-# Privacy: refuse cloud providers (max privacy mode)
-export JAMBU_LLM_LOCAL_ONLY="true"
-
-# Per-provider credentials
-export ANTHROPIC_API_KEY="sk-ant-..."
-export OPENAI_API_KEY="sk-..."
-export MINIMAX_API_KEY="..."
-
-# Per-provider model + base URL overrides
-export JAMBU_LLM_ANTHROPIC_MODEL="claude-sonnet-4-5"
-export JAMBU_LLM_OPENAI_MODEL="gpt-4o"
-export JAMBU_LLM_OLLAMA_MODEL="gemma3:4b"
-export JAMBU_LLM_OPENAI_BASE_URL="https://api.openai.com/v1"  # or vLLM, Together, etc.
-
-# DecentraCode Mesh node as a provider (local mesh inference, zero USD cost)
-export JAMBU_LLM_PROVIDER="dcm"                       # opt-in; not in the default chain
-export JAMBU_LLM_DCM_BASE_URL="http://127.0.0.1:3001" # DCM node root
-export JAMBU_LLM_DCM_MODEL="qwen1.5-moe-a2.7b"
-export JAMBU_LLM_DCM_AUTH="DID-Sig <did>:<signature>" # only for prod nodes
-# Operate the node from the CLI (no engine needed):
-#   jambu dcm status          node, inference, models, mesh overview
-#   jambu dcm infer "hello"   run a prompt on the mesh
-
-# Then in the CommandBar, pick a provider from the dropdown, or use "auto".
+docker compose up --build
+curl http://127.0.0.1:8001/health
 ```
 
-V2 endpoints exposed by the running engine:
-- `POST /v2/llm/chat` — unified chat (any provider, optional streaming)
-- `POST /v2/agent/run` — ReAct/Plan-Execute loop with SSE events
-- `GET/POST /v2/memory/*` — 4-store memory CRUD + hybrid recall
+### Model providers
 
-### Test
+The runtime is local-first and provider-agnostic. To force local inference and
+refuse cloud calls:
+
 ```bash
-# One-time bootstrap: creates .venv, installs dev deps, installs frontend deps
-make install
+export JAMBU_LLM_PROVIDER=auto
+export JAMBU_LLM_LOCAL_ONLY=true
+```
 
-# Core backend suite (117 tests, mock providers, no engine needed)
+Provider setup and the fail-closed local-only semantics are documented in
+[`docs/LOCAL_FREE_SECURE.md`](docs/LOCAL_FREE_SECURE.md); the environment
+variables are listed in [`.env.example`](.env.example).
+
+---
+
+## Tests and reproduction
+
+```bash
+# The P0 regression suite for the mechanisms above
+pytest tests/test_agent_browser_p0.py -q
+
+# Backend core (mock providers, no engine required)
 make test-backend
 
-# Frontend typecheck + lint + vitest (109 tests in the browser/layout/store suites)
+# Frontend typecheck, lint and unit tests
 make test-browser
-
-# Full inventory: 117 Python test files under tests/, 50 frontend test files
 ```
 
-### Docker
-```bash
-docker build -t jambubrowser-engine .
-docker run -p 8001:8001 jambubrowser-engine   # serves /health on :8001
-docker-compose config                          # validates the compose stack
+The repository does not print a hard-coded "all tests pass" count in this
+README. Run the suites; the numbers move as the harness grows. The research
+protocol specifies which results are per-PR gates and which are nightly.
+
+---
+
+## Repository map
+
+| Path | Contents |
+|---|---|
+| `backend/agent/` | Agent loop, planner, verifier, tool registry, `browser_task` |
+| `backend/modules/` | Browser sessions, Playwright adapter, flows, assertions, telemetry |
+| `backend/core/` | Security, quarantine, schemas, vault, database, middleware |
+| `backend/mcp_tools/`, `backend/mcp_server.py` | MCP tool surface and transports |
+| `backend/routes/` | HTTP API routers |
+| `backend/llm/` | Provider protocol, registry, routing, local/cloud providers |
+| `browser-app/` | React 19 + Vite + Tauri desktop/web client |
+| `cli/` | `jambu` command-line interface |
+| `tests/` | Python test suite, including the P0 browser regressions |
+| `docs/` | Architecture, research agenda, readiness report, evidence, API and MCP references |
+| `docs/research/` | November 2026 readiness report and supporting research notes |
+
+---
+
+## Design principles
+
+1. **Treat the page as untrusted input, not as an instruction source.** Tool output is quarantined or fenced before synthesis.
+2. **Fail closed.** An empty allowlist denies everything; an unknown ref denies the action; an engine origin is never reachable.
+3. **Observe before acting.** The planner may propose; the executor must see the current page before choosing a target.
+4. **Authority is granted, not inferred.** The operator owns the policy; the model does not grant itself permission.
+5. **Prove what happened.** Every consequential action should leave a receipt that a third party can verify.
+6. **Local first, cloud optional.** The default path runs on the operator's hardware; cloud providers are an explicit choice.
+
+---
+
+## Applications
+
+The runtime is general. The repository also ships an **audit engine** in which six specialist reviewers (security, performance, UX, accessibility, SEO, code quality) consume the same browser telemetry. That application is a demonstration of the runtime, not the research thesis. Its API surface is documented in [`docs/API.md`](docs/API.md); its findings workflow lives under `backend/employees/` and `backend/routes/audit.py`.
+
+---
+
+## Status and limitations
+
+- **The agent loop is a prototype.** It does not yet use a full observation-fed ReAct executor; `browser_task` is a bounded bridge.
+- **Tabs and persistent authenticated profiles are not implemented.** OAuth popups and multi-tab workflows are outside the current session model.
+- **The MCP surface is large and pinned to an older protocol revision.** Consolidation to a smaller core and MCP 2026-07-28 is planned.
+- **No standard web-agent benchmark score is claimed.** The harness is specified; the number is not.
+- **Security is hardening, not immunity.** Deterministic controls reduce the blast radius of prompt injection; they do not make injection impossible.
+- **The air gap is application-layer.** `offline` blocks every path the engine controls, but a kernel firewall or network namespace is still required for a hard guarantee.
+- **The gap report is not a penetration test.** It checks headers, cookies, forms, DOM patterns, storage keys and a fixed same-origin probe list; it does not exploit findings.
+- **Desktop verification is macOS-first.** Windows and Linux desktop paths are not yet verified to the same standard.
+- **Evidence receipts have coverage gaps.** Some mutating actions and failures are not yet recorded; the chain can truncate.
+
+If you need a production browser agent today, use a maintained hosted runtime and keep a human on consequential actions. Jambubrowser is for researchers and operators who need local control, inspectable behaviour, and an auditable record.
+
+---
+
+## Related work
+
+The design draws on, and is intended to be compared against:
+
+- **Web-agent benchmarks:** [WebArena](https://webarena.dev/), [WebArena-Verified](https://servicenow.github.io/webarena-verified/), [Online-Mind2Web](https://hal.cs.princeton.edu/online_mind2web), [Mind2Web 2](https://osu-nlp-group.github.io/Mind2Web-2/), [WebVoyager](https://arxiv.org/abs/2307.13854).
+- **Observation and planning:** [AgentOccam](https://arxiv.org/abs/2410.13825), [D2Snap](https://arxiv.org/abs/2508.04412), [Plan-and-Act](https://arxiv.org/abs/2503.09572), [Agent Workflow Memory](https://arxiv.org/abs/2409.07429).
+- **Security and isolation:** [CaMeL](https://arxiv.org/abs/2503.18813), [FIDES](https://arxiv.org/abs/2505.23643), [The Attacker Moves Second](https://arxiv.org/abs/2510.09023), [Meta's Rule of Two](https://ai.meta.com/blog/practical-ai-agent-security/).
+- **Interfaces and protocols:** [Model Context Protocol](https://modelcontextprotocol.io/), [WebDriver BiDi](https://www.w3.org/TR/webdriver-bidi/), [WebMCP](https://webmachinelearning.github.io/webmcp/), [Playwright MCP](https://github.com/microsoft/playwright-mcp), [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp).
+- **Agentic browser products:** the November 2026 report surveys ChatGPT Atlas, Perplexity Comet, Chrome auto browse, Edge Copilot, Browserbase, Browser Use, Stagehand, Notte, Hyperbrowser, Kernel, Steel and others, with source links.
+
+---
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, project layout, and the gates to run before pushing. Research contributions should state a hypothesis, the condition being changed, the metric, and the falsifier. Security reports: [SECURITY.md](SECURITY.md).
+
+## Citation
+
+If you use this software or the research protocol, cite it via [`CITATION.cff`](CITATION.cff) or:
+
+```bibtex
+@software{jambubrowser2026,
+  title     = {Jambubrowser: A Local-First, Auditable Browser Runtime for AI Agents},
+  author    = {{pmaero-byte}},
+  year      = {2026},
+  version   = {3.4.0},
+  license   = {MIT},
+  url       = {https://github.com/pmaero-byte/jambubrowser}
+}
 ```
-
-Release process and verified gates: see `docs/RELEASE.md`.
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    React + Vite Frontend                     │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────┐   │
-│  │ Research  │ │ Browser  │ │ Privacy  │ │  Audit Log   │   │
-│  │  Chat     │ │  Pane    │ │ Controls │ │   Viewer     │   │
-│  └──────────┘ └──────────┘ └──────────┘ └──────────────┘   │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────┐   │
-│  │ Tab Sys  │ │ Command  │ │ Metrics  │ │ Agent Status │   │
-│  │          │ │   Bar    │ │  Panel   │ │    Bar       │   │
-│  └──────────┘ └──────────┘ └──────────┘ └──────────────┘   │
-└─────────────────────┬───────────────────────────────────────┘
-                      │ HTTP + WebSocket (with X-Request-ID)
-                      ▼
-┌─────────────────────────────────────────────────────────────┐
-│              Security Middleware Stack (v3.3+)               │
-│  AccessLog → RequestID → TrustedHost → SecurityHeaders      │
-│  → RequestTimeout → GZip → BodySizeLimit → RateLimit        │
-│  (every request gets a correlation ID, CSP/HSTS headers,    │
-│   request timeouts, body limits, per-IP rate limits)        │
-└─────────────────────┬───────────────────────────────────────┘
-                      ▼
-┌─────────────────────────────────────────────────────────────┐
-│                  Python FastAPI Backend                      │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────┐   │
-│  │ Research │ │ Browser  │ │ Privacy  │ │  Knowledge   │   │
-│  │  Engine  │ │ Manager  │ │ Manager  │ │    Graph     │   │
-│  └──────────┘ └──────────┘ └──────────┘ └──────────────┘   │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────┐   │
-│  │ Search   │ │ Fingerprint│ │ Mission │ │  Consensus   │   │
-│  │ Manager  │ │ Rotator  │ │Scheduler│ │    Engine    │   │
-│  └──────────┘ └──────────┘ └──────────┘ └──────────────┘   │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────────┐   │
-│  │ Audit    │ │ Vault    │ │ Sandbox  │ │  Supply Chain│   │
-│  │ Logger   │ │ (AES256) │ │ Executor │ │  Verifier    │   │
-│  └──────────┘ └──────────┘ └──────────┘ └──────────────┘   │
-│  ┌────────────────────────────────────────────────────┐    │
-│  │ URL Validation Layer: is_safe_url() on every       │    │
-│  │ URL-accepting endpoint (SSRF protection)           │    │
-│  └────────────────────────────────────────────────────┘    │
-└─────────────────────┬───────────────────────────────────────┘
-                      │
-                      ▼
-┌─────────────────────────────────────────────────────────────┐
-│                     SQLite + sqlite-vec                      │
-│  documents | vec_documents | missions | credential_vault    │
-│  proposals | votes | browser_sessions | memory_entries      │
-│  task_metrics | tool_usage | provider_quota | sessions      │
-│  audit_log (tamper-evident, SHA-256 chain)                   │
-└─────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Features
-
-### AI Employee Audit Engine (the headline feature)
-- **6 Specialist LLM Auditors**: Security, Performance, UX/UI, Accessibility, SEO, Code-Quality — each an autonomous "employee" that analyzes a live page.
-- **Real Browser Telemetry**: Playwright-driven collection of network requests, console errors, DOM, accessibility tree, and performance metrics.
-- **Parallel Dispatch + SSE Streaming**: All employees run concurrently; findings stream live to the `AuditPanel`.
-- **Product-Context Extraction**: Auto-infers what the app *does* and assigns business-impact scores to findings.
-- **Teams & Resolution Workflow**: Findings route to teams, get assigned, tracked, and marked resolved (`/teams/*`).
-- **Persistence & Sharing**: Full audit history + shareable read-only links (`/audit/history`, `/audit/shared/{token}`).
-
-### Agentic Research (v3 — the engine underneath)
-- **Unified LLM Layer**: 7 providers (Anthropic, OpenAI, Ollama, MLX, MiniMax, DecentraCode Mesh, Mock) behind one `Provider` protocol. Auto-discovery, env-driven defaults, smart routing (`cheapest` / `fastest` / `quality` / `fallback` / `local_only`), per-request cost tracking.
-- **ReAct Agent Loop**: Plan → Execute → Verify → Replan, with streaming SSE events. Auto-derived JSON Schema for every tool, 10 built-in tools wrapping existing capabilities (web_search, scrape_url, vault_get, knowledge_query, memory_recall, memory_store, code_exec, goal_set, risk_check, final_answer). Budget-aware (max steps / tokens / seconds).
-- **Plan library** (`backend/agent/plan_library.py`): successful plans are cached as templates keyed by normalised goal; near-identical goals get the proven template as advisory planner context, so runs start warm instead of cold. Success rate is tracked per template; inspect/prune at `GET /agent/plan-library`, `POST /agent/plan-library/clear`, `DELETE /agent/plan-library?query=…`. The library is *advice, not a script* — the run still verifies every step against the live app, and only fully successful runs are stored.
-- **Memory & Personalization**: 4 sub-stores (user profile, session, semantic with embeddings, procedural with success rates). Hybrid retrieval: 60% vector + 30% recency+importance + 10% FTS, with profile-interest boost. Per-user scoping, full forget support.
-
-### Simulation Compute (decentralised, verified job execution)
-- **Spec frozen before dispatch**: every job's definition is canonicalised and `sha256`-hashed before any node sees it, so "the same job" is provable rather than assumed. An optional `module_digest` pins *which artefact ran*.
-- **Replicated + numerically verified**: jobs run on N mesh nodes concurrently and the replicas are compared as **numbers** under absolute/relative tolerances — difflib over solver output is not verification (`100.0` vs `1000.0` scores 0.909 and would sail past a string gate despite being 10× wrong).
-- **Consensus, not first-responder**: replicas are compared against the per-path **median**, so a strict majority settles and the outlier is named — one bad node no longer blocks a correct answer. An even split is reported as `disputed` and blames nobody, because with n=2 no majority exists.
-- **Health vs reputation**: failing nodes are **quarantined** (bounded window, self-healing, no restart needed) and disagreeing nodes are **deprioritised** via the existing `verification` scorecards — which simulation jobs now feed, so `/verification/workers` stops being a report nobody acts on.
-- **Paywalled**: `POST /simulation/submit` is in `DEFAULT_PAID_ROUTES` like `/dcm/infer`; `/simulation/quote` stays free.
-- **Disagreement is never paid for**: `SETTLED` only when the required tier is satisfied and every replica agreed; otherwise `QUARANTINED` with `charged_dct = 0`, and every attempt (including node failures) is retained.
-- **Policy actually enforced**: job value is priced in DCT, converted to USD, and fed into the verification tier — a `REDUNDANT`-tier job on a single-node mesh is quarantined instead of reporting a `MATCH` it never earned.
-- **Safe retries**: an `idempotency_key` short-circuits before dispatch, so a client that times out and retries cannot be billed twice.
-- **Auditable end to end**: per-result `execution_hash` binds spec + node + output; `GET /simulation/jobs/{id}/evidence` signs a `compute_simulation` bundle verifiable with `scripts/verify_evidence_bundle.py`.
-- **Durable queue**: `POST /simulation/submit?queued=1` (`jambu sim run --queued`, MCP `queued=true`) enqueues a QUEUED row; a `SimulationWorker` started with `JAMBU_SIM_QUEUE=1` drains it FIFO and re-queues jobs a crash left in RUNNING.
-- Surfaces: `/simulation/*`, `jambu sim {nodes,quote,run,jobs}`, MCP `simulation_quote|submit|jobs`. See `docs/SIMULATION_COMPUTE.md`.
-
-### Privacy & Security
-- **4 Privacy Modes**: Standard, Enhanced, Maximum, Local-Only
-- **PII Detection**: Auto-redacts emails, phones, SSNs, credit cards, IPs, MACs, passports
-- **Tracking Protection**: Blocks Google Analytics, Facebook Pixel, Mixpanel, etc.
-- **Credential Vault**: AES-256-GCM encrypted with PBKDF2 (480k iterations)
-- **Tamper-Evident Audit Log**: SHA-256 hash chain of all actions
-- **Supply Chain Verification**: Hash verification for all Python dependencies
-- **Tor Routing**: SOCKS5 proxy support for anonymous research
-- **Dynamic VPN** (optional, `docs/VPN.md`): a WireGuard/OpenVPN **tunnel** as
-  base egress plus a rotating, health-checked **proxy pool** on top. Rotation
-  policies (failover / round-robin / random / least-latency), automatic
-  failover with quarantine, per-session stickiness so a test flow keeps one IP,
-  and **fail-closed** by default so a broken VPN never silently leaks your real
-  address. Surfaces: `/vpn/*`, `jambu vpn status|up|down`, MCP
-  `vpn_status|vpn_select|vpn_probe`. Off unless `JAMBU_VPN_ENABLED=1`.
-- **Browser Fingerprint Rotation**: Unique profiles per session
-- **SSRF Protection**: `is_safe_url()` blocks private IPs, DNS rebinding, and
-  unsafe schemes on every URL-accepting endpoint
-- **Security Middleware Stack** (v3.3.0+):
-  - Trusted host validation (rejects untrusted `Host` headers)
-  - Body size limit (2 MB cap with 413 on oversized requests)
-  - Request timeout (30 s default, exclusions for long-running paths)
-  - Rate limiting (per-IP + per-endpoint token bucket)
-  - Security headers (CSP, HSTS on HTTPS, X-Frame-Options, Permissions-Policy)
-  - Request ID propagation (correlation ID on every log/error)
-  - GZip compression
-  - Access logging (one structured line per request)
-- **WebSocket Hardening**: client_id validation, per-IP and global
-  connection caps, clean socket replacement on reconnect
-- **Error Sanitization**: `str(exc)` hidden in production (`JAMBU_DEBUG=false`)
-- **Input Validation**: Pydantic field bounds on `/exec` (timeout, code size),
-  `/research` (query, top_n, domain)
-
-### Research & Intelligence
-- **Multi-Engine Search**: SearXNG → DuckDuckGo API → Google fallback
-- **Hybrid RAG Pipeline**: SQLite-vec vector search + semantic memory
-- **Knowledge Graph**: Entity extraction, relationship inference, topic clustering
-- **Swarm Research**: Decomposes complex queries into parallel sub-missions
-- **LLM Synthesis**: Local (Ollama/MLX/Gemma4) + Cloud (MiniMax) support
-- **MLX LM Provider**: Apple Silicon-native inference via `mlx-vlm` — 12-33 tok/s on M4 Pro with Gemma 3 12B, 4 privacy modes, local-first
-- **Brain-Only Mode**: Search local knowledge vault without web access
-
-### Browser & Automation
-- **Multi-Tab Management**: Add, close, switch tabs
-- **Playwright Integration**: Headless browser automation
-- **Computer Use**: macOS screen capture, mouse/keyboard control
-- **Form Filler**: Auto-fill login forms with vault credentials
-- **Vision Grounding**: OCR, UI element detection, screen verification
-
-### Frontend
-- **4-Pane Agent Shell**: TopBar, Sidebar (collapsible ⌘B), Main Canvas, Inspector, StatusBar
-- **Real-Time Agent Status**: WebSocket-powered live state + telemetry in status bar
-- **Keyboard Shortcuts**: ⌘K command palette, ⌘B sidebar, ⌘L logs, ⌘⇧M memory, ⌘T new tab, ⌘⇧P privacy, ⌘? help
-- **Unified Codebase**: Single React 19 app for desktop (Tauri) and web builds
-- **Browser History**: Track visited URLs with timestamps
-
-### Infrastructure
-- **WebSocket API**: Live audit logs and agent state updates
-- **Rate Limiting**: Configurable per-endpoint rate limits
-- **Global Exception Handling**: Consistent error responses
-- **CORS Support**: Configured for local development
-- **Mission Scheduler**: Cron-based background research tasks
-- **P2P Discovery**: UDP broadcast for multi-node research mesh
-
----
-
-## API Endpoints
-
-| Category | Endpoint | Method | Description |
-|----------|----------|--------|-------------|
-| System | `/health` | GET | Health check (with DB/audit/vault probes) |
-| System | `/stats` | GET | Database statistics |
-| Research | `/research` | POST | Autonomous research (validated: query, top_n, domain) |
-| Research | `/search` | GET | Raw metasearch |
-| Browser | `/scrape` | POST | Single page scraping (URL validated) |
-| Browser | `/act` | POST | Browser automation |
-| Browser | `/login` | POST | Credential vault login |
-| Browser | `/exec` | POST | Sandboxed code execution (validated: timeout, code size) |
-| Privacy | `/privacy/report` | GET | Privacy report |
-| Privacy | `/privacy/mode` | POST | Set privacy mode |
-| Privacy | `/privacy/check` | GET | Check URL allowance |
-| Audit | `/audit/stats` | GET | Audit statistics |
-| Audit | `/audit/log` | GET | Audit entries |
-| Audit | `/audit/verify` | GET | Chain verification |
-| Vault | `/vault/status` | GET | Vault lock status |
-| Vault | `/vault/unlock` | POST | Unlock vault |
-| Vault | `/vault/lock` | POST | Lock vault |
-| Vault | `/vault/domains` | GET | List credential domains |
-| Security | `/security/verify` | GET | Supply chain report |
-| Fingerprint | `/fingerprint/generate` | POST | Generate fingerprint |
-| Fingerprint | `/fingerprint/rotate` | POST | Rotate fingerprint |
-| Knowledge | `/knowledge/ingest` | POST | Ingest to knowledge graph |
-| Knowledge | `/knowledge/graph` | GET | Graph visualization data |
-| Missions | `/mission/schedule` | POST | Schedule mission |
-| Missions | `/mission/list` | GET | List missions |
-| Consensus | `/consensus/propose` | POST | Create proposal |
-| x402 | `/x402/config` | GET | Paywall settings (prices, network, facilitator mode) |
-| x402 | `/x402/receipts` | GET | Payment receipts (settled / failed settlements) |
-| x402 | `/x402/receipts/root` | GET | Merkle root over receipt hashes (MeshPay anchor payload) |
-| DCM | `/dcm/status` | GET | DecentraCode node overview (runtimes, models, peers) |
-| DCM | `/dcm/infer` | POST | Prompt completion on the mesh |
-| MeshPay | `/meshpay/audit` | GET | Independent receipt-chain verification + payout plan |
-| MeshPay | `/meshpay/anchor` | POST | Anchor an epoch Merkle root (Solana memo / mock) |
-| MCP (remote) | `/mcp/` | POST | Streamable-HTTP MCP endpoint (Bearer/API-key auth) |
-| MCP (remote) | `/.well-known/mcp-server-card.json` | GET | Public Server Card (discovery) |
-| Evidence | `/evidence/audit/{id}` | POST | Sign an audit report into a verifiable bundle |
-| Evidence | `/evidence/x402-receipts` | POST | Sign the payment-receipt window + Merkle root |
-| Evidence | `/evidence/dcm-settlement` | POST | Sign an independent DCM chain verdict |
-| Evidence | `/evidence/verify` | POST | Verify a posted bundle |
-| Evidence | `/evidence/anchor` | POST | Anchor a bundle's payload hash |
-| Browser sessions | `/browser/sessions` | POST | Open a hardened agent session (allowlist, approvals, PII scrub; `allow_private` for local dev) |
-| Browser sessions | `/browser/sessions/run` | POST | **One-call test flow** — open → run declarative steps → close, with telemetry |
-| Browser sessions | `/browser/sessions/{id}/run` | POST | Run a declarative step flow against an existing session |
-| Browser sessions | `/browser/sessions/{id}/snapshot` | GET | Typed element catalog (`@e1…`) + scrubbed text |
-| Browser sessions | `/browser/sessions/{id}/act` | POST | Deterministic click/type by ref (gated) |
-| Browser sessions | `/browser/sessions/{id}/receipts` | GET | Hash-chained step log + Merkle root |
-| Browser sessions | `/browser/sessions/{id}/evidence` | POST | Signed session bundle |
-| Eval certificates | `/eval/suites` | GET | Eval suites + committed task ids |
-| Eval certificates | `/eval/certificates` | POST | Run a suite under a frozen spec, issue a signed certificate |
-| Eval certificates | `/eval/certificates/{id}` | GET | Certificate + signature/verdict recomputation |
-| A2A | `/.well-known/agent-card.json` | GET | Public agent card (skills, auth scheme) |
-| A2A | `/a2a` | POST | JSON-RPC: SendMessage / GetTask / CancelTask (agent hires) |
-| Verification | `/verification/policy` | GET | Tier model (SIGNED/CANARY/REDUNDANT/ATTESTED) + thresholds |
-| Verification | `/verification/redundant` | POST | Run on two executors; compare under a tolerance |
-| Verification | `/verification/canary` | POST | Known-answer probes per worker |
-| Verification | `/verification/workers` | GET | Scorecards: canary pass rate, agreement, mismatches |
-| Verification | `/verification/evidence` | POST | Sign the verdict window (compute_verification bundle) |
-| MeshPay | `/meshpay/wallets` | GET/POST | Bind provider nodeIds to payout wallets |
-| MeshPay | `/meshpay/payouts` | GET/POST | Plan a payout batch from an epoch's receipts |
-| MeshPay | `/meshpay/payouts/{id}/approve` | POST | Operator approval (fail-closed, admin key) |
-| MeshPay | `/meshpay/payouts/{id}/execute` | POST | Prepare or broadcast the USDC payout transaction |
-| MeshPay | `/meshpay/payouts/{id}/reconcile` | GET | Re-check batch vs receipts + anchor root |
-| VPN | `/vpn/status` | GET | Tunnel state + per-endpoint pool health (redacted) |
-| VPN | `/vpn/config` | GET | Resolved VPN configuration, credentials redacted |
-| VPN | `/vpn/select` | POST | Which endpoint a session would be pinned to |
-| VPN | `/vpn/probe` | POST | Run one pool health sweep now |
-| Simulation | `/simulation/config` | GET | Pricing, tolerances, and the registered compute nodes |
-| Simulation | `/simulation/nodes` | GET | Fleet health (quarantine) + reputation, in dispatch order |
-| Simulation | `/simulation/quote` | POST | Price a job and name its verification tier (dispatches nothing) |
-| Simulation | `/simulation/submit` | POST | Dispatch, compare replicas numerically, settle or quarantine |
-| Simulation | `/simulation/jobs` | GET | Job history + spend, with unpaid/quarantined counts |
-| Simulation | `/simulation/jobs/{id}` | GET | One job: attempts, execution hashes, numeric verdict |
-| Simulation | `/simulation/jobs/{id}/evidence` | GET | Sign one job (compute_simulation bundle) |
-| Consensus | `/consensus/vote` | POST | Cast vote |
-| Vision | `/vision/ocr` | POST | Extract text from image |
-| Vision | `/vision/ui-elements` | POST | Detect UI elements |
-| Computer | `/computer/capture` | GET | Screen capture |
-| Computer | `/computer/mouse` | POST | Mouse control |
-| Computer | `/computer/keyboard` | POST | Keyboard input |
-| Multimodal | `/multimodal/image` | POST | Process image |
-| Multimodal | `/multimodal/text` | POST | Process text |
-| MLX | `/mlx/status` | GET | MLX provider status |
-| MLX | `/mlx/server/start` | POST | Start MLX VLM server |
-| MLX | `/mlx/server/stop` | POST | Stop MLX server |
-| MLX | `/mlx/models` | GET | List available MLX models |
-| MLX | `/mlx/models/download` | POST | Download MLX model |
-| MLX | `/mlx/generate` | POST | Direct MLX inference |
-| WebSocket | `/ws/{client_id}` | WS | Agent state updates |
-| WebSocket | `/ws/audit` | WS | Live audit log |
-
-See [docs/API.md](docs/API.md) for complete API reference. A breadth × depth audit of every surface lives in [docs/BREADTH_DEPTH.md](docs/BREADTH_DEPTH.md); current capabilities and gaps are in [docs/CAPABILITY_REPORT.md](docs/CAPABILITY_REPORT.md).
-
----
-
-## Frontend Components
-
-All components live in `browser-app/src/` and are shared between the desktop (Tauri) and web builds.
-
-| Component | File | Description |
-|-----------|------|-------------|
-| App | `src/App.tsx` | Main layout orchestration + agent SSE handling |
-| AppShell | `src/components/layout/AppShell.tsx` | 4-pane shell: TopBar, Sidebar, Canvas, Inspector, StatusBar |
-| TopBar | `src/components/layout/TopBar.tsx` | Workspace/model/privacy/command palette header |
-| Sidebar | `src/components/layout/Sidebar.tsx` | Collapsible navigation (⌘B) |
-| StatusBar | `src/components/layout/StatusBar.tsx` | Live WS telemetry + privacy/cost footer |
-| ChatPane | `src/components/chat/ChatPane.tsx` | Research chat with streaming messages |
-| MessageCard | `src/components/chat/MessageCard.tsx` | User/assistant message with source chips |
-| AgentTimeline | `src/components/chat/AgentTimeline.tsx` | Live plan → execute → verify steps |
-| BrowserPane | `src/components/browser/BrowserPane.tsx` | iframe sandbox with tabs + URL bar |
-| KnowledgeMini | `src/components/knowledge/KnowledgeMini.tsx` | Lightweight 2D knowledge graph |
-| InspectorPanel | `src/components/inspector/InspectorPanel.tsx` | Context-aware right panel |
-| PrivacyControls | `src/components/privacy/PrivacyControls.tsx` | 4-mode selector + report |
-| AuditLogViewer | `src/components/audit/AuditLogViewer.tsx` | Live audit stream |
-| VaultUnlock | `src/components/vault/VaultUnlock.tsx` | Vault unlock form |
-| MemoryPanel | `src/components/memory/MemoryPanel.tsx` | Profile/recall/sessions/store |
-| CommandPalette | `src/components/command/CommandPalette.tsx` | ⌘K cmdk palette |
-| OnboardingWizard | `src/components/onboarding/OnboardingWizard.tsx` | First-run + help reopen |
-
----
-
-## Backend Modules
-
-| Module | File | Description |
-|--------|------|-------------|
-| Engine | `backend/engine.py` | FastAPI app + middleware wiring (254 lines) |
-| Engine Runtime | `backend/engine_runtime.py` | `ConnectionManager`, `safe_task`, broadcast helpers, LLM config |
-| Routes | `backend/routes/` | 20 domain-specific route modules |
-| Database | `backend/core/database.py` | SQLite + migrations |
-| Privacy | `backend/core/privacy.py` | PII detection + network isolation |
-| Audit | `backend/core/audit.py` | Tamper-evident logging (uses shared PIIDetector) |
-| Vault | `backend/core/vault.py` | AES-256-GCM credential storage |
-| Vector Search | `backend/core/vector_search.py` | sqlite-vec / numpy fallback |
-| Security | `backend/core/security.py` | `is_safe_url`, `safe_filename`, `is_safe_path` |
-| Security Headers | `backend/core/security_headers.py` | CSP, HSTS, X-Frame-Options middleware |
-| Body Size Limit | `backend/core/body_size_limit.py` | 2 MB request body cap |
-| Trusted Host | `backend/core/trusted_host.py` | Host header validation |
-| Request ID | `backend/core/request_id.py` | 12-char correlation ID middleware |
-| Request Timeout | `backend/core/request_timeout.py` | 30 s request timeout |
-| Access Log | `backend/core/access_log.py` | Structured access log middleware |
-| Security Events | `backend/core/security_events.py` | Centralised blocked-request audit |
-| Rate Limiter | `backend/core/rate_limiter.py` | Token-bucket rate limiting |
-| Supply Chain | `backend/core/supply_chain.py` | Dependency integrity verification |
-| Search | `backend/modules/search.py` | Multi-engine search |
-| Browser | `backend/modules/browser.py` | Session isolation + privacy |
-| Fingerprint | `backend/modules/fingerprint_rotator.py` | Browser fingerprint rotation |
-| Knowledge Graph | `backend/modules/knowledge_graph.py` | Entity-relation graph |
-| Missions | `backend/modules/missions.py` | Cron-based scheduler |
-| Consensus | `backend/modules/consensus_engine.py` | Multi-node voting |
-| Supply Chain | `backend/core/supply_chain.py` | Dependency verification |
-| MLX Provider | `backend/modules/mlx_provider.py` | Apple Silicon MLX integration, model registry, server lifecycle |
-| MLX VLM Server | `backend/scripts/mlx_vlm_server.py` | OpenAI-compatible FastAPI server for Gemma 3 via mlx-vlm |
-| **LLM Layer (v3)** | `backend/llm/` | Unified provider abstraction: 7 providers (incl. DecentraCode Mesh), registry, routing, cost estimation |
-| **x402 Paywall** | `backend/modules/x402.py` | Spec-exact x402 v2 agent payments: 402 + `PAYMENT-REQUIRED`, verify/settle via facilitator (mock or HTTP), receipts + Merkle root |
-| **Evidence Bundles** | `backend/modules/evidence.py` | Ed25519-signed, third-party-verifiable claims (audit reports, receipt windows, DCM verdicts); standalone verifier in `scripts/verify_evidence_bundle.py` |
-| **Browser Sessions** | `backend/modules/browser_agent.py` | Agent browsing with allowlists, approval gates, PII scrubbing, per-step receipts (snapshot → catalog → dispatch by ref) |
-| **Eval Certificates** | `backend/modules/eval_cert.py` | Frozen-spec, coverage-checked, Ed25519-signed evaluation certificates over the 9 eval suites |
-| **A2A Agent** | `backend/modules/a2a.py` | Agent2Agent v0.3 JSON-RPC (SendMessage/GetTask/CancelTask) with audit, certification, and mesh-inference skills |
-| **Verification Tiers** | `backend/modules/verification.py` | Value-at-risk policy, known-answer canaries, sampled redundant execution with tolerance comparison + worker scorecards, and a `numeric` comparator for solver output |
-| **Simulation Compute** | `backend/decentralized/simulation.py` | Decentralised simulation jobs: spec frozen + hashed before dispatch, priced in DCT, replicated across mesh nodes, compared numerically, settled only if replicas agree. `/simulation/*`, `jambu sim`, MCP `simulation_quote`/`simulation_submit`/`simulation_jobs`/`simulation_nodes`. `docs/SIMULATION_COMPUTE.md` |
-| **MeshPay** | `backend/modules/meshpay/` | Independent DCM receipt-chain verification (JS-faithful serializer), epoch Merkle roots, USDC payout plans, Solana memo anchoring |
-| **DCM Client** | `backend/decentralized/dcm_client.py` | DecentraCode Mesh REST: status, models, join-info, earnings, settlement log |
-| **Remote MCP** | `backend/mcp_http.py` | Streamable-HTTP MCP transport with token auth + Server Card (stdio lives in `mcp_server.py`) |
-| **Audit Monitors** | `backend/modules/audit_monitor.py` | Recurring audits, finding diffing, regression alerts, scheduler |
-| **Visual Diff** | `backend/modules/visual_diff.py` | Screenshot change % + red-over-dim heatmap rendering |
-| **Agent Loop (v3)** | `backend/agent/` | ReAct/Plan-Execute loop with tool registry, verification, replanning, SSE events |
-| **Memory (v3)** | `backend/memory/` | 4-store memory system: user profile, session, semantic (with embeddings), procedural |
-| **V2 Endpoints (v3)** | `backend/engine.py:36xx+` | 16 new `/v2/*` endpoints: LLM chat, agent run, memory CRUD + recall |
-
----
-
-## Testing
-
-```bash
-# Run the full suite (prints the current pass/fail count — the suite grows
-# continuously, so run it rather than trusting any hardcoded number)
-python3 -m pytest tests/ --ignore=tests/test_e2e.py --ignore=tests/test_real_llm_integration.py \
-                   --ignore=tests/test_search_integration.py --ignore=tests/test_socks.py \
-                   -v --tb=short
-
-# Frontend build + typecheck + lint + test (104 Vitest tests)
-cd browser-app && npm run build && npm run typecheck && npm run lint && npm test
-```
-
-The CI workflow (`.github/workflows/test.yml`) runs all passing test categories on every push:
-core backend, LLM layer, memory, agent loop, security middleware stack (9 files),
-engine runtime, MCP server (stdio + remote Streamable HTTP, 54 tools), eval, CLI, AI employees (6 specialist auditors),
-and more. Tests requiring live services (E2E, real LLM, SearXNG, SOCKS proxy)
-are excluded from CI — run those manually when the corresponding service is up.
-
----
-
-## CI — audit every pull request
-
-The repo ships a GitHub Action and a CLI export pipeline:
-
-```bash
-# Works on any CI: SARIF + JSON + Markdown, with a severity gate.
-# Exit codes: 0 = pass · 1 = gate failed · 2 = engine error
-jambu quick https://staging.example.com \
-  --sarif jambu-audit.sarif --json jambu-audit.json --markdown report.md \
-  --fail-on high
-
-# Human-readable report + share link for a saved audit
-jambu report 12 --out report.html   # self-contained, print → PDF
-jambu share 12                      # prints JSON + HTML share URLs
-```
-
-```yaml
-# .github/workflows/jambu-audit.yml
-- uses: pmaero-byte/jambubrowser@main
-  with:
-    url: https://staging.example.com
-    mode: quick          # or full (6 employees)
-    fail-on: high
-    upload-sarif: "true" # GitHub code scanning alerts
-  env:
-    OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-```
-
-Findings land in **Security → Code scanning alerts**; dismissed findings
-are filtered server-side so known false-positives never re-fail a build.
-See [docs/CI.md](docs/CI.md) for inputs, exit codes, self-hosted engine
-setup, and non-GitHub CI recipes.
-
----
-
-## Continuous auditing — catch regressions before users do
-
-CI audits the deploy; **monitors** keep watching afterwards. A monitor
-re-runs the audit pipeline on an interval and diffs the active findings
-against the previous run, alerting only on *new* findings at or above a
-severity threshold:
-
-```bash
-# Daily monitor; alert on new high/critical findings via Slack webhook
-jambu monitor add https://app.example.com \
-  --interval 1440 --fail-on high \
-  --webhook https://hooks.slack.com/services/... \
-  --run-now
-
-jambu monitor list
-jambu monitor runs 1     # per-run history: +new / -resolved deltas
-jambu monitor run 1      # run now
-jambu monitor rm 1
-```
-
-- The first run is a **baseline** (no alert storm on setup day).
-- **Visual regression alerts**: each run's screenshot is diffed against
-  the previous run; a change over `--visual-threshold` percent (default
-  2, `0` disables) sends a desktop notification and webhook event.
-- Dismissed findings are already filtered by the shared pipeline, so a
-  monitor never re-alerts on a known false-positive.
-- Prefer the UI? The **Monitors** panel (sidebar or ⌘K) has the same
-  create form, enable/disable, run-now, and per-run history.
-- API: `POST /audit/monitors`, `GET /audit/monitors`,
-  `POST /audit/monitors/{id}/run`, `GET /audit/monitors/{id}/runs`,
-  `PATCH` / `DELETE /audit/monitors/{id}`.
-- The webhook payload is `{"event": "audit.regression", "monitor_id",
-  "url", "fail_on", "new_findings": [...], "resolved_count", "run_at"}`.
-
----
-
-## Development Scripts
-
-Hand-rolled scripts in `scripts/` make the dev loop one command:
-
-```bash
-./scripts/dev.sh                 # backend + LLM + Tauri in one shot
-./scripts/build.sh               # production build for current platform
-./scripts/build.sh --skip-signing  # unsigned (local testing)
-./scripts/sign.sh <path-to-.app>   # sign + notarize an existing macOS build
-./scripts/gen-updater-keys.sh    # generate the Tauri auto-updater keypair
-```
-
-See `scripts/dev.sh` for the full menu, or just run with `--help`.
-
----
-
-## Tauri Desktop App
-
-The Tauri 2 shell in `browser-app/` wraps the React frontend with a Rust
-orchestrator. It launches a local Chrome/Chromium instance driven over CDP
-(page rendering + input), spawns the Python backend, exposes a native
-application menu wired to browser actions, and ships native auto-update
-*pipeline* configuration. See `docs/FEATURE_MAP.md` for the honest
-per-feature status.
-
-**Known gaps (tracked, not yet implemented):**
-- **Packaging:** the backend launcher assumes a repo checkout with system
-  `python3`; a fully self-contained sidecar (`externalBin`) is still TODO.
-- **Deep links:** `jambubrowser://` is registered in Info.plist but the
-  runtime handler isn't wired yet.
-- **Auto-update UI:** the updater plugin is configured, but the JS
-  package/capability/UX check is not shipped.
-- **Rendering:** the browser pane streams live frames over a CDP
-  `Page.startScreencast` channel (~30–60 FPS) with the polled screenshot as a
-  fallback. Real multi-webview tabs are the next milestone.
-
-```bash
-cd browser-app
-npm install
-npm run tauri dev          # dev mode
-npm run tauri build        # release build
-```
-
-**Code signing (macOS):** set the `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
-`APPLE_PASSWORD`, `APPLE_TEAM_ID` env vars (see `.env.example`), then run
-`./scripts/build.sh`. The release workflow in `.github/workflows/release.yml`
-does this automatically on `v*` tags.
-
-**Auto-updates:** generate a keypair with `./scripts/gen-updater-keys.sh` and
-paste the public key into `browser-app/src-tauri/tauri.conf.json` under
-`plugins.updater.pubkey`. The private key stays in CI secrets as
-`TAURI_SIGNING_PRIVATE_KEY`.
-
-**CI/CD:** see `.github/workflows/` for `test.yml` (every push) and `release.yml`
-(multi-platform matrix on tags). Dependabot is configured in
-`.github/dependabot.yml` for weekly dependency updates.
-
-See `browser-app/README.md` for the full Tauri-specific documentation.
-
----
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
-
-Built for digital freedom by [pmaero-byte](https://github.com/pmaero-byte).
+MIT — see [`LICENSE`](LICENSE).
