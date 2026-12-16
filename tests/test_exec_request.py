@@ -40,6 +40,26 @@ class TestExecRequestValidation:
         assert len(req.code) == 50000
 
 
+class TestSandboxSelection:
+    @pytest.mark.asyncio
+    async def test_docker_sandbox_can_be_disabled(self, monkeypatch):
+        from backend.core.sandbox import DockerSandbox
+
+        monkeypatch.setenv("JAMBU_SANDBOX_DISABLE_DOCKER", "1")
+        assert await DockerSandbox.is_available() is False
+
+    @pytest.mark.asyncio
+    async def test_subprocess_sandbox_runs_and_blocks_imports(self):
+        from backend.core.sandbox import SubprocessSandbox
+
+        sandbox = SubprocessSandbox(timeout=10)
+        ok = await sandbox.execute("print('sandbox-ok')")
+        assert ok["success"] is True
+        assert "sandbox-ok" in ok["output"]
+        blocked = await sandbox.execute("import os\nprint(os.getcwd())")
+        assert blocked["success"] is False
+
+
 class TestResearchRequestValidation:
     def _make(self, **kwargs):
         from backend.routes.research import ResearchRequest

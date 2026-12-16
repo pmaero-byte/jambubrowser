@@ -113,6 +113,7 @@ jobs:
           JAMBU_DB_PATH: ":memory:"
           JAMBU_VAULT_KEY: "test-key-do-not-use-in-production-32bytes!"
           JAMBU_LLM_PROVIDER: mock
+          JAMBU_SANDBOX_DISABLE_DOCKER: "1"
         run: |
           # These tests use FastAPI TestClient (no live server needed)
           python -m pytest tests/test_engine.py -v --tb=short -x

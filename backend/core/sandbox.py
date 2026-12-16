@@ -19,6 +19,14 @@ import time
 
 log = logging.getLogger("jambu.sandbox")
 
+DOCKER_DISABLE_ENV = "JAMBU_SANDBOX_DISABLE_DOCKER"
+
+
+def _docker_disabled() -> bool:
+    """True when JAMBU_SANDBOX_DISABLE_DOCKER forces subprocess mode."""
+    raw = (os.environ.get(DOCKER_DISABLE_ENV) or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
 
 # Import blocklist - banned modules in sandboxed code
 IMPORT_BLOCKLIST = [
@@ -197,7 +205,9 @@ class DockerSandbox:
 
     @staticmethod
     async def is_available() -> bool:
-        """Check if Docker is installed and running."""
+        """Check if Docker is installed, running and not disabled by env."""
+        if _docker_disabled():
+            return False
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker", "info",
