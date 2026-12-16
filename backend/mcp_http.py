@@ -44,10 +44,15 @@ from backend.mcp_oauth import (
     authorization_server_metadata,
     bearer_challenge,
     canonical_resource_uri,
+    issuer_for_base,
     protected_resource_metadata,
     protected_resource_metadata_url,
     supported_scopes,
 )
+from backend.mcp_oauth_server import authorize as oauth_authorize
+from backend.mcp_oauth_server import jwks as oauth_jwks
+from backend.mcp_oauth_server import revoke as oauth_revoke
+from backend.mcp_oauth_server import token as oauth_token
 
 log = logging.getLogger("jambu.mcp.http")
 
@@ -150,10 +155,16 @@ class McpAuthMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         path = scope.get("path", "/")
-        if path in PUBLIC_PATHS or path.startswith("/.well-known/"):
+        if (
+            path in PUBLIC_PATHS
+            or path.startswith("/.well-known/")
+            or path.startswith("/oauth/")
+        ):
             return await self.app(scope, receive, send)
         token = _extract_token(scope)
-        auth = authenticate_token(token)
+        auth = authenticate_token(
+            token, expected_issuer=issuer_for_base(_request_base(scope)),
+        )
         if auth is None:
             return await _unauthorized(scope, invalid=bool(token))(scope, receive, send)
         scope["jambu_mcp_auth"] = auth
@@ -250,6 +261,12 @@ def reset_session_manager() -> None:
         reset_protocol_state()
     except Exception:  # pragma: no cover
         log.debug("MCP protocol state reset failed", exc_info=True)
+    try:
+        from backend.mcp_oauth_server import reset_oauth_store
+
+        reset_oauth_store()
+    except Exception:  # pragma: no cover
+        log.debug("OAuth store reset failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +369,10 @@ def build_app() -> Starlette:
             Route("/.well-known/oauth-protected-resource/mcp/", oauth_protected_resource),
             Route("/.well-known/oauth-authorization-server", oauth_authorization_server),
             Route("/.well-known/openid-configuration", oauth_authorization_server),
+            Route("/oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
+            Route("/oauth/token", oauth_token, methods=["POST"]),
+            Route("/oauth/revoke", oauth_revoke, methods=["POST"]),
+            Route("/oauth/jwks.json", oauth_jwks, methods=["GET"]),
             Mount("/mcp", app=mcp_asgi_app()),
         ],
         middleware=[Middleware(McpAuthMiddleware)],
@@ -385,6 +406,26 @@ def card_routes():
     async def _oauth_as(request: Request) -> dict[str, Any]:
         base = f"{request.url.scheme}://{request.url.netloc}"
         return authorization_server_metadata(base)
+
+    @router.get("/oauth/authorize")
+    async def _oauth_authorize_get(request: Request):
+        return await oauth_authorize(request)
+
+    @router.post("/oauth/authorize")
+    async def _oauth_authorize_post(request: Request):
+        return await oauth_authorize(request)
+
+    @router.post("/oauth/token")
+    async def _oauth_token(request: Request):
+        return await oauth_token(request)
+
+    @router.post("/oauth/revoke")
+    async def _oauth_revoke(request: Request):
+        return await oauth_revoke(request)
+
+    @router.get("/oauth/jwks.json")
+    async def _oauth_jwks(request: Request):
+        return await oauth_jwks(request)
 
     return router
 

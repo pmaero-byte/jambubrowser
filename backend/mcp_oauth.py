@@ -35,11 +35,14 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
+
+log = logging.getLogger("jambu.mcp.oauth")
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8001"
 DEFAULT_SCOPES = ("mcp:read", "mcp:tools", "mcp:execute")
@@ -113,7 +116,8 @@ def accepted_resource_uris() -> set[str]:
     return {canonical, canonical + "/"}
 
 
-def issuer() -> str:
+def issuer_for_base(request_base: Optional[str] = None) -> str:
+    """Issuer identifier for a request origin (env override wins)."""
     explicit = (
         os.environ.get("JAMBU_MCP_ISSUER")
         or os.environ.get("JAMBU_MCP_AUTH_SERVER")
@@ -121,12 +125,20 @@ def issuer() -> str:
     ).strip().rstrip("/")
     if explicit:
         return explicit
-    # Derive scheme://host[:port] from the public URL without path components.
-    origin = public_base_url().split("://", 1)
-    if len(origin) == 2:
-        host = origin[1].split("/", 1)[0]
-        return f"{origin[0]}://{host}/oauth"
+    base = (
+        (os.environ.get("JAMBU_MCP_PUBLIC_URL") or "").strip().rstrip("/")
+        or (request_base or "").strip().rstrip("/")
+        or DEFAULT_BASE_URL
+    )
+    parsed = base.split("://", 1)
+    if len(parsed) == 2:
+        host = parsed[1].split("/", 1)[0]
+        return f"{parsed[0]}://{host}/oauth"
     return f"{DEFAULT_BASE_URL}/oauth"
+
+
+def issuer() -> str:
+    return issuer_for_base(None)
 
 
 def protected_resource_metadata_url(request_base: Optional[str] = None) -> str:
@@ -150,14 +162,7 @@ def protected_resource_metadata(request_base: Optional[str] = None) -> dict[str,
     resource = (os.environ.get("JAMBU_MCP_RESOURCE_URI") or "").strip().rstrip("/")
     if not resource:
         resource = f"{base}/mcp"
-    as_issuer = (os.environ.get("JAMBU_MCP_ISSUER")
-                 or os.environ.get("JAMBU_MCP_AUTH_SERVER") or "").strip().rstrip("/")
-    if not as_issuer:
-        parsed = base.split("://", 1)
-        if len(parsed) == 2:
-            as_issuer = f"{parsed[0]}://{parsed[1].split('/', 1)[0]}/oauth"
-        else:
-            as_issuer = f"{base}/oauth"
+    as_issuer = issuer_for_base(base)
     return {
         "resource": resource,
         "authorization_servers": [as_issuer],
@@ -169,26 +174,14 @@ def protected_resource_metadata(request_base: Optional[str] = None) -> dict[str,
 
 
 def authorization_server_metadata(request_base: Optional[str] = None) -> dict[str, Any]:
-    """Minimal RFC 8414 metadata for the configured / companion issuer.
+    """RFC 8414 metadata for the built-in/companion authorization server.
 
-    This server does not itself run an authorization server; deployments that
-    front it with one can set JAMBU_MCP_ISSUER to that server's URL. The
-    metadata document here documents the expected endpoints so discovery
-    works in standalone/local setups and advertises the 2026-07-28 features
-    (PKCE S256, RFC 9207 ``iss``, CIMD).
+    Standalone/local deployments serve the built-in OAuth 2.1 authorization
+    server endpoints under ``/oauth/*``; point JAMBU_MCP_ISSUER at an external
+    authorization server to delegate instead. Advertises PKCE S256, RFC 9207
+    ``iss``, CIMD, refresh tokens, client credentials and JWKS.
     """
-    env_iss = (os.environ.get("JAMBU_MCP_ISSUER")
-               or os.environ.get("JAMBU_MCP_AUTH_SERVER") or "").strip().rstrip("/")
-    if env_iss:
-        as_issuer = env_iss
-    else:
-        base = (os.environ.get("JAMBU_MCP_PUBLIC_URL") or "").strip().rstrip("/")
-        base = base or (request_base or "").strip().rstrip("/") or DEFAULT_BASE_URL
-        parsed = base.split("://", 1)
-        if len(parsed) == 2:
-            as_issuer = f"{parsed[0]}://{parsed[1].split('/', 1)[0]}/oauth"
-        else:
-            as_issuer = f"{base}/oauth"
+    as_issuer = issuer_for_base(request_base)
     jwks_uri = (
         (os.environ.get("JAMBU_MCP_OAUTH_JWKS_URI") or "").strip()
         or f"{as_issuer}/jwks.json"
@@ -200,9 +193,17 @@ def authorization_server_metadata(request_base: Optional[str] = None) -> dict[st
         "revocation_endpoint": f"{as_issuer}/revoke",
         "jwks_uri": jwks_uri,
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": [
+            "authorization_code", "refresh_token", "client_credentials",
+        ],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": [
+            "none", "client_secret_basic", "client_secret_post",
+        ],
+        "revocation_endpoint_auth_methods_supported": [
+            "none", "client_secret_basic", "client_secret_post",
+        ],
         "scopes_supported": supported_scopes(),
         "authorization_response_iss_parameter_supported": True,
         "client_id_metadata_document_supported": True,
@@ -387,6 +388,14 @@ def _load_jwks() -> list[dict[str, Any]]:
         keys = _parse_jwks(raw)
         _JWKS_URI_CACHE[uri] = (now, keys)
         return keys
+    # No external JWKS configured: validate tokens minted by the built-in
+    # authorization server using its in-process signing key.
+    try:
+        from backend.mcp_oauth_server import builtin_jwks
+
+        return builtin_jwks()
+    except Exception:  # noqa: BLE001 - optional module/key unavailable
+        log.debug("built-in JWKS fallback unavailable", exc_info=True)
     raise OAuthError("OAuth JWKS is not configured for asymmetric tokens")
 
 
@@ -527,6 +536,17 @@ def validate_jwt_access_token(
         target_issuer = expected_issuer if expected_issuer is not None else issuer()
         if str(iss) != target_issuer:
             raise OAuthError("token issuer does not match expected authorization server")
+    jti = claims.get("jti")
+    if isinstance(jti, str) and jti:
+        try:
+            from backend.mcp_oauth_server import is_token_revoked
+
+            if is_token_revoked(jti):
+                raise OAuthError("token revoked")
+        except OAuthError:
+            raise
+        except Exception:  # noqa: BLE001 - revocation store unavailable
+            log.debug("OAuth revocation lookup unavailable", exc_info=True)
     return claims
 
 
@@ -556,11 +576,13 @@ def validate_authorization_response(
 # Token authentication
 # ---------------------------------------------------------------------------
 
-def authenticate_token(token: Optional[str]) -> Optional[AuthContext]:
+def authenticate_token(
+    token: Optional[str], *, expected_issuer: Optional[str] = None,
+) -> Optional[AuthContext]:
     """Authenticate a bearer credential.
 
-    Order: static ``JAMBU_MCP_TOKEN``; HS256 JWT access token; engine API key.
-    Returns ``None`` for invalid credentials.
+    Order: static ``JAMBU_MCP_TOKEN``; JWT access token (HS256 or JWKS-backed
+    asymmetric); engine API key. Returns ``None`` for invalid credentials.
     """
     if not token:
         return None
@@ -569,7 +591,9 @@ def authenticate_token(token: Optional[str]) -> Optional[AuthContext]:
         return AuthContext(principal="static-token", token_kind="static", scopes=None)
     if looks_like_jwt(token):
         try:
-            claims = validate_jwt_access_token(token)
+            claims = validate_jwt_access_token(
+                token, expected_issuer=expected_issuer,
+            )
         except OAuthError:
             return None
         subject = str(claims.get("sub") or "oauth-client")

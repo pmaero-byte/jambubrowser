@@ -754,12 +754,12 @@ Re-ran `python scripts/bench_browser_task.py --mode scripted --json
 
 **Residual limits.** Subscription filters are request-scoped per the
 2026-07-28 spec (reconnect requires re-sending `subscriptions/listen`; events
-are durable in `mcp_events` for cross-worker delivery); the repository does not
-run an authorization server/token endpoint (metadata + resource-server
-validation only, now HS256 and JWKS-backed asymmetric); task/subscription
-storage is SQLite-backed; MCP Apps provides one read-only interactive view
-resource (not a full app suite); the real-model `browser_task` pass@1 remains
-blocked by the configured provider's HTTP 402 insufficient balance.
+are durable in `mcp_events` for cross-worker delivery); task/subscription
+storage is SQLite-backed; MCP Apps provides one interactive tool-view resource
+(not a full app suite); the authorization-server gap was closed in §19 (built-in
+single-operator AS + external issuer support); the real-model `browser_task`
+pass@1 remains blocked by the configured provider's HTTP 402 insufficient
+balance.
 
 ---
 
@@ -895,8 +895,65 @@ blocked by the configured provider's HTTP 402 insufficient balance.
   failures are fixed above; skips are optional/live/env-gated tests).
 
 **Remaining limits (not claimed).** Real-model `browser_task` pass@1 remains
-blocked by the configured provider's HTTP 402 insufficient balance; the repo
-still provides resource-server OAuth/JWKS validation but no authorization
-server/token endpoint; subscription filters remain request-scoped by spec;
-P3 items (kernel/netns egress enforcement, Playwright MCP local cost/latency
-comparison) remain open.
+blocked by the configured provider's HTTP 402 insufficient balance;
+subscription filters remain request-scoped by spec; the built-in authorization
+server is single-operator/local (external issuer still supported via
+`JAMBU_MCP_ISSUER`); P3 items (kernel/netns egress enforcement, Playwright MCP
+local cost/latency comparison) remain open (§19 adds the built-in OAuth AS).
+
+---
+
+## 19. Built-in OAuth 2.1 authorization server (16 December 2026)
+
+**What was added.** `backend/mcp_oauth_server.py` + public `/oauth/*` routes in
+the standalone and engine-mounted HTTP surfaces close the previously advertised
+but unimplemented authorization-server endpoints:
+
+- `GET/POST /oauth/authorize`: client resolution from pre-registered
+  `JAMBU_OAUTH_CLIENTS` or HTTPS Client ID Metadata Documents (CIMD), exact
+  redirect URI check, PKCE `S256` required, RFC 8707 `resource` audience check,
+  scope subset validation, HTML consent page (`decision=approve|deny`;
+  `JAMBU_OAUTH_AUTO_APPROVE=1` for local automation), one-time short-TTL code
+  redirect carrying `code`, `state` and RFC 9207 `iss`.
+- `POST /oauth/token`: authorization-code + PKCE verification and one-time
+  consumption, refresh-token opaque rotation (old token replay rejected),
+  confidential-client `client_credentials`; errors follow OAuth 2.1
+  `invalid_client`/`invalid_grant`/`invalid_target`/`invalid_scope`/`invalid_request`/
+  `unsupported_grant_type` with `Cache-Control: no-store`; `client_secret_basic`
+  and `client_secret_post` supported.
+- `POST /oauth/revoke`: RFC 7009 revocation of access-token JTIs (checked by
+  `validate_jwt_access_token`) and refresh tokens.
+- `GET /oauth/jwks.json`: public RSA JWKS for the built-in RS256 signing key
+  (ephemeral by default, stable via `JAMBU_MCP_OAUTH_SIGNING_KEY` PEM); HS256
+  signing when `JAMBU_MCP_OAUTH_SECRET` is set.
+- Durable SQLite storage (`oauth_codes`, `oauth_refresh_tokens`,
+  `oauth_revoked_tokens`; `JAMBU_OAUTH_DB` or task/engine DB path). Access
+  tokens carry `iss`, `sub`, `aud`, `client_id`, `scope`, `exp`, `jti`,
+  `token_use` and are directly usable as MCP bearer credentials with scope
+  enforcement. `authorization_server_metadata()` now advertises the same
+  issuer/endpoints, `client_secret_basic`, `client_credentials`, refresh and
+  revocation; `PyJWT>=2.8.0` is declared in requirements/pyproject.
+- Identity is intentionally single-operator (`JAMBU_OAUTH_SUBJECT`, default
+  `local-user`); multi-user deployments point `JAMBU_MCP_ISSUER` at an external
+  authorization server while keeping the RFC 9728/8707/9207 resource-server
+  validation.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_server.py`: **11 passed** — PKCE S256 RFC 7636
+  vector, AS metadata + JWKS, consent→code→token→MCP tools/list/tools/call
+  call, code replay rejection, refresh rotation + replay rejection, access +
+  refresh revocation rejection, redirect/state/iss errors, PKCE/redirect/
+  resource verification, auto-approve mode, Basic-auth client credentials +
+  wrong-secret rejection + public-client refusal, HS256 signing path, CIMD
+  resolution + client_id mismatch rejection, engine route mounting.
+- Existing `tests/test_mcp_2026.py` + `tests/test_mcp_remote.py`: **56 passed**
+  after wiring; full backend suite (excl. live e2e/real-LLM/search/socks):
+  **3147 passed, 12 skipped, 0 failed**.
+
+**Remaining limits.** Built-in AS is for local/single-operator deployments (no
+multi-user login UI/account store); multi-user deployments should use
+`JAMBU_MCP_ISSUER`. The ephemeral RS256 signing key rotates on restart unless
+`JAMBU_MCP_OAUTH_SIGNING_KEY` is configured. Real-model `browser_task` pass@1
+is still blocked by provider HTTP 402; P3 items (kernel/netns egress option and
+Playwright MCP local cost/latency comparison) remain open.

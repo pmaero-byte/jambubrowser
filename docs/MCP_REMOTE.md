@@ -27,6 +27,10 @@ Two protocol eras are served on the same endpoint:
 | `GET /.well-known/oauth-protected-resource/mcp` | public | RFC 9728 path-insertion variant |
 | `GET /.well-known/oauth-authorization-server` | public | RFC 8414 Authorization Server Metadata |
 | `GET /.well-known/openid-configuration` | public | OIDC Discovery alias of the above |
+| `GET/POST /oauth/authorize` | public (PKCE/consent) | Built-in OAuth 2.1 authorization endpoint (consent page; POST `decision=approve\|deny`) |
+| `POST /oauth/token` | public (client auth) | Authorization code + PKCE, refresh rotation, client credentials |
+| `POST /oauth/revoke` | public | RFC 7009 access-token/refresh-token revocation |
+| `GET /oauth/jwks.json` | public | Public JWKS for RS256 access tokens |
 
 Auth accepts:
 
@@ -199,10 +203,35 @@ Keep-alive comments are emitted on quiet streams.
   additionally for `execute_tool`). Missing scopes return 403
   `insufficient_scope` with the challenged scope and metadata URL.
 
-The repository still does not mint tokens or run an authorization server;
-set `JAMBU_MCP_OAUTH_SECRET` (HS256) or configure a JWKS (asymmetric) and
-point clients at a companion issuer (or use the configured
-`JAMBU_MCP_ISSUER` metadata) to validate access tokens.
+**Built-in authorization server (`backend/mcp_oauth_server.py`).** For local
+and single-operator deployments the metadata endpoints above are backed by a
+working OAuth 2.1 authorization server at `/oauth/*`:
+
+- `GET/POST /oauth/authorize` validates a registered client (env
+  `JAMBU_OAUTH_CLIENTS` or an HTTPS Client ID Metadata Document), exact
+  `redirect_uri`, `response_type=code`, PKCE `S256` (required), scopes and the
+  RFC 8707 `resource` audience, then renders an HTML consent form; POST
+  `decision=approve` issues a one-time, short-TTL code and redirects with
+  `code`, `state` and RFC 9207 `iss` (`decision=deny` redirects
+  `access_denied`; `JAMBU_OAUTH_AUTO_APPROVE=1` skips the form for explicit
+  local automation).
+- `POST /oauth/token` supports `authorization_code` (PKCE verifier check,
+  redirect/resource match, one-time code, refresh token issued),
+  `refresh_token` (opaque rotation; replay rejected) and `client_credentials`
+  (confidential clients, no refresh token). Access tokens are JWTs with
+  `iss`/`sub`/`aud`/`client_id`/`scope`/`exp`/`jti`/`token_use`, signed RS256
+  with the built-in key (or `JAMBU_MCP_OAUTH_SIGNING_KEY` PEM) or HS256 when
+  `JAMBU_MCP_OAUTH_SECRET` is configured.
+- `POST /oauth/revoke` adds access-token JTIs to the durable revocation table
+  and marks refresh tokens used, so revoked tokens are rejected immediately.
+- Codes, refresh tokens and revocations live in SQLite (`JAMBU_OAUTH_DB`,
+  falling back to task/engine DB path). The built-in RS256 key is ephemeral
+  unless `JAMBU_MCP_OAUTH_SIGNING_KEY` is supplied; configure a stable PEM to
+  keep tokens valid across restarts (HS256 secret is already stable).
+- The built-in server is a single-operator/local AS (default subject
+  `local-user`, no multi-tenant login UI). For multi-user deployments set
+  `JAMBU_MCP_ISSUER` to a external authorization server's issuer; metadata
+  advertises that issuer while the resource-server validation stays active.
 
 ## Environment variables
 
@@ -217,6 +246,13 @@ point clients at a companion issuer (or use the configured
 | `JAMBU_MCP_OAUTH_JWKS` | Inline JWKS JSON for RS/PS/ES/EdDSA token validation |
 | `JAMBU_MCP_OAUTH_JWKS_FILE` | Path to a JWKS JSON document |
 | `JAMBU_MCP_OAUTH_JWKS_URI` | Remote JWKS URL (5-minute cache; also used in AS metadata `jwks_uri`) |
+| `JAMBU_MCP_OAUTH_SIGNING_KEY` | PEM private key for built-in RS256 access tokens (default ephemeral key) |
+| `JAMBU_OAUTH_CLIENTS` | JSON map of pre-registered clients (`redirect_uris`, optional `client_secret`, `scopes`, `client_name`) |
+| `JAMBU_OAUTH_DB` | SQLite path for OAuth codes/refresh tokens/revocations (defaults to task/engine DB path) |
+| `JAMBU_OAUTH_SUBJECT` | Subject for built-in consent approvals (default `local-user`) |
+| `JAMBU_OAUTH_AUTO_APPROVE` | `1`/`true` to skip the consent form in local automation |
+| `JAMBU_OAUTH_ALLOW_LOCAL_CIMD` | `1` to allow `http://localhost` CIMD URLs (HTTPS is required by default) |
+| `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
 | `JAMBU_MCP_TASK_TOOLS` | Comma-separated tool names that may run as tasks; `none` disables |
@@ -308,8 +344,8 @@ the tool names.
 - The MCP SDK's `StreamableHTTPSessionManager` may be run only once per
   FastMCP instance, so `backend.mcp_http.reset_session_manager()` exists
   for tests and in-process restarts (it also clears protocol task/subscription
-  state). The engine lifespan runs the manager; Starlette does not run
-  lifespans of mounted sub-apps itself.
+  and OAuth test state). The engine lifespan runs the manager; Starlette does
+  not run lifespans of mounted sub-apps itself.
 - Requests are stateless (`stateless_http=True`) for legacy and 2026 surfaces.
   Task handles and MRTR state are explicit server-minted handles/opaque tokens,
   not connection state; task records (`mcp_tasks`) and subscription events
@@ -325,5 +361,9 @@ the tool names.
   structured output, MRTR state integrity, tasks get/update/cancel plus
   durable restart/resume/recovery/event-log cases, resources/subscriptions
   including the MCP Apps UI resource, JWT HS256/RS256/ES256/JWKS/audience/
-  issuer/scopes and metadata endpoints. `tests/test_mcp_remote.py` keeps
-  auth, profiles, Server Card and the legacy official-client path green.
+  issuer/scopes and metadata endpoints. `tests/test_mcp_oauth_server.py`
+  (11 tests) covers the built-in authorization server: PKCE consent flow,
+  code→MCP bearer use, refresh rotation, revocation, client credentials,
+  HS256 signing, CIMD client metadata, JWKS and engine route mounting.
+  `tests/test_mcp_remote.py` keeps auth, profiles, Server Card and the legacy
+  official-client path green.

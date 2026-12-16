@@ -4,6 +4,30 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — built-in OAuth 2.1 authorization server (2026-12-16)
+
+- **`backend/mcp_oauth_server.py` + public `/oauth/*` routes (standalone and
+  engine-mounted):** PKCE S256 authorization-code flow with pre-registered
+  clients (`JAMBU_OAUTH_CLIENTS`) or HTTPS CIMD documents, consent HTML
+  (`decision=approve|deny`; `JAMBU_OAUTH_AUTO_APPROVE` for local automation),
+  RFC 9207 `iss` in redirects, RFC 8707 resource enforcement, HTML consent,
+  one-time short-TTL codes, refresh-token rotation, confidential
+  `client_credentials`, RFC 7009 access/refresh revocation, and public JWKS at
+  `/oauth/jwks.json`.
+- **Token signing + validation:** built-in RS256 signing key (ephemeral, or
+  stable PEM via `JAMBU_MCP_OAUTH_SIGNING_KEY`) with resource-server fallback
+  to the built-in JWKS; HS256 when `JAMBU_MCP_OAUTH_SECRET` is set. Access JWT
+  claims `iss/sub/aud/client_id/scope/jti/token_use` integrate with existing
+  MCP scope enforcement and revocation checks.
+- **Durable SQLite store** for codes/refresh/revocations (`JAMBU_OAUTH_DB` or
+  task/engine DB path); `PyJWT>=2.8.0` declared in requirements/pyproject;
+  metadata now advertises refresh/client_credentials/basic/post/revocation.
+- **Tests:** new `tests/test_mcp_oauth_server.py` (11 tests) covers the flow
+  end-to-end through MCP bearer use, replay/rotation/revocation, PKCE/redirect/
+  resource errors, client credentials, HS256, CIMD, JWKS and engine routes.
+  Docs `MCP_REMOTE.md` + benchmark report §19 updated. Full backend suite
+  (excl. live e2e/real-LLM/search/socks): **3147 passed, 12 skipped, 0 failed**.
+
 ### Added — P2 closure: visible shadow templates, render=auto Playwright fallback/benchmark, green suite (2026-12-16)
 
 - **Declarative shadow-DOM `<template>` visibility.** New
