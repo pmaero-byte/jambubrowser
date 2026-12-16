@@ -1653,16 +1653,135 @@ HTTP 402 insufficient balance.
   [49886472186](https://github.com/pmaero-byte/jambubrowser/actions/runs/49886472186)
   also **success** (PR audit comment permission fixed).
 
-**Remaining limits.** The `local` provider only encrypts at rest when a master
-key env/file is configured (default remains legacy plaintext for backwards
-compatibility); no vendor-specific AWS/Azure/GCP KMS SDK is bundled — external
-HSM/KMS integration uses the documented JSON `command` protocol or a Python
-`module:attr` provider, tested against an in-repo fake KMS script rather than a
-real cloud KMS. Switching providers is fail-closed and requires rotating the
-active signing key. Master-key rotation/re-encryption tooling for existing
-ciphertext is not implemented (decrypt with old key + re-encrypt/rotate master
-key migration is manual). Other non-auth gaps remain: email
-template/change-email/resend/CAPTCHA/per-IP throttling not added; WebAuthn
-attestation trust chains beyond `none`/`packed` not evaluated; username-first
-passkey flow; SQLite metadata store. Real-model `browser_task` pass@1 remains
+**Remaining limits (further addressed in §29).** The `local` provider only
+encrypts at rest when a master key env/file is configured (default remains
+legacy plaintext for backwards compatibility); no vendor-specific AWS/Azure/
+GCP KMS SDK is bundled — external HSM/KMS integration uses the documented JSON
+`command` protocol or a Python `module:attr` provider, tested against an
+in-repo fake KMS script rather than a real cloud KMS. Switching providers is
+fail-closed and requires rotating the active signing key. Master-key
+rotation/re-encryption tooling is added in §29. Email templates, resend,
+change-email and per-IP signup/reset throttling are added in §29; CAPTCHA and
+distributed edge rate limiting remain unimplemented. WebAuthn attestation
+trust chains beyond `none`/`packed` are not evaluated; username-first passkey
+flow; SQLite metadata store. Real-model `browser_task` pass@1 remains blocked
+by provider HTTP 402 insufficient balance.
+
+---
+
+## 29. Per-IP abuse throttling, email templates/resend/change-email, master-key rotation (17 December 2026)
+
+**What was added (`backend/mcp_oauth_server.py`, `backend/mcp_http.py`,
+`backend/core/key_provider.py`).**
+
+- **Per-IP signup/reset/change-email throttling.** New SQLite
+  `oauth_ip_throttle(scope, ip, attempt_count, window_started_at,
+  blocked_until, updated_at)` table implements per-IP budgets returning HTTP
+  429 with `Retry-After` and a no-store "Too many requests" HTML page; GET
+  forms are never throttled. Scopes: `signup` for `POST /oauth/signup`, `resend`
+  for `POST /oauth/resend` (both configured by
+  `JAMBU_OAUTH_SIGNUP_RATE_LIMIT` default 10 per
+  `JAMBU_OAUTH_SIGNUP_RATE_WINDOW` 300 s), `reset` shared by
+  `POST /oauth/forgot` and `POST /oauth/reset`
+  (`JAMBU_OAUTH_RESET_RATE_LIMIT` default 10 / 300 s), `change_email` for
+  `POST /oauth/change-email` (`JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` default 5 /
+  300 s). Client IP is the ASGI peer address by default; setting
+  `JAMBU_OAUTH_TRUST_FORWARDED_FOR=1` trusts the first `X-Forwarded-For` value
+  only behind a trusted proxy. Blocked/failed validations still count so
+  abuse/bulk validation is limited; window expiry resets counts; windows/blocks
+  are persisted across workers/restarts; blocked requests create no tokens or
+  emails.
+- **Custom email templates.** `verify`, `reset` and `change_email` emails use
+  default templates with placeholders `{username}`, `{email}`, `{link}`,
+  `{hours}`/`{expires_hours}`, `{minutes}`/`{expires_minutes}`, `{issuer}`,
+  `{app_name}`. Overrides via `JAMBU_OAUTH_EMAIL_TEMPLATES` JSON
+  (`{kind: {subject, body}}`) and/or `JAMBU_OAUTH_EMAIL_TEMPLATES_DIR` files
+  (`<kind>_subject.txt`, `<kind>_body.txt`; directory overrides JSON). Invalid
+  custom template formatting logs a warning and falls back to default
+  templates rather than breaking signup/reset/change-email delivery.
+- **Resend verification flow.** `GET/POST /oauth/resend` (signup gate; requires
+  `JAMBU_OAUTH_SIGNUP_ENABLED=1`) renders an identifier form and returns a
+  generic non-enumerating response. A matching pending signup (active or
+  expired-unused) gets a new hashed single-use token with the same stored
+  password hash, invalidating older pending tokens and emailing a fresh verify
+  link; unknown or already-verified accounts are silent. Signup/login/passkeys
+  pages link to `/oauth/resend`; delivery failures delete the new token and
+  respond 503. Shared signup + resend per-IP budget (`signup`/`resend` scopes).
+- **Change-email verification flow.** Authenticated local users use
+  `GET/POST /oauth/change-email` (session required; signed-out requests 401):
+  validates normalized email, rejects unchanged email, duplicate email (409),
+  disabled/federated users; stores only a SHA-256 token hash in
+  `oauth_email_change_tokens` with TTL `JAMBU_OAUTH_EMAIL_CHANGE_TTL` default
+  3600 s; emails a `change_email` template link to
+  `/oauth/change-email/verify?token=…` on the **new** address. The old email
+  remains active until confirmation; `GET /oauth/change-email/verify` consumes
+  the token atomically, rechecks uniqueness, updates `oauth_users.email`, and
+  deletes pending tokens for the user. Replay/expiry/disabled/duplicate races
+  return 400; delivery failure removes the token; password change/reset,
+  disable and delete clear pending tokens. `/oauth/passkeys` links to the
+  change-email page.
+- **Master-key rotation/re-encryption tooling.** `LocalKeyProvider` now reads
+  optional `JAMBU_OAUTH_MASTER_KEY_PREVIOUS` or
+  `JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE` (32-byte base64/hex): decryption tries
+  the current master key first then the previous key; encryption always uses
+  the current key. `status.key_provider` adds
+  `previous_master_key_configured`. New `reencrypt_oauth_secrets(dry_run=…)`
+  and CLI `python -m backend.mcp_oauth_server reencrypt-secrets [--dry-run]`
+  walk TOTP secrets, WebAuthn credential keys and local signing-key PEMs:
+  envelopes are decrypted via current/previous key and rewritten with the
+  current key (`kp1:local:…`), legacy plaintext values are encrypted, non-local
+  provider signing-key refs are skipped, active-key caches are cleared after a
+  real run, and missing master key/provider mismatch/decryption errors fail
+  closed. Workflow: install new key as current + old key as previous, run
+  `reencrypt-secrets` (optionally `--dry-run` first), remove previous key.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_email_abuse.py` — **4 passed**: per-IP signup and
+  forgot/reset limits (429 + `Retry-After`, window reset, per-IP isolation,
+  429 blocks token creation, window expiry in SQLite), untrusted
+  `X-Forwarded-For` ignored (`testclient` peer used), custom JSON + directory
+  email templates + invalid-template default fallback, resend token rotation/
+  single-use/generic non-enumeration/failure cleanup, change-email auth/401
+  enforcement, validation/duplicate/unchanged/rate-limit/link hash/token
+  single-use/expiry/delivery cleanup/federated/disabled rejection.
+- `tests/test_mcp_oauth_key_provider.py` updated to **6 passed** with
+  `test_master_key_rotation_reencrypt_tooling`: old-key at-rest setup, new +
+  previous key status, dry-run no-write verification, CLI dry-run, actual
+  rewrite of TOTP/WebAuthn/local signing-key envelopes, old ciphertext values
+  changed, operation with new key only after dropping previous key (TOTP
+  decrypt, passkey login, RS256 token issuance), old-key-only decryption
+  failure, missing-master-key and non-local-provider errors.
+- Targeted OAuth/MCP suites: **96 passed** (all 8 OAuth test files + MCP 2026).
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3217 passed, 15 skipped, 0 failed** (97.34 s final run).
+- Ruff clean; new/modified files have 0 long functions (>150 LOC), 0 duplicate
+  definitions, 0 silent `except`s; code-health baseline gate passes unchanged
+  (`debug_prints` kept at 40 via stdout/stderr writes in the new CLI path).
+- **Final remote GitHub Actions evidence (commit `2e53620`):**
+  `test` workflow run
+  [49890527490](https://github.com/pmaero-byte/jambubrowser/actions/runs/49890527490)
+  — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+  Backend tests Python 3.10 / 3.11 / 3.12, Backend integration **27 passed**,
+  and Linux netns egress isolation + OAuth/TOTP (live) job `153749991676`:
+  egress **9 passed, 1 skipped** (both live Linux netns tests passed) and
+  OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/key-provider/email-abuse
+  **46 passed** in 32.62 s (including the 4 new email/abuse tests and rotation
+  test). `Jambubrowser Audit` run 49890527500 also **success**.
+
+**Remaining limits.** Per-IP throttling is SQLite-backed single-host (no
+distributed/edge rate limiting, Redis, or CAPTCHA); `X-Forwarded-For` is
+trusted only when explicitly enabled and must be behind a trusted proxy; IP
+limits protect only signup/resend/forgot/reset/change-email endpoints (login
+lockout stays per-account; WebAuthn/other GETs unthrottled). Email templates are
+plain text (no HTML/rich templates, localization, or per-tenant mail identity);
+resend supports pending signup verification only (not resending other mails);
+change-email has one pending target per account and does not send an old-address
+notification. Master-key rotation is manual CLI/function rather than automatic
+background maintenance; it requires the local provider and applies to signing
+key PEMs/TOTP/passkey material (non-local KMS provider refs are managed by the
+KMS itself), has no key-version tags (tries current then one previous key only),
+and does not create/rotate the signing key (use `rotate-key` separately). No
+vendor-specific cloud KMS SDK, WebAuthn attestation trust chains beyond
+`none`/`packed`, or CAPTCHA yet. Real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance.

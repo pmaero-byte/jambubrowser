@@ -51,7 +51,11 @@ All notable changes to Jambubrowser.
 - **Tests + docs.** New `tests/test_mcp_oauth_email_abuse.py` (4 tests) and
   master-key rotation test in `tests/test_mcp_oauth_key_provider.py` (now 6
   tests); full backend suite **3217 passed, 15 skipped, 0 failed**; docs
-  updated in `docs/MCP_REMOTE.md`; workflow runs the new email/abuse tests.
+  updated in `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §29;
+  workflow runs the new email/abuse tests. Remote GitHub Actions run
+  49890527490 (commit `2e53620`) passed **all 7 `test.yml` jobs** (kernel job
+  153749991676: egress 9 passed/1 skipped + OAuth/email-abuse 46 passed;
+  integration 27 passed) and Audit run 49890527500 passed.
 
 ### Added — pluggable key/secret providers (local AES-GCM + KMS/HSM plugins) + legacy CI repairs (2026-12-17)
 
