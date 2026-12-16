@@ -1,0 +1,544 @@
+"""Self-contained WebAuthn/passkey verification (CBOR, COSE, ES/RSA/EdDSA).
+
+Used by the built-in OAuth authorization server so local accounts can register
+passkeys and sign in without an external dependency. Attestation verification
+is enforced for ``none`` and ``packed`` (self or x5c leaf signature); other
+attestation formats are accepted after full authData/clientData validation
+(attestation conveyance effectively ``none``). Authentication assertions are
+always signature-verified over authenticatorData + clientDataHash with rpIdHash,
+challenge, origin, user-presence/user-verification and sign-counter checks.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import re
+from typing import Any, Mapping, Optional
+
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+
+
+class WebAuthnError(ValueError):
+    """Raised for malformed or invalid WebAuthn registration/assertion data."""
+
+
+def b64url_encode(data: bytes) -> str:
+    """Encode bytes as unpadded base64url."""
+    return base64.urlsafe_b64encode(bytes(data)).decode("ascii").rstrip("=")
+
+
+def b64url_decode(value: str) -> bytes:
+    """Decode an unpadded base64url string strictly enough for WebAuthn."""
+    if not isinstance(value, str) or not value:
+        raise WebAuthnError("expected non-empty base64url string")
+    text = value.strip()
+    if any(ch.isspace() for ch in text):
+        raise WebAuthnError("base64url value contains whitespace")
+    if not re.match(r"^[A-Za-z0-9_-]+={0,2}$", text):
+        raise WebAuthnError("invalid base64url value")
+    if len(text.rstrip("=")) % 4 == 1:
+        raise WebAuthnError("invalid base64url length")
+    try:
+        raw = base64.urlsafe_b64decode(
+            (text + "=" * (-len(text) % 4)).encode("ascii")
+        )
+    except Exception as exc:  # noqa: BLE001 - malformed base64url
+        raise WebAuthnError("invalid base64url value") from exc
+    return raw
+
+
+def _cbor_length(data: bytes, offset: int, additional: int) -> tuple[int, int]:
+    if additional < 24:
+        return additional, offset
+    if additional == 24:
+        size = 1
+    elif additional == 25:
+        size = 2
+    elif additional == 26:
+        size = 4
+    elif additional == 27:
+        size = 8
+    else:
+        raise WebAuthnError("unsupported CBOR additional-info value")
+    if offset + size > len(data):
+        raise WebAuthnError("truncated CBOR length")
+    return int.from_bytes(data[offset:offset + size], "big"), offset + size
+
+
+def _cbor_decode_at(
+    data: bytes, offset: int, *, depth: int = 0,
+) -> tuple[Any, int]:
+    if depth > 32:
+        raise WebAuthnError("CBOR nesting too deep")
+    if offset >= len(data):
+        raise WebAuthnError("truncated CBOR value")
+    initial = data[offset]
+    offset += 1
+    major = initial >> 5
+    additional = initial & 0x1F
+    if major in (0, 1):
+        value, offset = _cbor_length(data, offset, additional)
+        return (value if major == 0 else -1 - value), offset
+    if major in (2, 3):
+        length, offset = _cbor_length(data, offset, additional)
+        if offset + length > len(data):
+            raise WebAuthnError("truncated CBOR string")
+        raw = data[offset:offset + length]
+        offset += length
+        if major == 2:
+            return raw, offset
+        try:
+            return raw.decode("utf-8"), offset
+        except UnicodeDecodeError as exc:
+            raise WebAuthnError("invalid UTF-8 in CBOR text") from exc
+    if major == 4:
+        length, offset = _cbor_length(data, offset, additional)
+        items = []
+        for _ in range(length):
+            item, offset = _cbor_decode_at(data, offset, depth=depth + 1)
+            items.append(item)
+        return items, offset
+    if major == 5:
+        length, offset = _cbor_length(data, offset, additional)
+        result: dict[Any, Any] = {}
+        for _ in range(length):
+            key, offset = _cbor_decode_at(data, offset, depth=depth + 1)
+            value, offset = _cbor_decode_at(data, offset, depth=depth + 1)
+            if not isinstance(key, (int, str, bytes)):
+                raise WebAuthnError("unsupported CBOR map key type")
+            if key in result:
+                raise WebAuthnError("duplicate CBOR map key")
+            result[key] = value
+        return result, offset
+    if major == 6:
+        _, offset = _cbor_length(data, offset, additional)
+        value, offset = _cbor_decode_at(data, offset, depth=depth + 1)
+        return value, offset
+    if major == 7:
+        if additional == 20:
+            return False, offset
+        if additional == 21:
+            return True, offset
+        if additional in (22, 23):
+            return None, offset
+        if additional in (25, 26, 27):
+            size = {25: 2, 26: 4, 27: 8}[additional]
+            if offset + size > len(data):
+                raise WebAuthnError("truncated CBOR float")
+            raw = data[offset:offset + size]
+            import struct  # noqa: PLC0415 - only needed for floats
+
+            if size == 2:
+                return struct.unpack(">e", raw)[0], offset + size
+            if size == 4:
+                return struct.unpack(">f", raw)[0], offset + size
+            return struct.unpack(">d", raw)[0], offset + size
+        raise WebAuthnError("unsupported CBOR simple value")
+    raise WebAuthnError("invalid CBOR major type")
+
+
+def cbor_decode(data: bytes) -> Any:
+    """Decode one definite-length CBOR item, rejecting trailing bytes."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise WebAuthnError("CBOR data must be bytes")
+    value, offset = _cbor_decode_at(bytes(data), 0)
+    if offset != len(data):
+        raise WebAuthnError("trailing bytes after CBOR value")
+    return value
+
+
+def parse_client_data(
+    credential: Mapping[str, Any], *, expected_type: str,
+    expected_challenge: str, expected_origin: str,
+) -> tuple[dict[str, Any], bytes]:
+    """Decode and validate clientDataJSON for a browser credential response."""
+    response = credential.get("response")
+    if not isinstance(response, Mapping):
+        raise WebAuthnError("credential response object is missing")
+    encoded = response.get("clientDataJSON")
+    if not isinstance(encoded, str):
+        raise WebAuthnError("clientDataJSON is missing")
+    raw = b64url_decode(encoded)
+    try:
+        client_data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 - malformed JSON
+        raise WebAuthnError("clientDataJSON is not valid JSON") from exc
+    if not isinstance(client_data, dict):
+        raise WebAuthnError("clientDataJSON must be a JSON object")
+    if client_data.get("type") != expected_type:
+        raise WebAuthnError(
+            f"clientData type mismatch: expected {expected_type}"
+        )
+    challenge = client_data.get("challenge")
+    if not isinstance(challenge, str) or not hmac.compare_digest(
+        challenge.encode("utf-8"), str(expected_challenge).encode("utf-8"),
+    ):
+        raise WebAuthnError("challenge mismatch")
+    origin = client_data.get("origin")
+    if not isinstance(origin, str) or origin != expected_origin:
+        raise WebAuthnError("origin mismatch")
+    if client_data.get("crossOrigin") is True:
+        raise WebAuthnError("crossOrigin requests are not allowed")
+    return client_data, raw
+
+
+def client_data_challenge(credential: Mapping[str, Any]) -> str:
+    """Extract the base64url challenge from a credential's clientDataJSON."""
+    response = credential.get("response")
+    if not isinstance(response, Mapping):
+        raise WebAuthnError("credential response object is missing")
+    encoded = response.get("clientDataJSON")
+    if not isinstance(encoded, str):
+        raise WebAuthnError("clientDataJSON is missing")
+    try:
+        client_data = json.loads(b64url_decode(encoded).decode("utf-8"))
+    except WebAuthnError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - malformed JSON
+        raise WebAuthnError("clientDataJSON is not valid JSON") from exc
+    if not isinstance(client_data, dict) or not isinstance(
+        client_data.get("challenge"), str,
+    ):
+        raise WebAuthnError("clientDataJSON missing challenge")
+    return str(client_data["challenge"])
+
+
+def credential_id(credential: Mapping[str, Any]) -> str:
+    """Validate basic credential envelope and return canonical credential id."""
+    if not isinstance(credential, Mapping):
+        raise WebAuthnError("credential must be an object")
+    if credential.get("type") != "public-key":
+        raise WebAuthnError("credential type must be public-key")
+    cid = credential.get("id")
+    raw_id = credential.get("rawId")
+    if not isinstance(cid, str) or not isinstance(raw_id, str):
+        raise WebAuthnError("credential id/rawId are required")
+    try:
+        raw = b64url_decode(raw_id)
+    except WebAuthnError as exc:
+        raise WebAuthnError("credential rawId is not valid base64url") from exc
+    if b64url_encode(raw) != cid.rstrip("="):
+        raise WebAuthnError("credential id and rawId do not match")
+    return b64url_encode(raw)
+
+
+def parse_auth_data(
+    auth_data: bytes, *, rp_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Parse WebAuthn authenticatorData including optional attested data."""
+    if not isinstance(auth_data, (bytes, bytearray)) or len(auth_data) < 37:
+        raise WebAuthnError("authenticatorData is too short")
+    raw = bytes(auth_data)
+    rp_id_hash = raw[0:32]
+    if rp_id is not None:
+        expected = hashlib.sha256(rp_id.encode("utf-8")).digest()
+        if not hmac.compare_digest(rp_id_hash, expected):
+            raise WebAuthnError("rpIdHash mismatch")
+    flags = raw[32]
+    sign_count = int.from_bytes(raw[33:37], "big")
+    result: dict[str, Any] = {
+        "rp_id_hash": rp_id_hash,
+        "flags": flags,
+        "sign_count": sign_count,
+        "up": bool(flags & 0x01),
+        "uv": bool(flags & 0x04),
+        "be": bool(flags & 0x08),
+        "bs": bool(flags & 0x10),
+        "at": bool(flags & 0x40),
+        "ed": bool(flags & 0x80),
+        "aaguid": None,
+        "credential_id": None,
+        "credential_public_key": None,
+        "credential_public_key_bytes": None,
+        "extensions": None,
+    }
+    offset = 37
+    if result["at"]:
+        if len(raw) < offset + 18:
+            raise WebAuthnError("attestedCredentialData is truncated")
+        result["aaguid"] = raw[offset:offset + 16].hex()
+        offset += 16
+        cred_len = int.from_bytes(raw[offset:offset + 2], "big")
+        offset += 2
+        if cred_len == 0 or offset + cred_len > len(raw):
+            raise WebAuthnError("credentialId length is invalid")
+        result["credential_id"] = raw[offset:offset + cred_len]
+        offset += cred_len
+        key_start = offset
+        cose_key, offset = _cbor_decode_at(raw, offset)
+        if not isinstance(cose_key, dict):
+            raise WebAuthnError("credentialPublicKey is not a CBOR map")
+        result["credential_public_key"] = cose_key
+        result["credential_public_key_bytes"] = raw[key_start:offset]
+    if result["ed"]:
+        extensions, offset = _cbor_decode_at(raw, offset)
+        if not isinstance(extensions, dict):
+            raise WebAuthnError("authenticator extensions must be a CBOR map")
+        result["extensions"] = extensions
+    if offset != len(raw):
+        raise WebAuthnError("unexpected trailing bytes in authenticatorData")
+    return result
+
+
+def cose_key_to_public_key(cose_key: Mapping[str, Any]) -> tuple[Any, int]:
+    """Convert a COSE public key map to a cryptography key + COSE algorithm."""
+    if not isinstance(cose_key, Mapping):
+        raise WebAuthnError("COSE key must be a map")
+    kty = cose_key.get(1)
+    alg = cose_key.get(3)
+    if not isinstance(kty, int) or not isinstance(alg, int):
+        raise WebAuthnError("COSE key missing kty/alg")
+    try:
+        if kty == 2:
+            curve_map = {
+                -7: (1, ec.SECP256R1()),
+                -35: (2, ec.SECP384R1()),
+                -36: (3, ec.SECP521R1()),
+            }
+            if alg not in curve_map:
+                raise WebAuthnError(f"unsupported EC COSE algorithm: {alg}")
+            expected_crv, curve = curve_map[alg]
+            if cose_key.get(-1) != expected_crv:
+                raise WebAuthnError("COSE EC curve does not match algorithm")
+            x = cose_key.get(-2)
+            y = cose_key.get(-3)
+            if not isinstance(x, bytes) or not isinstance(y, bytes):
+                raise WebAuthnError("COSE EC2 x/y coordinates missing")
+            numbers = ec.EllipticCurvePublicNumbers(
+                int.from_bytes(x, "big"), int.from_bytes(y, "big"), curve,
+            )
+            return numbers.public_key(), alg
+        if kty == 3:
+            if alg not in (-257, -258, -259):
+                raise WebAuthnError(f"unsupported RSA COSE algorithm: {alg}")
+            n = cose_key.get(-1)
+            e = cose_key.get(-2)
+            if not isinstance(n, bytes) or not isinstance(e, bytes):
+                raise WebAuthnError("COSE RSA modulus/exponent missing")
+            numbers = rsa.RSAPublicNumbers(
+                int.from_bytes(e, "big"), int.from_bytes(n, "big"),
+            )
+            return numbers.public_key(), alg
+        if kty == 1:
+            if alg != -8 or cose_key.get(-1) != 6:
+                raise WebAuthnError("unsupported OKP COSE key")
+            x = cose_key.get(-2)
+            if not isinstance(x, bytes):
+                raise WebAuthnError("COSE OKP x coordinate missing")
+            return ed25519.Ed25519PublicKey.from_public_bytes(x), alg
+    except WebAuthnError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - invalid key material
+        raise WebAuthnError("invalid COSE public key") from exc
+    raise WebAuthnError(f"unsupported COSE key type: {kty}")
+
+
+def _curve_hash(alg: int) -> hashes.HashAlgorithm:
+    if alg in (-7, -257):
+        return hashes.SHA256()
+    if alg in (-35, -258):
+        return hashes.SHA384()
+    if alg in (-36, -259):
+        return hashes.SHA512()
+    raise WebAuthnError(f"unsupported signature algorithm: {alg}")
+
+
+def _verify_signature(
+    public_key: Any, alg: int, signature: bytes, signed: bytes,
+) -> None:
+    try:
+        if alg in (-7, -35, -36):
+            public_key.verify(
+                signature, signed, ec.ECDSA(_curve_hash(alg)),
+            )
+        elif alg in (-257, -258, -259):
+            public_key.verify(
+                signature, signed,
+                padding.PKCS1v15(), _curve_hash(alg),
+            )
+        elif alg == -8:
+            public_key.verify(signature, signed)
+        else:
+            raise WebAuthnError(f"unsupported signature algorithm: {alg}")
+    except WebAuthnError:
+        raise
+    except InvalidSignature as exc:
+        raise WebAuthnError("signature verification failed") from exc
+    except Exception as exc:  # noqa: BLE001 - malformed signature/key
+        raise WebAuthnError("signature verification failed") from exc
+
+
+def _verify_packed_attestation(
+    att_stmt: Mapping[str, Any], auth_data: bytes, client_data_hash: bytes,
+    *, cose_alg: int, credential_public_key: Any,
+) -> bool:
+    signed = auth_data + client_data_hash
+    sig = att_stmt.get("sig")
+    if not isinstance(sig, bytes):
+        raise WebAuthnError("packed attestation missing sig")
+    if "x5c" in att_stmt:
+        chain = att_stmt.get("x5c")
+        if not isinstance(chain, list) or not chain or not isinstance(
+            chain[0], bytes,
+        ):
+            raise WebAuthnError("packed attestation x5c is invalid")
+        try:
+            cert = x509.load_der_x509_certificate(chain[0])
+        except Exception as exc:  # noqa: BLE001 - malformed certificate
+            raise WebAuthnError("packed attestation certificate invalid") from exc
+        alg = att_stmt.get("alg")
+        if not isinstance(alg, int):
+            raise WebAuthnError("packed attestation alg is missing")
+        _verify_signature(cert.public_key(), alg, sig, signed)
+        return True
+    alg = att_stmt.get("alg")
+    if not isinstance(alg, int) or alg != cose_alg:
+        raise WebAuthnError("packed self-attestation alg mismatch")
+    _verify_signature(credential_public_key, cose_alg, sig, signed)
+    return True
+
+
+def verify_registration(
+    credential: Mapping[str, Any], *, expected_challenge: str,
+    expected_origin: str, rp_id: str, require_user_verification: bool = True,
+    require_user_presence: bool = True,
+) -> dict[str, Any]:
+    """Verify navigator.credentials.create() output and return credential data."""
+    cid = credential_id(credential)
+    client_data, client_data_raw = parse_client_data(
+        credential, expected_type="webauthn.create",
+        expected_challenge=expected_challenge, expected_origin=expected_origin,
+    )
+    response = credential["response"]
+    if not isinstance(response, Mapping):
+        raise WebAuthnError("credential response object is missing")
+    att_encoded = response.get("attestationObject")
+    if not isinstance(att_encoded, str):
+        raise WebAuthnError("attestationObject is missing")
+    attestation = cbor_decode(b64url_decode(att_encoded))
+    if not isinstance(attestation, dict):
+        raise WebAuthnError("attestationObject must decode to a CBOR map")
+    fmt = attestation.get("fmt")
+    auth_data = attestation.get("authData")
+    att_stmt = attestation.get("attStmt")
+    if not isinstance(fmt, str) or not isinstance(
+        auth_data, (bytes, bytearray),
+    ):
+        raise WebAuthnError("attestationObject missing fmt/authData")
+    if not isinstance(att_stmt, dict):
+        raise WebAuthnError("attestationObject attStmt must be a map")
+    parsed = parse_auth_data(auth_data, rp_id=rp_id)
+    if not parsed["up"] and require_user_presence:
+        raise WebAuthnError("user presence flag not set")
+    if not parsed["uv"] and require_user_verification:
+        raise WebAuthnError("user verification flag not set")
+    if not parsed["at"] or parsed["credential_id"] is None:
+        raise WebAuthnError("attested credential data missing")
+    embedded_id = b64url_encode(parsed["credential_id"])
+    if embedded_id != cid:
+        raise WebAuthnError("credentialId in authData does not match rawId")
+    cose_key = parsed["credential_public_key"]
+    public_key, alg = cose_key_to_public_key(cose_key)
+    client_data_hash = hashlib.sha256(client_data_raw).digest()
+    attestation_verified = False
+    if fmt == "none":
+        if att_stmt:
+            raise WebAuthnError("none attestation must have empty attStmt")
+    elif fmt == "packed":
+        attestation_verified = _verify_packed_attestation(
+            att_stmt, bytes(auth_data), client_data_hash,
+            cose_alg=alg, credential_public_key=public_key,
+        )
+    # Other attestation formats are parsed for authData/credential integrity;
+    # attestation trust is not required for passkey authentication.
+    return {
+        "credential_id": cid,
+        "public_key": cose_key,
+        "public_key_cbor": b64url_encode(
+            parsed["credential_public_key_bytes"]
+        ),
+        "algorithm": alg,
+        "sign_count": parsed["sign_count"],
+        "aaguid": parsed["aaguid"],
+        "user_verified": parsed["uv"],
+        "backup_eligible": parsed["be"],
+        "backup_state": parsed["bs"],
+        "attestation_format": fmt,
+        "attestation_verified": attestation_verified,
+        "client_data": client_data,
+    }
+
+
+def verify_authentication(
+    credential: Mapping[str, Any], *, stored_public_key: Any,
+    expected_challenge: str, expected_origin: str, rp_id: str,
+    stored_sign_count: int = 0, require_user_verification: bool = True,
+    require_user_presence: bool = True,
+) -> dict[str, Any]:
+    """Verify navigator.credentials.get() output against a stored passkey."""
+    cid = credential_id(credential)
+    _, client_data_raw = parse_client_data(
+        credential, expected_type="webauthn.get",
+        expected_challenge=expected_challenge, expected_origin=expected_origin,
+    )
+    response = credential.get("response")
+    if not isinstance(response, Mapping):
+        raise WebAuthnError("credential response object is missing")
+    auth_encoded = response.get("authenticatorData")
+    sig_encoded = response.get("signature")
+    if not isinstance(auth_encoded, str) or not isinstance(sig_encoded, str):
+        raise WebAuthnError("authenticatorData/signature are missing")
+    auth_data = b64url_decode(auth_encoded)
+    signature = b64url_decode(sig_encoded)
+    parsed = parse_auth_data(auth_data, rp_id=rp_id)
+    if parsed["at"]:
+        raise WebAuthnError("assertion authData must not include attested data")
+    if not parsed["up"] and require_user_presence:
+        raise WebAuthnError("user presence flag not set")
+    if not parsed["uv"] and require_user_verification:
+        raise WebAuthnError("user verification flag not set")
+    cose_key = stored_public_key
+    if isinstance(cose_key, (str, bytes)):
+        try:
+            raw_key = (
+                cose_key if isinstance(cose_key, bytes)
+                else b64url_decode(cose_key)
+            )
+            cose_key = cbor_decode(raw_key)
+        except WebAuthnError as exc:
+            raise WebAuthnError("stored public key is invalid") from exc
+    if not isinstance(cose_key, Mapping):
+        raise WebAuthnError("stored public key is invalid")
+    public_key, alg = cose_key_to_public_key(cose_key)
+    client_data_hash = hashlib.sha256(client_data_raw).digest()
+    _verify_signature(public_key, alg, signature, auth_data + client_data_hash)
+    new_count = parsed["sign_count"]
+    previous = max(0, int(stored_sign_count or 0))
+    if new_count != 0 or previous != 0:
+        if new_count <= previous:
+            raise WebAuthnError("signature counter did not increase")
+    return {
+        "credential_id": cid,
+        "sign_count": max(previous, new_count),
+        "user_verified": parsed["uv"],
+        "backup_eligible": parsed["be"],
+        "backup_state": parsed["bs"],
+    }
+
+
+def match_credential_id(
+    credential: Mapping[str, Any], stored_credential_id: str,
+) -> bool:
+    """Return True when a presented credential matches a stored id."""
+    try:
+        return hmac.compare_digest(
+            credential_id(credential).encode("utf-8"),
+            str(stored_credential_id).encode("utf-8"),
+        )
+    except WebAuthnError:
+        return False

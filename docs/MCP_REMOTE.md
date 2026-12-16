@@ -32,6 +32,14 @@ Two protocol eras are served on the same endpoint:
 | `GET /oauth/verify` | public (token) | Consumes signup verification token and activates the account |
 | `GET/POST /oauth/forgot` | public (when enabled) | Password-reset request form (generic response, emailed token) |
 | `GET/POST /oauth/reset` | public (token) | Password-reset form and single-use token consumption |
+| `GET /oauth/passkey` | public | Passkey sign-in page (WebAuthn browser JS, preserves OAuth params) |
+| `GET /oauth/passkeys` | session required | Authenticated passkey enrollment/management page |
+| `POST /oauth/webauthn/register/begin` | session required | Starts passkey registration ceremony (creation options) |
+| `POST /oauth/webauthn/register/finish` | session required | Verifies attestation/authData and stores passkey |
+| `GET /oauth/webauthn/credentials` | session required | Lists current user's passkeys (metadata only) |
+| `DELETE /oauth/webauthn/credentials/{credential_id}` | session required | Removes a passkey from the current user |
+| `POST /oauth/webauthn/login/begin` | public | Starts passkey login (username + options; non-enumerating) |
+| `POST /oauth/webauthn/login/finish` | public | Verifies assertion, sets session cookie and OAuth redirect |
 | `GET /oauth/oidc/start` | public (PKCE/consent) | Starts upstream OIDC federation login (redirects to the provider) |
 | `GET /oauth/oidc/callback` | public | Upstream OIDC callback: validates state/code/ID token, sets session, resumes consent |
 | `POST /oauth/token` | public (client auth) | Authorization code + PKCE, refresh rotation, client credentials |
@@ -390,15 +398,55 @@ optional upstream OIDC federation):
   verified contact email for admin-created accounts (rejects invalid/duplicate
   emails and federated users); `user list`/status expose the email, and status
   reports `signup_enabled`/`password_reset_enabled`/`email_backend`.
+- **WebAuthn/passkeys:** local accounts can register passkeys and sign in
+  passwordlessly with a self-contained verifier (`backend/mcp_webauthn.py`,
+  existing `cryptography` only — no new runtime dependency). Tables:
+  `oauth_webauthn_credentials` (credential id, username, base64url CBOR COSE
+  public key, algorithm, sign counter, AAGUID, transports, name, timestamps,
+  backup flags) and `oauth_webauthn_challenges` (hashed single-use challenge,
+  username, purpose, bound OAuth params, TTL `JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL`
+  default 300 s). Registration requires a signed-in local (non-federated)
+  session: `POST /oauth/webauthn/register/begin` returns creation options
+  (ES256/ES384/ES512/RS256/RS384/RS512/EdDSA, `excludeCredentials`), and
+  `finish` verifies `webauthn.create` clientData (challenge/origin/crossOrigin),
+  rpIdHash, UP/UV flags, attested credential data, credential id equality and
+  `none`/`packed` (self or x5c leaf signature) attestation; other attestation
+  formats are accepted only after full authData/credential validation without
+  evaluating attestation trust (conveyance effectively `none`). Login is
+  username-first: `POST /oauth/webauthn/login/begin` returns assertion options
+  (unknown/disabled users get an empty `allowCredentials` with no stored
+  challenge; no enumeration at begin) and `finish` verifies `webauthn.get`
+  clientData, rpIdHash, UP (and UV unless
+  `JAMBU_OAUTH_WEBAUTHN_REQUIRE_UV=0`), assertion signature over
+  authenticatorData + SHA-256(clientDataJSON), and monotonic sign counter
+  (both-zero counters allowed; regression rejected). Single-use challenges are
+  consumed even on failure; malformed/wrong-origin/invalid-signature attempts
+  count toward per-account login lockout and locked accounts are rejected even
+  with a valid assertion; success updates sign counter/last_used, `last_login`,
+  clears lockout, sets the signed session cookie and returns a redirect to
+  `/oauth/authorize?...` with the original OAuth params for consent/token
+  issuance. Passkeys satisfy login fully (password+TOTP not also required);
+  TOTP/password remain available. Browser pages: `/oauth/passkeys`
+  (authenticated enroll/list JS) and `/oauth/passkey` (login page JS; login
+  form shows a passkey link once credentials exist). Metadata APIs:
+  `GET/DELETE /oauth/webauthn/credentials…`; CLI `user passkey list|remove`;
+  `status` reports `passkey_credentials`. Disabling a user clears pending
+  WebAuthn challenges; deleting a user removes passkeys/challenges. RP ID,
+  origin and display name default from the request origin (or
+  `JAMBU_OAUTH_EMAIL_LINK_BASE`) and can be pinned with
+  `JAMBU_OAUTH_WEBAUTHN_RP_ID`/`JAMBU_OAUTH_WEBAUTHN_ORIGIN`/`..._RP_NAME`.
 - **Identity scope:** built-in local accounts support optional self-signup with
-  email-token verification, password reset, TOTP MFA with hashed recovery codes
-  and per-account lockout; upstream OIDC federation covers enterprise SSO/MFA.
-  No WebAuthn/passkeys, email templates/change-email flow, separate resend
-  endpoint (repeat signup rotates), CAPTCHA or per-IP signup/reset throttling
-  are implemented; deployments should keep signup/reset disabled unless email
-  delivery and public URL are configured. Multi-tenant deployments can still
-  delegate wholly to an external issuer with `JAMBU_MCP_ISSUER` while keeping
-  resource-server JWT validation active.
+  email-token verification, password reset, TOTP MFA with hashed recovery codes,
+  per-account lockout and WebAuthn/passkeys; upstream OIDC federation covers
+  enterprise SSO/MFA. Still no HSM/KMS-backed secret storage, email templates/
+  change-email flow, separate resend endpoint (repeat signup rotates), CAPTCHA
+  or per-IP signup/reset throttling; passkey login is username-first (not
+  discoverable-credential-only conditional UI), attestation trust is not
+  evaluated for formats other than `none`/`packed`, and TOTP secrets/signing
+  keys/emails guard only local SQLite. Deployments should keep signup/reset
+  disabled unless email delivery and public URL are configured. Multi-tenant
+  deployments can still delegate wholly to an external issuer with
+  `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation active.
 
 ## Environment variables
 
@@ -453,6 +501,11 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_EMAIL_LINK_BASE` | Public origin used in emailed verify/reset links (default request origin) |
 | `JAMBU_OAUTH_VERIFY_TTL` | Signup verification token lifetime seconds (default 86400) |
 | `JAMBU_OAUTH_RESET_TTL` | Password-reset token lifetime seconds (default 1800) |
+| `JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL` | Passkey registration/login challenge lifetime seconds (default 300) |
+| `JAMBU_OAUTH_WEBAUTHN_REQUIRE_UV` | Require user-verification flag on passkeys (default 1; set 0 to allow UV-less keys) |
+| `JAMBU_OAUTH_WEBAUTHN_RP_ID` | Passkey relying-party ID (default hostname of request/link origin) |
+| `JAMBU_OAUTH_WEBAUTHN_ORIGIN` | Expected WebAuthn origin (default request/link origin) |
+| `JAMBU_OAUTH_WEBAUTHN_RP_NAME` | Relying-party display name (default `Jambubrowser`) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
@@ -599,4 +652,13 @@ the tool names.
   OAuth login → MCP token use, generic forgot-password response, single-use
   reset token validation/replay/expiry, password update + session-epoch
   invalidation, MFA recovery-code/throttle clearing on reset, CLI set-email
-  validation/redaction and status flags.
+  validation/redaction and status flags. `tests/test_mcp_oauth_webauthn.py`
+  (6 tests) covers CBOR/COSE/ES256 verification vectors, `none`/`packed`/other
+  attestation handling, UP/UV/rpId/origin/challenge checks, sign-counter
+  regression and zero-counter handling, registration begin/finish + passkey
+  metadata/list/duplicate 409, passkey login assertion → OAuth redirect →
+  consent → PKCE token → MCP use, passkey login page/links and authenticated
+  management page JS hooks, session enforcement/federated rejection/tampered
+  attestation, challenge expiry/replay, failed-assertion lockout blocking valid
+  assertions, unlock, disabled user, credential DELETE and CLI list/remove +
+  status count.

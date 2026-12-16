@@ -68,6 +68,20 @@ from backend.mcp_oauth import (
     supported_scopes,
     validate_resource_indicator,
 )
+from backend.mcp_webauthn import (
+    WebAuthnError,
+    b64url_encode,
+    client_data_challenge,
+)
+from backend.mcp_webauthn import (
+    credential_id as webauthn_credential_id,
+)
+from backend.mcp_webauthn import (
+    verify_authentication as verify_webauthn_authentication,
+)
+from backend.mcp_webauthn import (
+    verify_registration as verify_webauthn_registration,
+)
 
 log = logging.getLogger("jambu.mcp.oauth_server")
 
@@ -202,6 +216,37 @@ _SCHEMA = (
         used INTEGER NOT NULL DEFAULT 0
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_webauthn_credentials (
+        credential_id TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        algorithm INTEGER NOT NULL,
+        sign_count INTEGER NOT NULL DEFAULT 0,
+        aaguid TEXT,
+        transports TEXT,
+        name TEXT,
+        created_at REAL NOT NULL,
+        last_used_at REAL,
+        backup_eligible INTEGER NOT NULL DEFAULT 0,
+        backup_state INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_oauth_webauthn_credentials_user
+    ON oauth_webauthn_credentials(username)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_webauthn_challenges (
+        challenge_hash TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        meta_json TEXT NOT NULL DEFAULT '{}',
+        used INTEGER NOT NULL DEFAULT 0
+    )
+    """,
 )
 
 _MEM_CONN: Optional[sqlite3.Connection] = None
@@ -323,6 +368,8 @@ def reset_oauth_store() -> None:
             conn.execute("DELETE FROM oauth_login_throttle")
             conn.execute("DELETE FROM oauth_signup_tokens")
             conn.execute("DELETE FROM oauth_password_reset_tokens")
+            conn.execute("DELETE FROM oauth_webauthn_credentials")
+            conn.execute("DELETE FROM oauth_webauthn_challenges")
         _BOOTSTRAP_CACHE.clear()
         _KEY_CACHE.clear()
         _DB_ACTIVE_CACHE.clear()
@@ -1067,6 +1114,7 @@ def set_user_password(username: str, password: str) -> bool:
             for table in (
                 "oauth_mfa_challenges", "oauth_recovery_codes",
                 "oauth_login_throttle", "oauth_password_reset_tokens",
+                "oauth_webauthn_challenges",
             ):
                 conn.execute(
                     f"DELETE FROM {table} WHERE username = ?", (username,),
@@ -1119,7 +1167,7 @@ def disable_user(username: str, disabled: bool = True) -> bool:
         if disabled and cur.rowcount:
             for table in (
                 "oauth_mfa_challenges", "oauth_login_throttle",
-                "oauth_password_reset_tokens",
+                "oauth_password_reset_tokens", "oauth_webauthn_challenges",
             ):
                 conn.execute(
                     f"DELETE FROM {table} WHERE username = ?", (username,),
@@ -1132,7 +1180,8 @@ def delete_user(username: str) -> bool:
         for table in (
             "oauth_mfa_challenges", "oauth_recovery_codes",
             "oauth_login_throttle", "oauth_signup_tokens",
-            "oauth_password_reset_tokens",
+            "oauth_password_reset_tokens", "oauth_webauthn_credentials",
+            "oauth_webauthn_challenges",
         ):
             conn.execute(f"DELETE FROM {table} WHERE username = ?", (username,))
         cur = conn.execute("DELETE FROM oauth_users WHERE username = ?", (username,))
@@ -2221,6 +2270,7 @@ def consume_password_reset(token: str, password: str) -> dict[str, Any]:
         for table in (
             "oauth_mfa_challenges", "oauth_recovery_codes",
             "oauth_login_throttle", "oauth_password_reset_tokens",
+            "oauth_webauthn_challenges",
         ):
             conn.execute(
                 f"DELETE FROM {table} WHERE username = ?", (row["username"],),
@@ -2229,6 +2279,432 @@ def consume_password_reset(token: str, password: str) -> dict[str, Any]:
             "SELECT * FROM oauth_users WHERE username = ?", (row["username"],),
         ).fetchone()
     return _public_user(user)
+
+
+# ---------------------------------------------------------------------------
+# WebAuthn / passkeys (registration, authentication, credential admin)
+# ---------------------------------------------------------------------------
+
+_WEBAUTHN_OAUTH_KEYS = (
+    "response_type", "client_id", "redirect_uri", "code_challenge",
+    "code_challenge_method", "scope", "resource", "state",
+)
+_WEBAUTHN_PUBKEY_ALGS = (-7, -257, -35, -36, -8)
+
+
+def _webauthn_ttl() -> int:
+    return _int_env("JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL", 300)
+
+
+def _webauthn_require_uv() -> bool:
+    raw = (os.environ.get("JAMBU_OAUTH_WEBAUTHN_REQUIRE_UV") or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _webauthn_rp_name() -> str:
+    return (os.environ.get("JAMBU_OAUTH_WEBAUTHN_RP_NAME") or "Jambubrowser").strip()
+
+
+def _webauthn_rp_id(request: Request) -> str:
+    explicit = (os.environ.get("JAMBU_OAUTH_WEBAUTHN_RP_ID") or "").strip()
+    if explicit:
+        return explicit
+    host = urlsplit(_email_link_base(request)).hostname
+    return host or "localhost"
+
+
+def _webauthn_origin(request: Request) -> str:
+    explicit = (os.environ.get("JAMBU_OAUTH_WEBAUTHN_ORIGIN") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    parts = urlsplit(_email_link_base(request))
+    scheme = parts.scheme or "http"
+    netloc = parts.netloc or parts.hostname or "localhost"
+    return f"{scheme}://{netloc}"
+
+
+def _parse_credential_transports(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    return [str(item)[:32] for item in raw if isinstance(item, str)][:8]
+
+
+def _passkey_public_record(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "credential_id": str(row["credential_id"]),
+        "username": str(row["username"]),
+        "name": row["name"],
+        "algorithm": int(row["algorithm"]),
+        "sign_count": int(row["sign_count"] or 0),
+        "aaguid": row["aaguid"],
+        "transports": _parse_credential_transports(row["transports"]),
+        "created_at": float(row["created_at"]),
+        "last_used_at": (
+            float(row["last_used_at"])
+            if row["last_used_at"] is not None else None
+        ),
+        "backup_eligible": bool(row["backup_eligible"]),
+        "backup_state": bool(row["backup_state"]),
+    }
+
+
+def passkey_credential_count(username: Optional[str] = None) -> int:
+    with _connect() as conn:
+        if username is None:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM oauth_webauthn_credentials"
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM oauth_webauthn_credentials "
+                "WHERE username = ?",
+                (username,),
+            ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def list_passkey_credentials(username: str) -> list[dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM oauth_webauthn_credentials WHERE username = ? "
+            "ORDER BY created_at ASC",
+            (username,),
+        ).fetchall()
+    return [_passkey_public_record(row) for row in rows]
+
+
+def remove_passkey_credential(username: str, credential_id: str) -> bool:
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM oauth_webauthn_credentials "
+            "WHERE username = ? AND credential_id = ?",
+            (username, credential_id),
+        )
+        return cur.rowcount > 0
+
+
+def _create_webauthn_challenge(
+    conn: sqlite3.Connection, username: str, purpose: str,
+    meta: dict[str, Any], now: float,
+) -> str:
+    challenge = b64url_encode(secrets.token_bytes(32))
+    conn.execute(
+        "DELETE FROM oauth_webauthn_challenges WHERE expires_at <= ? OR used = 1",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO oauth_webauthn_challenges "
+        "(challenge_hash, username, purpose, created_at, expires_at, meta_json, used) "
+        "VALUES (?, ?, ?, ?, ?, ?, 0)",
+        (
+            _hash_token(challenge), username, purpose, now,
+            now + _webauthn_ttl(), json.dumps(meta, separators=(",", ":")),
+        ),
+    )
+    return challenge
+
+
+def begin_passkey_registration(
+    username: str, *, rp_id: str, rp_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create registration options/challenge for an authenticated local user."""
+    now = time.time()
+    with _connect() as conn:
+        user = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if user is None or user["disabled"]:
+            raise ValueError("account is not eligible for passkeys")
+        if user["oidc_subject"]:
+            raise ValueError("federated users authenticate via their OIDC provider")
+        challenge = _create_webauthn_challenge(conn, username, "register", {}, now)
+        rows = conn.execute(
+            "SELECT * FROM oauth_webauthn_credentials WHERE username = ?",
+            (username,),
+        ).fetchall()
+    exclude = [
+        {
+            "type": "public-key",
+            "id": str(row["credential_id"]),
+            "transports": _parse_credential_transports(row["transports"]),
+        }
+        for row in rows
+    ]
+    return {
+        "challenge": challenge,
+        "rp": {"id": rp_id, "name": rp_name or _webauthn_rp_name()},
+        "user": {
+            "id": b64url_encode(username.encode("utf-8")),
+            "name": username,
+            "displayName": username,
+        },
+        "pubKeyCredParams": [
+            {"type": "public-key", "alg": alg} for alg in _WEBAUTHN_PUBKEY_ALGS
+        ],
+        "timeout": _webauthn_ttl() * 1000,
+        "attestation": "none",
+        "authenticatorSelection": {
+            "residentKey": "preferred",
+            "userVerification": (
+                "required" if _webauthn_require_uv() else "preferred"
+            ),
+        },
+        "excludeCredentials": exclude,
+    }
+
+
+def finish_passkey_registration(
+    username: str, credential: Any, *, origin: str, rp_id: str,
+    name: str = "Passkey",
+) -> dict[str, Any]:
+    """Consume registration challenge, verify attestation and store credential."""
+    try:
+        if not isinstance(credential, dict):
+            raise WebAuthnError("credential must be an object")
+        challenge = client_data_challenge(credential)
+        cid = webauthn_credential_id(credential)
+    except WebAuthnError as exc:
+        raise ValueError(str(exc)) from exc
+    now = time.time()
+    challenge_hash = _hash_token(challenge)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_webauthn_challenges "
+            "WHERE challenge_hash = ? AND purpose = 'register' "
+            "AND username = ? AND used = 0 AND expires_at > ?",
+            (challenge_hash, username, now),
+        ).fetchone()
+        if row is None:
+            raise ValueError("passkey challenge is invalid or expired")
+        updated = conn.execute(
+            "UPDATE oauth_webauthn_challenges SET used = 1 "
+            "WHERE challenge_hash = ? AND used = 0",
+            (challenge_hash,),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("passkey challenge is invalid or expired")
+        user = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if user is None or user["disabled"]:
+            raise ValueError("account is not eligible for passkeys")
+        if user["oidc_subject"]:
+            raise ValueError("federated users authenticate via their OIDC provider")
+    try:
+        result = verify_webauthn_registration(
+            credential, expected_challenge=challenge, expected_origin=origin,
+            rp_id=rp_id, require_user_verification=_webauthn_require_uv(),
+            require_user_presence=True,
+        )
+    except WebAuthnError as exc:
+        raise ValueError(str(exc)) from exc
+    if result["credential_id"] != cid:
+        raise ValueError("credential id mismatch")
+    response = credential.get("response") if isinstance(credential, dict) else None
+    transports = None
+    if isinstance(response, dict):
+        transports = response.get("transports")
+    clean_name = str(name or "").strip()[:64] or "Passkey"
+    now = time.time()
+    with _connect() as conn:
+        existing = conn.execute(
+            "SELECT credential_id FROM oauth_webauthn_credentials "
+            "WHERE credential_id = ?",
+            (cid,),
+        ).fetchone()
+        if existing is not None:
+            raise ValueError("passkey already registered")
+        try:
+            conn.execute(
+                "INSERT INTO oauth_webauthn_credentials "
+                "(credential_id, username, public_key, algorithm, sign_count, "
+                "aaguid, transports, name, created_at, last_used_at, "
+                "backup_eligible, backup_state) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                (
+                    cid, username,
+                    result["public_key_cbor"],
+                    result["algorithm"], result["sign_count"],
+                    result["aaguid"], json.dumps(transports or []),
+                    clean_name, now, int(result["backup_eligible"]),
+                    int(result["backup_state"]),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("passkey already registered") from exc
+        stored = conn.execute(
+            "SELECT * FROM oauth_webauthn_credentials WHERE credential_id = ?",
+            (cid,),
+        ).fetchone()
+    record = _passkey_public_record(stored)
+    record["attestation_format"] = result["attestation_format"]
+    record["attestation_verified"] = result["attestation_verified"]
+    return record
+
+
+def begin_passkey_authentication(
+    username: str, *, rp_id: str,
+    oauth_params: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Create passkey assertion options; unknown users get empty allow list."""
+    clean_username = str(username or "").strip()
+    now = time.time()
+    challenge = b64url_encode(secrets.token_bytes(32))
+    allow: list[dict[str, Any]] = []
+    with _connect() as conn:
+        user = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (clean_username,),
+        ).fetchone()
+        if (
+            user is not None and not user["disabled"]
+            and not user["oidc_subject"]
+        ):
+            creds = conn.execute(
+                "SELECT * FROM oauth_webauthn_credentials WHERE username = ? "
+                "ORDER BY created_at ASC",
+                (clean_username,),
+            ).fetchall()
+            if creds:
+                meta = {
+                    key: str(oauth_params[key])
+                    for key in _WEBAUTHN_OAUTH_KEYS
+                    if isinstance(oauth_params, dict)
+                    and oauth_params.get(key) is not None
+                    and str(oauth_params.get(key)).strip()
+                }
+                challenge = _create_webauthn_challenge(
+                    conn, clean_username, "authenticate", meta, now,
+                )
+                allow = [
+                    {
+                        "type": "public-key",
+                        "id": str(row["credential_id"]),
+                        "transports": _parse_credential_transports(
+                            row["transports"]
+                        ),
+                    }
+                    for row in creds
+                ]
+    return {
+        "challenge": challenge,
+        "rpId": rp_id,
+        "timeout": _webauthn_ttl() * 1000,
+        "userVerification": (
+            "required" if _webauthn_require_uv() else "preferred"
+        ),
+        "allowCredentials": allow,
+    }
+
+
+def finish_passkey_authentication(
+    credential: Any, *, origin: str, rp_id: str,
+) -> dict[str, Any]:
+    """Verify a passkey assertion, update counters/login state and clear lockout."""
+    try:
+        if not isinstance(credential, dict):
+            raise WebAuthnError("credential must be an object")
+        challenge = client_data_challenge(credential)
+        cid = webauthn_credential_id(credential)
+    except WebAuthnError as exc:
+        raise ValueError("Invalid passkey credentials") from exc
+    now = time.time()
+    challenge_hash = _hash_token(challenge)
+    username = ""
+    meta: dict[str, Any] = {}
+    credential_row = None
+    failure: Optional[str] = None
+    locked = False
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_webauthn_challenges "
+            "WHERE challenge_hash = ? AND purpose = 'authenticate'",
+            (challenge_hash,),
+        ).fetchone()
+        if row is None or row["used"] or float(row["expires_at"]) <= now:
+            raise ValueError("passkey challenge is invalid or expired")
+        conn.execute(
+            "UPDATE oauth_webauthn_challenges SET used = 1 "
+            "WHERE challenge_hash = ? AND used = 0",
+            (challenge_hash,),
+        )
+        username = str(row["username"])
+        try:
+            parsed_meta = json.loads(str(row["meta_json"] or "{}"))
+            meta = parsed_meta if isinstance(parsed_meta, dict) else {}
+        except json.JSONDecodeError:
+            meta = {}
+        user = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if user is None or user["disabled"] or user["oidc_subject"]:
+            failure = "Invalid passkey credentials"
+        elif _login_lock_until(conn, username, now) > 0:
+            locked = True
+        else:
+            credential_row = conn.execute(
+                "SELECT * FROM oauth_webauthn_credentials "
+                "WHERE credential_id = ? AND username = ?",
+                (cid, username),
+            ).fetchone()
+            if credential_row is None:
+                _record_login_failure(conn, username, now)
+                failure = "Invalid passkey credentials"
+    if locked:
+        raise ValueError("Too many failed attempts; try again later")
+    if failure is not None:
+        raise ValueError(failure)
+    try:
+        result = verify_webauthn_authentication(
+            credential, stored_public_key=str(credential_row["public_key"]),
+            expected_challenge=challenge, expected_origin=origin, rp_id=rp_id,
+            stored_sign_count=int(credential_row["sign_count"] or 0),
+            require_user_verification=_webauthn_require_uv(),
+            require_user_presence=True,
+        )
+    except WebAuthnError as exc:
+        locked_until = 0.0
+        with _connect() as conn:
+            locked_until = _record_login_failure(conn, username, time.time())
+        message = (
+            "Too many failed attempts; try again later"
+            if locked_until > time.time()
+            else "Invalid passkey credentials"
+        )
+        raise ValueError(message) from exc
+    now = time.time()
+    with _connect() as conn:
+        updated = conn.execute(
+            "UPDATE oauth_webauthn_credentials SET sign_count = ?, "
+            "last_used_at = ?, backup_eligible = ?, backup_state = ? "
+            "WHERE credential_id = ? AND username = ?",
+            (
+                int(result["sign_count"]), now,
+                int(result["backup_eligible"]), int(result["backup_state"]),
+                cid, username,
+            ),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("Invalid passkey credentials")
+        conn.execute(
+            "UPDATE oauth_users SET last_login = ? WHERE username = ?",
+            (now, username),
+        )
+        _clear_login_failures(conn, username)
+        user_row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+    return {
+        "user": _public_user(user_row),
+        "credential_id": cid,
+        "oauth_params": meta,
+        "user_verified": result["user_verified"],
+        "sign_count": result["sign_count"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2806,6 +3282,27 @@ def _sso_link(params: dict[str, str], challenge: str,
     )
 
 
+def _passkey_login_link(
+    params: dict[str, str], challenge: str, scopes: list[str], resource: str,
+) -> str:
+    if passkey_credential_count() == 0:
+        return ""
+    query = urlencode({
+        "response_type": "code",
+        "client_id": params.get("client_id", ""),
+        "redirect_uri": params.get("redirect_uri", ""),
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "scope": " ".join(scopes),
+        "resource": resource,
+        "state": params.get("state", ""),
+    })
+    return (
+        f'<p><a id="passkey-link" href="/oauth/passkey?'
+        f'{html.escape(query, quote=True)}">Sign in with a passkey</a></p>'
+    )
+
+
 def _login_page(
     *, params: dict[str, str], client_name: str, challenge: str,
     scopes: list[str], resource: str, error: str = "",
@@ -2817,6 +3314,7 @@ def _login_page(
         f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
     )
     sso = _sso_link(params, challenge, scopes, resource)
+    passkey = _passkey_login_link(params, challenge, scopes, resource)
     local_form = ""
     if oidc_config() is None or user_count() > 0:
         local_form = f"""<form method="post" action="/oauth/authorize">
@@ -2845,6 +3343,7 @@ def _login_page(
 <h1>Sign in to authorize {html.escape(client_name)}</h1>
 {err}
 {sso}
+{passkey}
 {local_form}
 {account_links}
 </body></html>"""
@@ -3400,6 +3899,397 @@ async def reset_password(request: Request) -> Response:
     )
 
 
+def _json_for_script(value: Any) -> str:
+    return (
+        json.dumps(value, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
+def _passkey_login_page(oauth_params: dict[str, str]) -> str:
+    config = _json_for_script(oauth_params)
+    return (
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Sign in with a passkey</title>
+<style>{_PAGE_STYLE}</style></head><body>
+<h1>Sign in with a passkey</h1>
+<p id="passkey-status" class="subject">Enter your username and approve with
+your passkey.</p>
+<form id="passkey-form">
+<label for="passkey-username">Username</label>
+<input id="passkey-username" type="text" name="username"
+ autocomplete="username webauthn" required autofocus>
+<button type="submit">Use passkey</button>
+</form>
+<p class="subject"><a href="/oauth/authorize">Sign in another way</a></p>
+<script>
+const oauthParams = """
+        + config
+        + """;
+function b64urlToBytes(value) {
+  let s = value.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) { s += '='; }
+  const bin = atob(s);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) { bytes[i] = bin.charCodeAt(i); }
+  return bytes;
+}
+function bytesToB64url(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  let binary = '';
+  for (const b of bytes) { binary += String.fromCharCode(b); }
+  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+}
+document.getElementById('passkey-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const statusEl = document.getElementById('passkey-status');
+  const username = document.getElementById('passkey-username').value.trim();
+  try {
+    statusEl.textContent = 'Waiting for passkey...';
+    const beginRes = await fetch('/oauth/webauthn/login/begin', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(Object.assign({username: username}, oauthParams))
+    });
+    const options = await beginRes.json();
+    if (!beginRes.ok) { throw new Error(options.error_description || 'Could not start passkey sign-in'); }
+    const publicKey = {
+      challenge: b64urlToBytes(options.challenge),
+      rpId: options.rpId,
+      timeout: options.timeout,
+      userVerification: options.userVerification,
+      allowCredentials: (options.allowCredentials || []).map((c) => ({
+        type: c.type, id: b64urlToBytes(c.id), transports: c.transports
+      }))
+    };
+    const assertion = await navigator.credentials.get({publicKey: publicKey});
+    const response = assertion.response;
+    const credential = {
+      id: assertion.id, rawId: bytesToB64url(assertion.rawId), type: assertion.type,
+      response: {
+        clientDataJSON: bytesToB64url(response.clientDataJSON),
+        authenticatorData: bytesToB64url(response.authenticatorData),
+        signature: bytesToB64url(response.signature),
+        userHandle: response.userHandle ? bytesToB64url(response.userHandle) : null
+      },
+      clientExtensionResults: assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
+    };
+    const finishRes = await fetch('/oauth/webauthn/login/finish', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({credential: credential})
+    });
+    const result = await finishRes.json();
+    if (!finishRes.ok) { throw new Error(result.error_description || 'Passkey sign-in failed'); }
+    window.location = result.redirect || '/';
+  } catch (err) {
+    statusEl.textContent = err.message;
+  }
+});
+</script>
+</body></html>"""
+    )
+
+
+def _passkeys_account_page(username: str, credentials: list[dict[str, Any]]) -> str:
+    rows = ""
+    for cred in credentials:
+        created = time.strftime(
+            "%Y-%m-%d %H:%M UTC", time.gmtime(cred["created_at"]),
+        )
+        last = (
+            time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(cred["last_used_at"]))
+            if cred["last_used_at"] else "never"
+        )
+        rows += (
+            "<li><strong>{}</strong> — credential <code>{}</code>, "
+            "added {}, last used {}</li>"
+        ).format(
+            html.escape(str(cred["name"] or "Passkey")),
+            html.escape(str(cred["credential_id"])[:20]) + "…",
+            html.escape(created), html.escape(last),
+        )
+    if not rows:
+        rows = "<li>No passkeys registered yet.</li>"
+    page = (
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Passkeys · {html.escape(username)}</title>
+<style>{_PAGE_STYLE}</style></head><body>
+<h1>Passkeys for {html.escape(username)}</h1>
+<ul id="passkey-list">{rows}</ul>
+<p id="passkey-status" class="subject">Add a passkey to sign in without a
+password (user verification is required).</p>
+<form id="passkey-form">
+<label for="passkey-name">Passkey name</label>
+<input id="passkey-name" type="text" name="name" value="My passkey" maxlength="64">
+<button type="submit">Add a passkey</button>
+</form>
+<p class="subject"><a href="/oauth/forgot">Reset password</a></p>
+"""
+        + """<script>
+function b64urlToBytes(value) {
+  let s = value.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) { s += '='; }
+  const bin = atob(s);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) { bytes[i] = bin.charCodeAt(i); }
+  return bytes;
+}
+function bytesToB64url(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  let binary = '';
+  for (const b of bytes) { binary += String.fromCharCode(b); }
+  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+}
+document.getElementById('passkey-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const statusEl = document.getElementById('passkey-status');
+  const nameInput = document.getElementById('passkey-name');
+  try {
+    statusEl.textContent = 'Waiting for authenticator...';
+    const beginRes = await fetch('/oauth/webauthn/register/begin', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({})
+    });
+    const options = await beginRes.json();
+    if (!beginRes.ok) { throw new Error(options.error_description || 'Could not start registration'); }
+    const publicKey = {
+      challenge: b64urlToBytes(options.challenge),
+      rp: options.rp,
+      user: {
+        id: b64urlToBytes(options.user.id),
+        name: options.user.name,
+        displayName: options.user.displayName
+      },
+      pubKeyCredParams: options.pubKeyCredParams,
+      timeout: options.timeout,
+      attestation: options.attestation,
+      authenticatorSelection: options.authenticatorSelection,
+      excludeCredentials: (options.excludeCredentials || []).map((c) => ({
+        type: c.type, id: b64urlToBytes(c.id), transports: c.transports
+      }))
+    };
+    const credential = await navigator.credentials.create({publicKey: publicKey});
+    const response = credential.response;
+    const finishRes = await fetch('/oauth/webauthn/register/finish', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        name: nameInput.value,
+        credential: {
+          id: credential.id, rawId: bytesToB64url(credential.rawId), type: credential.type,
+          response: {
+            clientDataJSON: bytesToB64url(response.clientDataJSON),
+            attestationObject: bytesToB64url(response.attestationObject),
+            transports: response.getTransports ? response.getTransports() : []
+          },
+          clientExtensionResults: credential.getClientExtensionResults ? credential.getClientExtensionResults() : {}
+        }
+      })
+    });
+    const result = await finishRes.json();
+    if (!finishRes.ok) { throw new Error(result.error_description || 'Registration failed'); }
+    window.location.reload();
+  } catch (err) {
+    statusEl.textContent = err.message;
+  }
+});
+</script>
+</body></html>"""
+    )
+    return page
+
+
+async def _payload_params(request: Request) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        body = await request.body()
+        if not body:
+            return {}
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001 - malformed JSON
+            raise OAuthServerError("invalid_request", "malformed JSON body") from exc
+        if not isinstance(data, dict):
+            raise OAuthServerError("invalid_request", "JSON body must be an object")
+        return data
+    return dict(await _request_params(request))
+
+
+def _webauthn_error_response(
+    error: str, description: str, status_code: int = 400,
+) -> JSONResponse:
+    return JSONResponse(
+        {"error": error, "error_description": description},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def webauthn_register_begin(request: Request) -> Response:
+    user = _session_user(request)
+    if user is None:
+        return _webauthn_error_response("unauthorized", "Sign in required", 401)
+    try:
+        options = begin_passkey_registration(
+            str(user["username"]), rp_id=_webauthn_rp_id(request),
+            rp_name=_webauthn_rp_name(),
+        )
+    except ValueError as exc:
+        message = str(exc)
+        status_code = (
+            403 if ("OIDC provider" in message or "not eligible" in message)
+            else 400
+        )
+        return _webauthn_error_response("invalid_request", message, status_code)
+    return JSONResponse(options, headers={"Cache-Control": "no-store"})
+
+
+async def webauthn_register_finish(request: Request) -> Response:
+    user = _session_user(request)
+    if user is None:
+        return _webauthn_error_response("unauthorized", "Sign in required", 401)
+    try:
+        payload = await _payload_params(request)
+    except OAuthServerError as exc:
+        return _webauthn_error_response(exc.error, exc.description, exc.status_code)
+    try:
+        record = finish_passkey_registration(
+            str(user["username"]), payload.get("credential"),
+            origin=_webauthn_origin(request), rp_id=_webauthn_rp_id(request),
+            name=str(payload.get("name") or "Passkey"),
+        )
+    except ValueError as exc:
+        message = str(exc)
+        if "already registered" in message:
+            return _webauthn_error_response(
+                "credential_exists", message, 409,
+            )
+        status_code = (
+            403 if ("OIDC provider" in message or "not eligible" in message)
+            else 400
+        )
+        return _webauthn_error_response(
+            "invalid_request", message, status_code,
+        )
+    return JSONResponse(
+        {"verified": True, **record}, headers={"Cache-Control": "no-store"},
+    )
+
+
+async def webauthn_credentials(request: Request) -> Response:
+    user = _session_user(request)
+    if user is None:
+        return _webauthn_error_response("unauthorized", "Sign in required", 401)
+    username = str(user["username"])
+    return JSONResponse(
+        {
+            "username": username,
+            "credentials": list_passkey_credentials(username),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def webauthn_credential_delete(request: Request) -> Response:
+    user = _session_user(request)
+    if user is None:
+        return _webauthn_error_response("unauthorized", "Sign in required", 401)
+    cid = str(request.path_params.get("credential_id") or "")
+    removed = remove_passkey_credential(str(user["username"]), cid)
+    if not removed:
+        return _webauthn_error_response("not_found", "passkey not found", 404)
+    return JSONResponse(
+        {"removed": True, "credential_id": cid},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def webauthn_login_begin(request: Request) -> Response:
+    try:
+        payload = await _payload_params(request)
+    except OAuthServerError as exc:
+        return _webauthn_error_response(exc.error, exc.description, exc.status_code)
+    username = str(payload.get("username") or "").strip()
+    if not username:
+        return _webauthn_error_response(
+            "invalid_request", "username is required", 400,
+        )
+    oauth_params = {
+        key: payload.get(key)
+        for key in _WEBAUTHN_OAUTH_KEYS
+        if payload.get(key) is not None
+    }
+    options = begin_passkey_authentication(
+        username, rp_id=_webauthn_rp_id(request), oauth_params=oauth_params,
+    )
+    return JSONResponse(options, headers={"Cache-Control": "no-store"})
+
+
+async def webauthn_login_finish(request: Request) -> Response:
+    try:
+        payload = await _payload_params(request)
+    except OAuthServerError as exc:
+        return _webauthn_error_response(exc.error, exc.description, exc.status_code)
+    try:
+        result = finish_passkey_authentication(
+            payload.get("credential"), origin=_webauthn_origin(request),
+            rp_id=_webauthn_rp_id(request),
+        )
+    except ValueError as exc:
+        return _webauthn_error_response("invalid_credential", str(exc), 401)
+    meta = result.get("oauth_params") or {}
+    redirect = None
+    if meta:
+        query = {
+            key: str(meta[key]) for key in _WEBAUTHN_OAUTH_KEYS
+            if key in meta and str(meta[key]) != ""
+        }
+        if query:
+            redirect = "/oauth/authorize?" + urlencode(query)
+    username = str(result["user"]["username"])
+    response = JSONResponse(
+        {
+            "verified": True,
+            "username": username,
+            "credential_id": result["credential_id"],
+            "user_verified": result["user_verified"],
+            "sign_count": result["sign_count"],
+            "redirect": redirect,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+    _set_session_cookie(response, username, request)
+    return response
+
+
+async def passkey_page(request: Request) -> Response:
+    oauth_params = {
+        key: request.query_params.get(key, "")
+        for key in _WEBAUTHN_OAUTH_KEYS
+        if request.query_params.get(key, "").strip()
+    }
+    return HTMLResponse(
+        _passkey_login_page(oauth_params), headers={"Cache-Control": "no-store"},
+    )
+
+
+async def passkeys_page(request: Request) -> Response:
+    user = _session_user(request)
+    if user is None:
+        return _account_page(
+            "Sign in required",
+            "<p>Sign in with your password first to manage passkeys.</p>",
+            status_code=401,
+        )
+    username = str(user["username"])
+    return HTMLResponse(
+        _passkeys_account_page(username, list_passkey_credentials(username)),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 async def token(request: Request) -> Response:
     """Token endpoint: authorization_code, refresh_token, client_credentials."""
     try:
@@ -3648,6 +4538,7 @@ def auth_server_status() -> dict[str, Any]:
         "users": users,
         "user_count": len(users),
         "mfa_user_count": sum(1 for u in users if u.get("mfa_enabled")),
+        "passkey_credentials": passkey_credential_count(),
         "locked_accounts": locked_account_count(),
         "login_required": login_required(),
         "signup_enabled": signup_enabled(),
@@ -3717,6 +4608,31 @@ def _run_recovery_command(args) -> int:
     return 0
 
 
+def _run_passkey_command(args) -> int:
+    if not args.passkey_cmd:
+        print(
+            "usage: user passkey {list,remove} --username USER",
+            file=sys.stderr,
+        )
+        return 2
+    if args.passkey_cmd == "list":
+        print(json.dumps(
+            {
+                "username": args.username,
+                "credentials": list_passkey_credentials(args.username),
+            },
+            indent=2, sort_keys=True,
+        ))
+        return 0
+    removed = remove_passkey_credential(args.username, args.credential_id)
+    print(json.dumps({
+        "username": args.username,
+        "credential_id": args.credential_id,
+        "removed": removed,
+    }))
+    return 0
+
+
 def _run_user_command(args) -> int:
     try:
         if args.user_cmd == "add":
@@ -3764,6 +4680,8 @@ def _run_user_command(args) -> int:
             changed = unlock_user(args.username)
             print(json.dumps({"username": args.username, "changed": changed}))
             return 0
+        if args.user_cmd == "passkey":
+            return _run_passkey_command(args)
         if args.user_cmd == "totp":
             return _run_totp_command(args)
     except ValueError as exc:
@@ -3835,6 +4753,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         "unlock", help="clear failed-login count and account lockout",
     )
     unlock_p.add_argument("--username", required=True)
+    passkey_p = user_sub.add_parser("passkey", help="manage WebAuthn passkeys")
+    passkey_sub = passkey_p.add_subparsers(dest="passkey_cmd")
+    passkey_list = passkey_sub.add_parser("list", help="list passkeys for a user")
+    passkey_list.add_argument("--username", required=True)
+    passkey_remove = passkey_sub.add_parser("remove", help="remove a passkey")
+    passkey_remove.add_argument("--username", required=True)
+    passkey_remove.add_argument("--credential-id", required=True)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.cmd == "status":

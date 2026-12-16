@@ -55,11 +55,19 @@ from backend.mcp_oauth_server import jwks as oauth_jwks
 from backend.mcp_oauth_server import logout as oauth_logout
 from backend.mcp_oauth_server import oidc_callback as oauth_oidc_callback
 from backend.mcp_oauth_server import oidc_start as oauth_oidc_start
+from backend.mcp_oauth_server import passkey_page as oauth_passkey_page
+from backend.mcp_oauth_server import passkeys_page as oauth_passkeys_page
 from backend.mcp_oauth_server import reset_password as oauth_reset_password
 from backend.mcp_oauth_server import revoke as oauth_revoke
 from backend.mcp_oauth_server import signup as oauth_signup
 from backend.mcp_oauth_server import token as oauth_token
 from backend.mcp_oauth_server import verify_email as oauth_verify_email
+from backend.mcp_oauth_server import webauthn_credential_delete as oauth_webauthn_credential_delete
+from backend.mcp_oauth_server import webauthn_credentials as oauth_webauthn_credentials
+from backend.mcp_oauth_server import webauthn_login_begin as oauth_webauthn_login_begin
+from backend.mcp_oauth_server import webauthn_login_finish as oauth_webauthn_login_finish
+from backend.mcp_oauth_server import webauthn_register_begin as oauth_webauthn_register_begin
+from backend.mcp_oauth_server import webauthn_register_finish as oauth_webauthn_register_finish
 
 log = logging.getLogger("jambu.mcp.http")
 
@@ -395,6 +403,14 @@ def build_app() -> Starlette:
             Route("/oauth/verify", oauth_verify_email, methods=["GET"]),
             Route("/oauth/forgot", oauth_forgot_password, methods=["GET", "POST"]),
             Route("/oauth/reset", oauth_reset_password, methods=["GET", "POST"]),
+            Route("/oauth/passkey", oauth_passkey_page, methods=["GET"]),
+            Route("/oauth/passkeys", oauth_passkeys_page, methods=["GET"]),
+            Route("/oauth/webauthn/register/begin", oauth_webauthn_register_begin, methods=["POST"]),
+            Route("/oauth/webauthn/register/finish", oauth_webauthn_register_finish, methods=["POST"]),
+            Route("/oauth/webauthn/credentials", oauth_webauthn_credentials, methods=["GET"]),
+            Route("/oauth/webauthn/credentials/{credential_id}", oauth_webauthn_credential_delete, methods=["DELETE"]),
+            Route("/oauth/webauthn/login/begin", oauth_webauthn_login_begin, methods=["POST"]),
+            Route("/oauth/webauthn/login/finish", oauth_webauthn_login_finish, methods=["POST"]),
             Route("/oauth/oidc/start", oauth_oidc_start, methods=["GET"]),
             Route("/oauth/oidc/callback", oauth_oidc_callback, methods=["GET"]),
             Route("/oauth/token", oauth_token, methods=["POST"]),
@@ -470,6 +486,38 @@ def card_routes():
     @router.post("/oauth/reset")
     async def _oauth_reset_post(request: Request):
         return await oauth_reset_password(request)
+
+    @router.get("/oauth/passkey")
+    async def _oauth_passkey_page(request: Request):
+        return await oauth_passkey_page(request)
+
+    @router.get("/oauth/passkeys")
+    async def _oauth_passkeys_page(request: Request):
+        return await oauth_passkeys_page(request)
+
+    @router.post("/oauth/webauthn/register/begin")
+    async def _oauth_webauthn_register_begin(request: Request):
+        return await oauth_webauthn_register_begin(request)
+
+    @router.post("/oauth/webauthn/register/finish")
+    async def _oauth_webauthn_register_finish(request: Request):
+        return await oauth_webauthn_register_finish(request)
+
+    @router.get("/oauth/webauthn/credentials")
+    async def _oauth_webauthn_credentials(request: Request):
+        return await oauth_webauthn_credentials(request)
+
+    @router.delete("/oauth/webauthn/credentials/{credential_id}")
+    async def _oauth_webauthn_credential_delete(request: Request):
+        return await oauth_webauthn_credential_delete(request)
+
+    @router.post("/oauth/webauthn/login/begin")
+    async def _oauth_webauthn_login_begin(request: Request):
+        return await oauth_webauthn_login_begin(request)
+
+    @router.post("/oauth/webauthn/login/finish")
+    async def _oauth_webauthn_login_finish(request: Request):
+        return await oauth_webauthn_login_finish(request)
 
     @router.post("/oauth/token")
     async def _oauth_token(request: Request):

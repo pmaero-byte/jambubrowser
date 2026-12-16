@@ -4,6 +4,41 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — WebAuthn/passkeys for built-in OAuth accounts (2026-12-17)
+
+- **Passkey registration/login (`backend/mcp_webauthn.py`,
+  `backend/mcp_oauth_server.py`, `backend/mcp_http.py`).** Self-contained
+  WebAuthn verification using existing `cryptography` (pure-Python CBOR decoder,
+  COSE EC2/RSA/OKP conversion for ES256/384/512, RS256/384/512 and EdDSA, no
+  new runtime dependency). New tables `oauth_webauthn_credentials` and
+  `oauth_webauthn_challenges` (hashed single-use challenges bound to username,
+  purpose and OAuth params; TTL `JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL` default
+  300 s). Registration requires an authenticated local session; `none` and
+  `packed` (self/x5c leaf) attestations are verified, other formats accepted
+  after full authData/credential validation without attestation trust. Login
+  is username-first with non-enumerating begin (`allowCredentials=[]` for
+  unknown/disabled), validates clientData/rpIdHash/UP/UV/signature/sign-counter
+  (both-zero counters allowed, regression rejected), consumes challenges even
+  on failure, counts failures toward per-account lockout, blocks locked
+  accounts/disabled users, updates sign counter/last_used/last_login, clears
+  throttle and issues the signed session cookie with redirect back to
+  `/oauth/authorize` preserving OAuth params. Passkeys satisfy login fully
+  (password/TOTP remain usable); UV required by default
+  (`JAMBU_OAUTH_WEBAUTHN_REQUIRE_UV=0` relaxes). RP config via
+  `JAMBU_OAUTH_WEBAUTHN_RP_ID`/`..._ORIGIN`/`..._RP_NAME` (defaults from
+  request/link origin).
+- **UI/API/CLI.** Public `/oauth/passkey` sign-in page with browser WebAuthn JS;
+  authenticated `/oauth/passkeys` enrollment/management page; JSON APIs
+  (`POST /oauth/webauthn/register/begin|finish`,
+  `GET/DELETE /oauth/webauthn/credentials[/{id}]`,
+  `POST /oauth/webauthn/login/begin|finish`); login form shows a passkey link
+  once credentials exist; CLI `user passkey list|remove`; `status` reports
+  `passkey_credentials`. Disabling a user clears pending challenges; deleting a
+  user removes credentials/challenges.
+- **Tests + docs.** New `tests/test_mcp_oauth_webauthn.py` (6 tests); full
+  backend suite **3206 passed, 15 skipped, 0 failed**; docs updated in
+  `docs/MCP_REMOTE.md`; workflow includes WebAuthn tests.
+
 ### Added — local self-signup with email verification + password reset (2026-12-17)
 
 - **Self-signup (`backend/mcp_oauth_server.py`, `backend/mcp_http.py`).**
