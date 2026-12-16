@@ -77,7 +77,9 @@ describe("SettingsPanel", () => {
     // "ollama" appears both as the Default Provider value and as a chip in
     // the Fallback Chain — assert on the labeled row, not any occurrence.
     expect(await screen.findByText("Default Provider")).toBeDefined();
-    expect(screen.getByText("Default Provider").nextElementSibling?.textContent).toBe("ollama");
+    await waitFor(() =>
+      expect(screen.getByText("Default Provider").nextElementSibling?.textContent).toBe("ollama")
+    );
   });
 
   it("shows fallback chain", async () => {
