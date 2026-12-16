@@ -4,6 +4,58 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — OCSP response validation for attestation revocation (2026-12-17)
+
+- **Signed OCSP response bundle parsing (`backend/mcp_webauthn.py`).**
+  `parse_ocsp_responses` parses a PEM bundle of `OCSP RESPONSE` blocks or a
+  single DER response (validated through `cryptography.x509.ocsp`), rejecting
+  malformed/empty input. `verify_attestation_chain` gains `ocsp_responses` and
+  checks OCSP alongside CRLs under the existing revocation policy; `required`
+  accepts per-link coverage from either source (or a combination).
+- **Responder and CertID validation.**
+  - A response must have `SUCCESSFUL` status. Its signature over
+    `tbsResponseBytes` is verified with either the link issuer certificate
+    itself or a delegated responder certificate included in the response,
+    directly issued by the link issuer, currently valid, carrying
+    ExtendedKeyUsage `OCSP_SIGNING` and (when present) KeyUsage
+    `digitalSignature`.
+  - ResponderID binds to the signer via `responder_name == signer.subject` or
+    SHA-1 `responder_key_hash` over the signer's SubjectPublicKey BIT STRING;
+    delegated responders use the HASH form in tests.
+  - Each matching single response must bind to the link issuer: serial number
+    equality plus SHA name/key hashes of the issuer subject and public-key BIT
+    STRING matching `issuer_name_hash`/`issuer_key_hash`. Mismatched CertIDs
+    are ignored.
+  - A validly signed matching `REVOKED` status rejects even if the response is
+    stale or coverage is optional; `GOOD` counts as coverage only when
+    `this_update <= now` and `next_update` (when present) is not past;
+    `UNKNOWN`, unsuccessful, stale, future-dated, unauthorized and
+    tampered-signature responses do not count toward `required` coverage.
+- **OAuth configuration and status.** New env var
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE` (PEM bundle or single DER OCSP
+  response). Non-`off` revocation policies now require at least one of CRLs or
+  OCSP responses plus roots; malformed/empty OCSP files fail closed on
+  status/begin/finish. `status.webauthn_attestation` adds
+  `ocsp_responses_configured`.
+- **Tests + local evidence.** `tests/test_mcp_oauth_webauthn.py` grows from 12
+  to **14 tests**: `test_attestation_ocsp_revocation_policy` covers parsing,
+  OCSP-only success, combined CRL+OCSP coverage, delegated responder
+  certificates, responder authorization failures, CertID mismatch, revoked/
+  stale revoked/UNKNOWN/stale/future/unsuccessful handling, optional coverage
+  and malformed bundles; `test_attestation_ocsp_env_enforcement` covers
+  end-to-end env/status/metadata/revoked/missing-coverage/malformed source
+  behavior. All OAuth suites (`tests/test_mcp_oauth_*.py`) **65 passed**; full
+  backend suite **3227 passed, 15 skipped, 0 failed** in 100.68 s; ruff clean
+  on changed files; code-health baseline gate passes unchanged. Remote GitHub
+  Actions on commit `bd26714`
+  ([test run 49900775312](https://github.com/pmaero-byte/jambubrowser/actions/runs/49900775312))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 3.18 s, kernel job egress 9 passed/1 skipped in 2.01 s + OAuth
+  suites 54 passed in 30.35 s);
+  [Audit run 49900775575](https://github.com/pmaero-byte/jambubrowser/actions/runs/49900775575)
+  passed. Docs updated in `docs/MCP_REMOTE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §32.
+
 ### Added — CRL revocation validation for attestation chains (2026-12-17)
 
 - **Offline CRL verification (`backend/mcp_webauthn.py`).**

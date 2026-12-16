@@ -1992,3 +1992,95 @@ policy then fails closed on missing coverage). Trust roots and CRLs are
 synthetic test PKIs in local/CI tests, not independently audited production
 trust stores. Real-model `browser_task` pass@1 remains blocked by provider
 HTTP 402 insufficient balance.
+
+## 32. OCSP response validation for WebAuthn attestation revocation (17 December 2026)
+
+**What was added (`backend/mcp_webauthn.py`, `backend/mcp_oauth_server.py`).**
+
+- **OCSP bundle parsing.** `parse_ocsp_responses` parses PEM bundles containing
+  one or more `-----BEGIN OCSP RESPONSE-----` blocks or a single DER OCSP
+  response, validating each through `cryptography.x509.ocsp` and rejecting
+  malformed/empty input. `_normalize_ocsp_responses`/`_load_ocsp_responses`
+  accept DER bytes/PEM strings from `attestation_ocsp`/`ocsp_responses`.
+- **Responder authorization and CertID binding.**
+  - Responses must have `OCSPResponseStatus.SUCCESSFUL`.
+  - Signer candidates are the link issuer certificate and any certificates
+    embedded in the OCSP response. Delegated signers must be currently valid,
+    directly signed by the link issuer, carry ExtendedKeyUsage `OCSP_SIGNING`,
+    and carry KeyUsage `digitalSignature` when that extension is present.
+  - ResponderID binds via `responder_name == signer.subject` or SHA-1
+    `responder_key_hash` computed over the signer's SubjectPublicKey BIT STRING
+    (extracted by minimal DER SPKI parsing, works for RSA/ECDSA/EdDSA).
+  - The response signature over `tbs_response_bytes` is verified with the
+    authorized signer key (RSA PKCS#1 v1.5, ECDSA, Ed25519/Ed448).
+  - Matching single responses must have the same serial number and matching
+    `issuer_name_hash`/`issuer_key_hash` for the link issuer computed with the
+    response's `hash_algorithm`; mismatches and serial mismatches are ignored.
+- **Revocation policy integration.**
+  - `verify_attestation_chain` gains `ocsp_responses`; revocation checks now
+    combine CRLs and OCSP per chain link, so `required` coverage may be
+    satisfied by a fresh valid CRL or OCSP response for each link (or mixed
+    across links).
+  - Authorized matching `REVOKED` status raises "attestation certificate is
+    revoked" even for stale responses or `if-present` policy. `GOOD` responses
+    require `this_update <= now` and, when present, `now <= next_update`.
+    `UNKNOWN`, unsuccessful, stale/future, unauthorized, tampered-signature and
+    CertID-mismatched responses do not count as coverage; `if-present` ignores
+    them while `required` fails with "revocation status unavailable".
+  - `verify_registration` gains `attestation_ocsp`; option validation now
+    requires at least one of CRLs or OCSP responses when revocation policy is
+    not `off` (same roots/attestation-policy pairing rules).
+- **OAuth server wiring.** New env var
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE` (PEM bundle or single DER
+  response). Malformed/empty files fail configuration closed;
+  status `webauthn_attestation` adds `ocsp_responses_configured` alongside
+  `crls_configured`/`revocation_policy`; persisted
+  `attestation_revocation_policy`/`attestation_revocation_checked` metadata
+  already covers OCSP-only and combined revocation results.
+
+**Tests + local evidence.**
+
+- `tests/test_mcp_oauth_webauthn.py` — **14 passed** (up from 12):
+  - `test_attestation_ocsp_revocation_policy`: PEM bundle/DER/empty parsing and
+    malformed input; required OCSP-only success with metadata flags; combined
+    root CRL + leaf OCSP coverage; delegated responder with HASH ResponderID
+    and included EKU cert; missing delegated cert, missing EKU, wrong issuer,
+    expired responder, tampered signature and same-serial/different-issuer
+    CertID mismatch all failing required coverage; revoked rejection under both
+    policies plus stale revoked rejection; UNKNOWN, stale GOOD, future GOOD and
+    unsuccessful `tryLater` non-coverage; `if-present` optional acceptance;
+    malformed OCSP bundle failure.
+  - `test_attestation_ocsp_env_enforcement`: end-to-end env loading, status
+    `revocation_policy`/`crls_configured`/`ocsp_responses_configured`, delegated
+    OCSP registration success/metadata, revoked response HTTP 400 without
+    storage, missing coverage 400, malformed PEM bundle status/begin 400 and
+    removal of the only revocation source failing closed.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **65 passed** in 13.87 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3227 passed, 15 skipped, 0 failed** in 100.68 s.
+- Ruff clean on modified files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (new OCSP helpers kept
+  functions <=150 LOC; debug-prints 40, long functions 15, long files 4).
+- Remote GitHub Actions CI (commit `bd26714`, temporary draft PR
+  [#9](https://github.com/pmaero-byte/jambubrowser/pull/9), closed after
+  recording evidence):
+  - `test` workflow run
+    [49900775312](https://github.com/pmaero-byte/jambubrowser/actions/runs/49900775312)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 3.18 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `153786814340`: egress **9 passed, 1 skipped** in 2.01 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/key-provider/email-abuse
+    **54 passed** in 30.35 s (including both new OCSP tests).
+  - `Jambubrowser Audit` run
+    [49900775575](https://github.com/pmaero-byte/jambubrowser/actions/runs/49900775575)
+    — **success**.
+
+**Remaining limits.** OCSP validation is offline: no live OCSP responder/CRL
+distribution-point fetching, no OCSP stapling or request nonce checking, no
+delegated-responder chains beyond a responder certificate directly issued by
+the link issuer, and no clock-skew tolerance or delta/indirect CRL handling.
+Trust roots, CRLs and OCSP responses are synthetic test PKIs in local/CI tests,
+not independently audited production trust material. Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance.
