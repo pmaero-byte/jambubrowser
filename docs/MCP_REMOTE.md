@@ -30,7 +30,8 @@ Two protocol eras are served on the same endpoint:
 | `GET/POST /oauth/authorize` | public (PKCE/consent) | Built-in OAuth 2.1 authorization endpoint (consent page; POST `decision=approve\|deny`) |
 | `POST /oauth/token` | public (client auth) | Authorization code + PKCE, refresh rotation, client credentials |
 | `POST /oauth/revoke` | public | RFC 7009 access-token/refresh-token revocation |
-| `GET /oauth/jwks.json` | public | Public JWKS for RS256 access tokens |
+| `POST /oauth/logout` | public | clears the HttpOnly OAuth session cookie |
+| `GET /oauth/jwks.json` | public | Public JWKS (active + rotated keys in grace window) |
 
 Auth accepts:
 
@@ -253,14 +254,35 @@ working OAuth 2.1 authorization server at `/oauth/*`:
   `JAMBU_MCP_OAUTH_SECRET` is configured.
 - `POST /oauth/revoke` adds access-token JTIs to the durable revocation table
   and marks refresh tokens used, so revoked tokens are rejected immediately.
-- Codes, refresh tokens and revocations live in SQLite (`JAMBU_OAUTH_DB`,
-  falling back to task/engine DB path). The built-in RS256 key is ephemeral
-  unless `JAMBU_MCP_OAUTH_SIGNING_KEY` is supplied; configure a stable PEM to
-  keep tokens valid across restarts (HS256 secret is already stable).
-- The built-in server is a single-operator/local AS (default subject
-  `local-user`, no multi-tenant login UI). For multi-user deployments set
-  `JAMBU_MCP_ISSUER` to a external authorization server's issuer; metadata
-  advertises that issuer while the resource-server validation stays active.
+- Codes, refresh tokens, revocations, users and signing keys live in SQLite
+  (`JAMBU_OAUTH_DB`, falling back to task/engine DB path). The built-in RS256
+  key persists across restarts by default; `JAMBU_MCP_OAUTH_SIGNING_KEY` can
+  still pin an env PEM instead (HS256 uses `JAMBU_MCP_OAUTH_SECRET`).
+- **Multi-user login/consent:** with zero accounts the server keeps the legacy
+  single-operator subject (`JAMBU_OAUTH_SUBJECT` / `local-user`). Creating any
+  user via `JAMBU_OAUTH_USERS` JSON (create-if-missing bootstrap) or the CLI
+  (`python -m backend.mcp_oauth_server user add --username … --password-env …`)
+  switches authorization to login-required: `/oauth/authorize` renders a login
+  form (`action=login`), verifies PBKDF2-HMAC-SHA256 hashes
+  (120k iterations, constant-time compare, dummy hash for unknown/disabled
+  users), sets an HMAC-signed HttpOnly/SameSite=Lax `jambu_oauth_session`
+  cookie (Path=/oauth; Secure under HTTPS), and only then shows consent. The
+  authenticated username becomes the code/token `sub`; disabling/deleting a
+  user or tampering/expiring the cookie immediately invalidates the session.
+  `JAMBU_OAUTH_REQUIRE_LOGIN=1` can require login even before accounts exist.
+- **Persistent signing keys + rotation:** the built-in RS256 key lives in
+  SQLite (`oauth_signing_keys`) and survives restarts (unless
+  `JAMBU_MCP_OAUTH_SIGNING_KEY` pins an env PEM, which disables rotation).
+  `rotate_signing_key()` / `python -m backend.mcp_oauth_server rotate-key`
+  mints a new active key and keeps the retired public JWK in `/oauth/jwks.json`
+  for a grace window (`JAMBU_OAUTH_KEY_GRACE_DAYS` default 7) so existing
+  tokens still validate; expired retired keys are pruned and their tokens
+  rejected. Optional lazy rotation via `JAMBU_OAUTH_KEY_ROTATE_DAYS`.
+  `python -m backend.mcp_oauth_server status` reports keys/users/rotation state.
+- **Identity scope:** built-in accounts are local/single-host (no self-signup,
+  no password reset email, no MFA); multi-tenant deployments should still
+  point `JAMBU_MCP_ISSUER` at a full external authorization server while
+  keeping the resource-server validation active.
 
 ## Environment variables
 
@@ -275,11 +297,17 @@ working OAuth 2.1 authorization server at `/oauth/*`:
 | `JAMBU_MCP_OAUTH_JWKS` | Inline JWKS JSON for RS/PS/ES/EdDSA token validation |
 | `JAMBU_MCP_OAUTH_JWKS_FILE` | Path to a JWKS JSON document |
 | `JAMBU_MCP_OAUTH_JWKS_URI` | Remote JWKS URL (5-minute cache; also used in AS metadata `jwks_uri`) |
-| `JAMBU_MCP_OAUTH_SIGNING_KEY` | PEM private key for built-in RS256 access tokens (default ephemeral key) |
+| `JAMBU_MCP_OAUTH_SIGNING_KEY` | Optional pinned PEM key for built-in RS256 tokens (disables rotation; otherwise SQLite persistent key) |
 | `JAMBU_OAUTH_CLIENTS` | JSON map of pre-registered clients (`redirect_uris`, optional `client_secret`, `scopes`, `client_name`) |
-| `JAMBU_OAUTH_DB` | SQLite path for OAuth codes/refresh tokens/revocations (defaults to task/engine DB path) |
-| `JAMBU_OAUTH_SUBJECT` | Subject for built-in consent approvals (default `local-user`) |
-| `JAMBU_OAUTH_AUTO_APPROVE` | `1`/`true` to skip the consent form in local automation |
+| `JAMBU_OAUTH_USERS` | Bootstrap accounts JSON `{user: password}` or `{user: {password, role}}` (existing users unchanged) |
+| `JAMBU_OAUTH_REQUIRE_LOGIN` | `1`/`true` to require login consent even before accounts exist |
+| `JAMBU_OAUTH_SESSION_SECRET` | HMAC key for OAuth session cookies (falls back to state/oauth/token secret) |
+| `JAMBU_OAUTH_SESSION_TTL` | Session cookie lifetime seconds (default 28800) |
+| `JAMBU_OAUTH_KEY_ROTATE_DAYS` | Optional lazy signing-key rotation age in days (0/off default) |
+| `JAMBU_OAUTH_KEY_GRACE_DAYS` / `JAMBU_OAUTH_KEY_GRACE_SECONDS` | Retired-key JWKS grace window (default 7 days) |
+| `JAMBU_OAUTH_DB` | SQLite path for OAuth codes/refresh/revocations/users/keys (defaults to task/engine DB path) |
+| `JAMBU_OAUTH_SUBJECT` | Subject for built-in consent approvals when no accounts exist (default `local-user`) |
+| `JAMBU_OAUTH_AUTO_APPROVE` | `1`/`true` to skip the consent form after login in local automation |
 | `JAMBU_OAUTH_ALLOW_LOCAL_CIMD` | `1` to allow `http://localhost` CIMD URLs (HTTPS is required by default) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
@@ -397,3 +425,7 @@ the tool names.
   `tests/test_mcp_remote.py` keeps auth, profiles, Server Card and the legacy
   official-client path green. `tests/test_browser_webmcp.py` (8 tests) covers
   the WebMCP discovery/execution fast path including live Chromium.
+  `tests/test_mcp_oauth_multiuser.py` (7 tests) covers login/consent/cookie
+  sessions, logout/disable/tamper/expiry, bootstrapped users, key persistence
+  across cache/restart simulation, rotation/grace/pruning, auto-rotation,
+  pinned-key refusal and CLI admin commands.

@@ -951,11 +951,11 @@ but unimplemented authorization-server endpoints:
   after wiring; full backend suite (excl. live e2e/real-LLM/search/socks):
   **3147 passed, 12 skipped, 0 failed**.
 
-**Remaining limits.** Built-in AS is for local/single-operator deployments (no
-multi-user login UI/account store); multi-user deployments should use
-`JAMBU_MCP_ISSUER`. The ephemeral RS256 signing key rotates on restart unless
-`JAMBU_MCP_OAUTH_SIGNING_KEY` is configured. Real-model `browser_task` pass@1
-is still blocked by provider HTTP 402; P3 items are closed in §20.
+**Remaining limits (addressed in §22).** Built-in AS account/login/session
+flow and persistent rotating RS256 keys are implemented in §22; multi-tenant
+external IdP deployments can still use `JAMBU_MCP_ISSUER`. Real-model
+`browser_task` pass@1 is still blocked by provider HTTP 402; P3 items are
+closed in §20.
 
 ---
 
@@ -1070,3 +1070,58 @@ path.
 **Remaining limits.** Real-model `browser_task` pass@1 remains blocked by
 provider HTTP 402 insufficient balance. WebMCP is only available on Chromium
 with the feature flag/trial; no cross-browser WebMCP support exists yet.
+
+---
+
+## 22. Multi-user OAuth login/sessions + persistent rotating signing keys (16 December 2026)
+
+**What was added.** The built-in OAuth 2.1 authorization server previously held
+one implicit subject (`local-user`) and an ephemeral RS256 key unless an env PEM
+was pinned. Both gaps are now closed:
+
+- **Users + login.** `oauth_users` stores PBKDF2-HMAC-SHA256 (120k iterations,
+  16-byte salt, constant-time compare; dummy hash for unknown/disabled accounts
+  to avoid timing oracle). `JAMBU_OAUTH_USERS` JSON bootstraps accounts
+  create-if-missing, or CLI: `python -m backend.mcp_oauth_server user add
+  --username … --password-env …`, `list`, `disable`, `enable`, `delete`,
+  `set-password` (never prints hashes).
+- **Session/consent flow.** When any user exists (or
+  `JAMBU_OAUTH_REQUIRE_LOGIN=1`), `GET/POST /oauth/authorize` shows a login form
+  (`action=login`) before consent. Successful login sets an HMAC-SHA256 signed
+  HttpOnly/SameSite=Lax `jambu_oauth_session` cookie (Path=/oauth, Secure under
+  HTTPS, default 8h TTL); wrong credentials return 401 with generic error;
+  tampered/expired cookies, disabled/deleted users are rejected; `POST
+  /oauth/logout` clears the cookie. Authenticated username is stored on the
+  code and becomes the access-token `sub`; `JAMBU_OAUTH_AUTO_APPROVE=1` skips
+  only the consent step after login. Zero-account deployments keep the previous
+  `JAMBU_OAUTH_SUBJECT`/`local-user` convenience path.
+- **Persistent keys + rotation.** RS256 keys are stored in SQLite
+  `oauth_signing_keys` (kid/private PEM/public JWK/created/retired/not_after);
+  tokens stay valid across restarts/worker restarts without an env PEM.
+  `rotate_signing_key()` / `python -m backend.mcp_oauth_server rotate-key`
+  creates a new active key and retires the old one for a grace window
+  (`JAMBU_OAUTH_KEY_GRACE_DAYS` default 7, or `_SECONDS` override): `/oauth/jwks.json`
+  serves active + grace-retired public keys; once grace expires the key is
+  pruned and old tokens fail with no matching JWK. Optional lazy rotation age
+  `JAMBU_OAUTH_KEY_ROTATE_DAYS`. `JAMBU_MCP_OAUTH_SIGNING_KEY` remains a
+  rotation-disabled pinned override; `status` CLI reports keys/users/state.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_multiuser.py` — **7 passed**: login/consent and
+  cookie security attrs, independent alice/bob subjects, logout/tamper/expiry/
+  disabled user, auto-approve after login, `JAMBU_OAUTH_USERS` bootstrap,
+  key persistence across cache/restart simulation, rotation grace/pruning and
+  old-token rejection, auto-rotation by age, pinned-key refusal, CLI status/
+  rotate-key/user admin.
+- Existing `tests/test_mcp_oauth_server.py` (11) + `tests/test_mcp_2026.py` (39)
+  remain green (58 passed together with code-health check). Full backend suite
+  (excl. live e2e/real-LLM/search/socks): **3176 passed, 13 skipped, 0 failed**
+  (90.50 s).
+
+**Remaining limits.** Built-in accounts remain single-host (no self-signup,
+password-reset email, MFA or federation); multi-tenant deployments should
+still delegate to an external authorization server via `JAMBU_MCP_ISSUER`.
+SQLite stores private signing-key material on disk (rely on DB/file permissions
+and OS encryption; no HSM/KMS). Real-model `browser_task` pass@1 remains
+blocked by provider HTTP 402 insufficient balance.

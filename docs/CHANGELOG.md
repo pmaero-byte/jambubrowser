@@ -4,6 +4,31 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — multi-user OAuth login/sessions + persistent rotating signing keys (2026-12-16)
+
+- **Multi-user accounts & login (`backend/mcp_oauth_server.py`).** PBKDF2-HMAC-
+  SHA256 (120k iterations, constant-time verify, dummy hash for unknown/disabled
+  users) accounts in `oauth_users`; bootstrap from `JAMBU_OAUTH_USERS` or CLI
+  `user add/list/disable/enable/delete/set-password`. With any user present (or
+  `JAMBU_OAUTH_REQUIRE_LOGIN=1`) `/oauth/authorize` renders a login form
+  (`action=login`) before consent; HMAC-signed HttpOnly SameSite=Lax session
+  cookie (`jambu_oauth_session`, Path=/oauth, Secure on HTTPS, 8h default),
+  Tamper/expiry/disabled-user rejection, `/oauth/logout`; authenticated
+  username becomes the code/token `sub`. Legacy zero-user single-operator
+  behavior (env subject/local-user) preserved.
+- **Persistent signing keys + rotation.** RS256 keys stored in SQLite
+  `oauth_signing_keys` (survive restarts; pinned PEM override still supported).
+  `rotate_signing_key()` / CLI `rotate-key` retires previous key with JWKS grace
+  window (`JAMBU_OAUTH_KEY_GRACE_DAYS` default 7) so old tokens validate until
+  grace expiry, then key is pruned and old tokens rejected; optional lazy
+  rotation `JAMBU_OAUTH_KEY_ROTATE_DAYS`; `status` CLI prints keys/users/state.
+- **Tests + docs.** New `tests/test_mcp_oauth_multiuser.py` (7 tests: login/
+  consent/cookie attrs, second user subject, logout/tamper/expiry/disabled,
+  auto-approve after login, env bootstrap, key persistence across cache reset,
+  rotation/grace/pruning, auto-rotation, pinned-key refusal, CLI status/rotate/
+  user commands). Docs MCP_REMOTE/BENCHMARK_REPORT §22 updated. Full backend
+  suite: **3176 passed, 13 skipped, 0 failed**.
+
 ### Added — WebMCP page-declared tool fast path (2026-12-16)
 
 - **Browser adapter.** `PlaywrightPage.webmcp_tools/webmcp_call` read/execute

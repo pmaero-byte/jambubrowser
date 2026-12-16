@@ -51,6 +51,7 @@ from backend.mcp_oauth import (
 )
 from backend.mcp_oauth_server import authorize as oauth_authorize
 from backend.mcp_oauth_server import jwks as oauth_jwks
+from backend.mcp_oauth_server import logout as oauth_logout
 from backend.mcp_oauth_server import revoke as oauth_revoke
 from backend.mcp_oauth_server import token as oauth_token
 
@@ -267,6 +268,13 @@ def reset_session_manager() -> None:
         reset_oauth_store()
     except Exception:  # pragma: no cover
         log.debug("OAuth store reset failed", exc_info=True)
+    try:
+        from backend.mcp_oauth_server import _BOOTSTRAP_CACHE, _KEY_CACHE
+
+        _BOOTSTRAP_CACHE.clear()
+        _KEY_CACHE.clear()
+    except Exception:  # pragma: no cover
+        log.debug("OAuth cache clear failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +380,7 @@ def build_app() -> Starlette:
             Route("/oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
             Route("/oauth/token", oauth_token, methods=["POST"]),
             Route("/oauth/revoke", oauth_revoke, methods=["POST"]),
+            Route("/oauth/logout", oauth_logout, methods=["POST"]),
             Route("/oauth/jwks.json", oauth_jwks, methods=["GET"]),
             Mount("/mcp", app=mcp_asgi_app()),
         ],
@@ -422,6 +431,10 @@ def card_routes():
     @router.post("/oauth/revoke")
     async def _oauth_revoke(request: Request):
         return await oauth_revoke(request)
+
+    @router.post("/oauth/logout")
+    async def _oauth_logout(request: Request):
+        return await oauth_logout(request)
 
     @router.get("/oauth/jwks.json")
     async def _oauth_jwks(request: Request):

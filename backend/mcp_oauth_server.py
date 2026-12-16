@@ -1,32 +1,41 @@
-"""Built-in OAuth 2.1 authorization server for local/single-operator MCP.
+"""Built-in OAuth 2.1 authorization server for local/single-host MCP.
 
 This completes the OAuth surface advertised by ``/.well-known/oauth-authorization-server``
 and ``/.well-known/oauth-protected-resource``:
 
 * ``GET/POST /oauth/authorize`` — PKCE-required (S256) authorization-code flow
-  with an HTML consent form (POST ``decision=approve|deny``). Set
-  ``JAMBU_OAUTH_AUTO_APPROVE=1`` for explicit local automation.
+  with an HTML login/consent form (POST ``action=login`` then
+  ``decision=approve|deny``). Set ``JAMBU_OAUTH_AUTO_APPROVE=1`` for explicit
+  local automation (login still applies when user accounts exist).
 * ``POST /oauth/token`` — ``authorization_code`` (PKCE verifier, RFC 8707
   ``resource`` audience), ``refresh_token`` (rotation), ``client_credentials``.
 * ``POST /oauth/revoke`` — revokes access-token JTIs or refresh tokens.
-* ``GET /oauth/jwks.json`` — public signing key(s) for RS256 access tokens.
+* ``GET /oauth/jwks.json`` — public signing key(s), including rotated keys in
+  their grace window.
 
 Clients resolve from ``JAMBU_OAUTH_CLIENTS`` (JSON map of pre-registered
 clients) or Client ID Metadata Documents (HTTPS client_id URL, CIMD).
-Authorization codes, refresh tokens and revocation entries are stored in
+Authorization codes, refresh tokens, revocation entries and users are stored in
 SQLite (``JAMBU_OAUTH_DB`` / task DB / engine DB path) so they survive worker
-restarts. Access tokens are JWTs signed with RS256 (built-in ephemeral key, or
-``JAMBU_MCP_OAUTH_SIGNING_KEY`` PEM) or HS256 when ``JAMBU_MCP_OAUTH_SECRET``
-is configured; the resource-server validator accepts the same keys and two
-servers in one process validate them out of the box.
+restarts. Access tokens are JWTs signed with RS256 using a persistent key in
+SQLite (or a pinned ``JAMBU_MCP_OAUTH_SIGNING_KEY`` PEM) — or HS256 when
+``JAMBU_MCP_OAUTH_SECRET`` is configured; the resource-server validator accepts
+the same keys and two servers in one process validate them out of the box.
 
-This is a single-operator/local authorization server (default subject
-``local-user``, no multi-tenant login UI). Multi-user deployments should set
-``JAMBU_MCP_ISSUER`` to a full external authorization server; the MCP server
-then advertises that issuer's metadata.
+**Users/identity:** with no accounts configured the server keeps the legacy
+single-operator subject (``JAMBU_OAUTH_SUBJECT`` / ``local-user``). Creating
+any user (via ``JAMBU_OAUTH_USERS`` bootstrap JSON or the CLI) switches
+authorization to signed HttpOnly session-cookie login with PBKDF2-HMAC-SHA256
+password hashes; tokens carry the authenticated username as ``sub``.
+**Key rotation:** ``rotate_signing_key()`` / ``python -m
+backend.mcp_oauth_server rotate-key`` retires the current key with a grace
+window (default 7 days) while new tokens use the new key; optional lazy
+rotation via ``JAMBU_OAUTH_KEY_ROTATE_DAYS``. Multi-tenant deployments can
+still delegate to an external issuer via ``JAMBU_MCP_ISSUER``.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import hmac
@@ -37,6 +46,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -94,12 +104,41 @@ _SCHEMA = (
         expires_at REAL NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_signing_keys (
+        kid TEXT PRIMARY KEY,
+        private_pem TEXT NOT NULL,
+        public_jwk TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        retired_at REAL,
+        not_after REAL,
+        active INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_signing_keys_active
+    ON oauth_signing_keys(active) WHERE active = 1
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_users (
+        username TEXT PRIMARY KEY,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'user',
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL,
+        last_login REAL
+    )
+    """,
 )
 
 _MEM_CONN: Optional[sqlite3.Connection] = None
 _DB_LOCK = threading.RLock()
 _KEY_CACHE: dict[str, tuple[Any, str, list[dict[str, Any]]]] = {}
 _KEY_LOCK = threading.Lock()
+_BOOTSTRAP_CACHE: set[tuple[str, str]] = set()
+_PBKDF2_ITERATIONS = 120_000
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
+SESSION_COOKIE = "jambu_oauth_session"
 
 
 class OAuthServerError(Exception):
@@ -162,12 +201,16 @@ def _connect():
 
 
 def reset_oauth_store() -> None:
-    """Clear codes/refresh/revocation rows (tests and in-process resets)."""
+    """Clear codes/tokens/users/keys (tests and in-process resets)."""
     try:
         with _connect() as conn:
             conn.execute("DELETE FROM oauth_codes")
             conn.execute("DELETE FROM oauth_refresh_tokens")
             conn.execute("DELETE FROM oauth_revoked_tokens")
+            conn.execute("DELETE FROM oauth_signing_keys")
+            conn.execute("DELETE FROM oauth_users")
+        _BOOTSTRAP_CACHE.clear()
+        _KEY_CACHE.clear()
     except Exception:  # noqa: BLE001 - reset best-effort
         log.debug("OAuth store reset failed", exc_info=True)
 
@@ -203,13 +246,29 @@ def _pem_from_env(raw: str) -> bytes:
     return text.encode("utf-8")
 
 
-def _key_bundle() -> tuple[Any, str, list[dict[str, Any]]]:
+def _jwk_for_private_key(private_key) -> tuple[str, dict[str, Any]]:
     import jwt as pyjwt
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    public_key = private_key.public_key()
+    der = public_key.public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    kid = "jambu-" + hashlib.sha256(der).hexdigest()[:16]
+    jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(public_key))
+    jwk.update({"kid": kid, "alg": "RS256", "use": "sig"})
+    return kid, jwk
+
+
+def _env_signing_key_bundle() -> Optional[tuple[Any, str, list[dict[str, Any]]]]:
+    """Pinned PEM override via JAMBU_MCP_OAUTH_SIGNING_KEY (no rotation)."""
+    from cryptography.hazmat.primitives import serialization
 
     raw = (os.environ.get("JAMBU_MCP_OAUTH_SIGNING_KEY") or "").strip()
-    cache_key = raw or "__ephemeral__"
+    if not raw:
+        return None
+    cache_key = "env:" + raw
     cached = _KEY_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -217,30 +276,177 @@ def _key_bundle() -> tuple[Any, str, list[dict[str, Any]]]:
         cached = _KEY_CACHE.get(cache_key)
         if cached is not None:
             return cached
-        if raw:
-            private_key = serialization.load_pem_private_key(
-                _pem_from_env(raw), password=None,
-            )
-        else:
-            private_key = rsa.generate_private_key(
-                public_exponent=65537, key_size=2048,
-            )
-        public_key = private_key.public_key()
-        der = public_key.public_bytes(
-            encoding=serialization.Encoding.DER,
-            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        private_key = serialization.load_pem_private_key(
+            _pem_from_env(raw), password=None,
         )
-        kid = "jambu-" + hashlib.sha256(der).hexdigest()[:16]
-        jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(public_key))
-        jwk.update({"kid": kid, "alg": "RS256", "use": "sig"})
+        kid, jwk = _jwk_for_private_key(private_key)
         bundle = (private_key, kid, [jwk])
         _KEY_CACHE[cache_key] = bundle
         return bundle
 
 
+def _serialize_private_key(private_key) -> str:
+    from cryptography.hazmat.primitives import serialization
+
+    return private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode("ascii")
+
+
+def _deserialize_private_key(pem: str):
+    from cryptography.hazmat.primitives import serialization
+
+    return serialization.load_pem_private_key(pem.encode("ascii"), password=None)
+
+
+def _generate_signing_key_row(now: float) -> tuple[str, str, str]:
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    kid, jwk = _jwk_for_private_key(private_key)
+    return kid, _serialize_private_key(private_key), json.dumps(jwk, separators=(",", ":"))
+
+
+def _key_grace_seconds(grace_seconds: Optional[float] = None) -> float:
+    if grace_seconds is not None:
+        return max(0.0, float(grace_seconds))
+    env_seconds = (os.environ.get("JAMBU_OAUTH_KEY_GRACE_SECONDS") or "").strip()
+    if env_seconds:
+        try:
+            return max(0.0, float(env_seconds))
+        except ValueError:
+            pass
+    try:
+        days = float((os.environ.get("JAMBU_OAUTH_KEY_GRACE_DAYS") or "7").strip())
+    except ValueError:
+        days = 7.0
+    return max(0.0, days * 86400.0)
+
+
+def _prune_signing_keys(conn: sqlite3.Connection, now: float) -> None:
+    conn.execute(
+        "DELETE FROM oauth_signing_keys "
+        "WHERE active = 0 AND not_after IS NOT NULL AND not_after <= ?",
+        (now,),
+    )
+
+
+def _rotate_signing_key_locked(
+    conn: sqlite3.Connection, now: float, grace_seconds: float,
+) -> dict[str, Any]:
+    old_rows = conn.execute(
+        "SELECT kid FROM oauth_signing_keys WHERE active = 1"
+    ).fetchall()
+    old_kids = [str(r["kid"]) for r in old_rows]
+    if old_kids:
+        conn.execute(
+            "UPDATE oauth_signing_keys SET active = 0, retired_at = ?, "
+            "not_after = ? WHERE active = 1",
+            (now, now + grace_seconds),
+        )
+    new_kid, private_pem, public_jwk = _generate_signing_key_row(now)
+    conn.execute(
+        "INSERT INTO oauth_signing_keys "
+        "(kid, private_pem, public_jwk, created_at, retired_at, not_after, active) "
+        "VALUES (?, ?, ?, ?, NULL, NULL, 1)",
+        (new_kid, private_pem, public_jwk, now),
+    )
+    _prune_signing_keys(conn, now)
+    return {
+        "new_kid": new_kid,
+        "active_kid": new_kid,
+        "retired_kids": old_kids,
+        "grace_seconds": grace_seconds,
+    }
+
+
+def _maybe_auto_rotate_signing_keys(conn: sqlite3.Connection, now: float) -> None:
+    try:
+        days = float((os.environ.get("JAMBU_OAUTH_KEY_ROTATE_DAYS") or "0").strip())
+    except ValueError:
+        days = 0.0
+    if days <= 0:
+        return
+    row = conn.execute(
+        "SELECT created_at FROM oauth_signing_keys WHERE active = 1"
+    ).fetchone()
+    if row is not None and now - float(row["created_at"]) >= days * 86400.0:
+        _rotate_signing_key_locked(conn, now, _key_grace_seconds())
+
+
+def _ensure_active_signing_key(conn: sqlite3.Connection, now: float) -> sqlite3.Row:
+    _prune_signing_keys(conn, now)
+    _maybe_auto_rotate_signing_keys(conn, now)
+    row = conn.execute(
+        "SELECT kid, private_pem FROM oauth_signing_keys "
+        "WHERE active = 1 ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+    if row is not None:
+        return row
+    new_kid, private_pem, public_jwk = _generate_signing_key_row(now)
+    try:
+        conn.execute(
+            "INSERT INTO oauth_signing_keys "
+            "(kid, private_pem, public_jwk, created_at, retired_at, not_after, active) "
+            "VALUES (?, ?, ?, ?, NULL, NULL, 1)",
+            (new_kid, private_pem, public_jwk, now),
+        )
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        row = conn.execute(
+            "SELECT kid, private_pem FROM oauth_signing_keys "
+            "WHERE active = 1 ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return row
+        raise
+    return conn.execute(
+        "SELECT kid, private_pem FROM oauth_signing_keys WHERE kid = ?",
+        (new_kid,),
+    ).fetchone()
+
+
+def _active_rsa_signing_key() -> tuple[Any, str]:
+    env = _env_signing_key_bundle()
+    if env is not None:
+        return env[0], env[1]
+    with _KEY_LOCK:
+        with _connect() as conn:
+            row = _ensure_active_signing_key(conn, time.time())
+            return _deserialize_private_key(row["private_pem"]), str(row["kid"])
+
+
+def rotate_signing_key(grace_seconds: Optional[float] = None) -> dict[str, Any]:
+    """Retire the active RS256 key and issue a fresh one (grace keeps old kid)."""
+    if _env_signing_key_bundle() is not None:
+        raise OAuthServerError(
+            "invalid_request",
+            "JAMBU_MCP_OAUTH_SIGNING_KEY pins the key; unset it to rotate",
+        )
+    grace = _key_grace_seconds(grace_seconds)
+    with _KEY_LOCK:
+        with _connect() as conn:
+            return _rotate_signing_key_locked(conn, time.time(), grace)
+
+
 def builtin_jwks() -> list[dict[str, Any]]:
-    """Public JWK set for the built-in signing key (used by JWKS endpoint)."""
-    return _key_bundle()[2]
+    """Public JWK set: active key plus retired keys still inside grace."""
+    env = _env_signing_key_bundle()
+    if env is not None:
+        return env[2]
+    now = time.time()
+    with _KEY_LOCK:
+        with _connect() as conn:
+            _ensure_active_signing_key(conn, now)
+            rows = conn.execute(
+                "SELECT public_jwk FROM oauth_signing_keys "
+                "WHERE active = 1 OR (not_after IS NOT NULL AND not_after > ?) "
+                "ORDER BY active DESC, created_at DESC",
+                (now,),
+            ).fetchall()
+    return [json.loads(str(row["public_jwk"])) for row in rows]
 
 
 def _signing_algorithm() -> str:
@@ -256,6 +462,13 @@ def _int_env(name: str, default: int) -> int:
     try:
         value = int((os.environ.get(name) or "").strip())
         return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+def _float_env(name: str, default: float) -> float:
+    try:
+        return float((os.environ.get(name) or "").strip())
     except ValueError:
         return default
 
@@ -561,7 +774,7 @@ def _issue_access_token(
         secret = (os.environ.get("JAMBU_MCP_OAUTH_SECRET") or "").strip()
         token = mint_jwt_hs256(claims, secret)
     else:
-        private_key, kid, _jwks = _key_bundle()
+        private_key, kid = _active_rsa_signing_key()
         token = pyjwt.encode(
             claims, private_key, algorithm="RS256", headers={"kid": kid},
         )
@@ -610,11 +823,373 @@ def _issue_token_response(
 
 
 # ---------------------------------------------------------------------------
+# Users / password hashing / login sessions
+# ---------------------------------------------------------------------------
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PBKDF2_ITERATIONS,
+    )
+    return "pbkdf2_sha256${}${}${}".format(
+        _PBKDF2_ITERATIONS,
+        base64.urlsafe_b64encode(salt).decode("ascii").rstrip("="),
+        base64.urlsafe_b64encode(digest).decode("ascii").rstrip("="),
+    )
+
+
+def _verify_password(password: str, encoded: str) -> bool:
+    try:
+        scheme, iterations_s, salt_s, digest_s = encoded.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        iterations = int(iterations_s)
+        if iterations < 10_000 or iterations > 2_000_000:
+            return False
+        salt = base64.urlsafe_b64decode(salt_s + "=" * (-len(salt_s) % 4))
+        expected = base64.urlsafe_b64decode(digest_s + "=" * (-len(digest_s) % 4))
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, iterations,
+        )
+        return hmac.compare_digest(actual, expected)
+    except Exception:  # noqa: BLE001 - malformed stored hash
+        return False
+
+
+def _validate_new_password(password: str) -> None:
+    if not isinstance(password, str) or len(password) < 8:
+        raise ValueError("password must be at least 8 characters")
+    if len(password) > 512:
+        raise ValueError("password is too long")
+
+
+def _public_user(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "username": str(row["username"]),
+        "role": str(row["role"]),
+        "disabled": bool(row["disabled"]),
+        "created_at": float(row["created_at"]),
+        "last_login": float(row["last_login"]) if row["last_login"] is not None else None,
+    }
+
+
+def create_user(username: str, password: str, role: str = "user") -> dict[str, Any]:
+    """Create a local OAuth account (password stored as PBKDF2-HMAC-SHA256)."""
+    if not isinstance(username, str) or not _USERNAME_RE.match(username):
+        raise ValueError("username must be 1-64 chars: letters, digits, '_', '.', '@', '-'")
+    _validate_new_password(password)
+    clean_role = (role or "user").strip().lower()
+    if not re.match(r"^[a-z0-9_-]{1,24}$", clean_role):
+        raise ValueError("role must be a short slug")
+    now = time.time()
+    with _connect() as conn:
+        existing = conn.execute(
+            "SELECT username FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if existing is not None:
+            raise ValueError(f"user already exists: {username}")
+        conn.execute(
+            "INSERT INTO oauth_users (username, password_hash, role, disabled, created_at) "
+            "VALUES (?, ?, ?, 0, ?)",
+            (username, _hash_password(password), clean_role, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+    return _public_user(row)
+
+
+def set_user_password(username: str, password: str) -> bool:
+    _validate_new_password(password)
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE oauth_users SET password_hash = ? WHERE username = ?",
+            (_hash_password(password), username),
+        )
+        return cur.rowcount > 0
+
+
+def disable_user(username: str, disabled: bool = True) -> bool:
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE oauth_users SET disabled = ? WHERE username = ?",
+            (1 if disabled else 0, username),
+        )
+        return cur.rowcount > 0
+
+
+def delete_user(username: str) -> bool:
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM oauth_users WHERE username = ?", (username,))
+        return cur.rowcount > 0
+
+
+def list_users() -> list[dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM oauth_users ORDER BY username"
+        ).fetchall()
+    return [_public_user(r) for r in rows]
+
+
+def user_count() -> int:
+    with _connect() as conn:
+        row = conn.execute("SELECT COUNT(*) AS n FROM oauth_users").fetchone()
+    return int(row["n"]) if row else 0
+
+
+def get_user(username: str) -> Optional[dict[str, Any]]:
+    if not username:
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+    return _public_user(row) if row is not None else None
+
+
+def verify_user_password(username: str, password: str) -> Optional[dict[str, Any]]:
+    if not isinstance(username, str) or not isinstance(password, str):
+        return None
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if row is None or row["disabled"]:
+            # Perform a comparable hash even for unknown/disabled users.
+            _verify_password(password, _DUMMY_PASSWORD_HASH)
+            return None
+        if not _verify_password(password, str(row["password_hash"])):
+            return None
+        now = time.time()
+        conn.execute(
+            "UPDATE oauth_users SET last_login = ? WHERE username = ?",
+            (now, username),
+        )
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+    return _public_user(row)
+
+
+def sync_bootstrap_users() -> None:
+    """Create users from JAMBU_OAUTH_USERS JSON (existing users unchanged).
+
+    Format: ``{"alice": "password", "bob": {"password": "...", "role": "admin"}}``
+    """
+    raw = (os.environ.get("JAMBU_OAUTH_USERS") or "").strip()
+    if not raw:
+        return
+    cache_key = (_db_path(), raw)
+    if cache_key in _BOOTSTRAP_CACHE:
+        return
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        log.warning("JAMBU_OAUTH_USERS is not valid JSON")
+        _BOOTSTRAP_CACHE.add(cache_key)
+        return
+    if not isinstance(data, dict):
+        _BOOTSTRAP_CACHE.add(cache_key)
+        return
+    for username, entry in data.items():
+        if isinstance(entry, str):
+            password, role = entry, "user"
+        elif isinstance(entry, dict):
+            password = entry.get("password")
+            role = entry.get("role") or "user"
+        else:
+            continue
+        if not isinstance(password, str):
+            continue
+        try:
+            create_user(str(username), password, str(role))
+        except ValueError as exc:
+            message = str(exc)
+            if "already exists" not in message:
+                log.warning("bootstrap user %s skipped: %s", username, message)
+    _BOOTSTRAP_CACHE.add(cache_key)
+
+
+def login_required() -> bool:
+    sync_bootstrap_users()
+    if (os.environ.get("JAMBU_OAUTH_REQUIRE_LOGIN") or "").lower() in (
+        "1", "true", "yes", "on",
+    ):
+        return True
+    return user_count() > 0
+
+
+def _session_secret_bytes() -> bytes:
+    raw = (
+        (os.environ.get("JAMBU_OAUTH_SESSION_SECRET") or "").strip()
+        or (os.environ.get("JAMBU_MCP_STATE_KEY") or "").strip()
+        or (os.environ.get("JAMBU_MCP_OAUTH_SECRET") or "").strip()
+        or (os.environ.get("JAMBU_MCP_TOKEN") or "").strip()
+        or "jambubrowser-oauth-session-dev-key"
+    )
+    return hashlib.sha256(raw.encode("utf-8")).digest()
+
+
+def _session_ttl() -> int:
+    return _int_env("JAMBU_OAUTH_SESSION_TTL", 8 * 3600)
+
+
+def sign_session(username: str, *, now: Optional[float] = None) -> str:
+    now_val = time.time() if now is None else float(now)
+    payload = {
+        "sub": username,
+        "iat": int(now_val),
+        "exp": int(now_val) + _session_ttl(),
+    }
+    encoded = base64.urlsafe_b64encode(
+        json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        _session_secret_bytes(), encoded.encode("ascii"), hashlib.sha256,
+    ).hexdigest()
+    return f"{encoded}.{sig}"
+
+
+def verify_session(token: Optional[str], *, now: Optional[float] = None) -> Optional[dict[str, Any]]:
+    if not token or "." not in token:
+        return None
+    encoded, sig = token.rsplit(".", 1)
+    expected = hmac.new(
+        _session_secret_bytes(), encoded.encode("ascii"), hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        return None
+    try:
+        payload = json.loads(
+            base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+        )
+    except Exception:  # noqa: BLE001 - malformed cookie payload
+        return None
+    if not isinstance(payload, dict):
+        return None
+    now_val = time.time() if now is None else float(now)
+    try:
+        exp = int(payload.get("exp") or 0)
+    except (TypeError, ValueError):
+        return None
+    if exp <= now_val:
+        return None
+    user = get_user(str(payload.get("sub") or ""))
+    if user is None or user["disabled"]:
+        return None
+    return user
+
+
+def _session_user(request: Request) -> Optional[dict[str, Any]]:
+    return verify_session(request.cookies.get(SESSION_COOKIE))
+
+
+def _is_secure_request(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+    return request.url.scheme == "https" or proto == "https"
+
+
+def _set_session_cookie(response: Response, username: str, request: Request) -> None:
+    response.set_cookie(
+        SESSION_COOKIE, sign_session(username), max_age=_session_ttl(),
+        path="/oauth", httponly=True, samesite="lax",
+        secure=_is_secure_request(request),
+    )
+
+
+_DUMMY_PASSWORD_HASH = _hash_password("dummy-password-for-timing")
+
+
+# ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
+def _auth_hidden_fields(params: dict[str, str], *, challenge: str,
+                        scopes: list[str], resource: str) -> str:
+    hidden = {
+        "response_type": "code",
+        "client_id": params.get("client_id", ""),
+        "redirect_uri": params.get("redirect_uri", ""),
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "scope": " ".join(scopes),
+        "resource": resource,
+        "state": params.get("state", ""),
+    }
+    return "".join(
+        f'<input type="hidden" name="{html.escape(k)}" '
+        f'value="{html.escape(v)}">'
+        for k, v in hidden.items()
+    )
+
+
+_PAGE_STYLE = """
+body { font: 14px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }
+code { background: color-mix(in srgb, currentColor 10%, transparent); padding: 1px 4px; border-radius: 4px; }
+form { display: inline-block; margin-right: .75rem; }
+button { padding: .5rem 1rem; border-radius: 6px; cursor: pointer; }
+input[type=text], input[type=password] { width: 100%; padding: .5rem; margin: .25rem 0 1rem; box-sizing: border-box; }
+.error { color: #b00020; }
+.subject { opacity: .75; }
+"""
+
+
+def _login_page(
+    *, params: dict[str, str], client_name: str, challenge: str,
+    scopes: list[str], resource: str, error: str = "",
+) -> HTMLResponse:
+    fields = _auth_hidden_fields(
+        params, challenge=challenge, scopes=scopes, resource=resource,
+    )
+    err = (
+        f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
+    )
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Sign in · {html.escape(client_name)}</title>
+<style>{_PAGE_STYLE}</style></head><body>
+<h1>Sign in to authorize {html.escape(client_name)}</h1>
+{err}
+<form method="post" action="/oauth/authorize">
+{fields}
+<input type="hidden" name="action" value="login">
+<label for="oauth-username">Username</label>
+<input id="oauth-username" type="text" name="username" autocomplete="username" required>
+<label for="oauth-password">Password</label>
+<input id="oauth-password" type="password" name="password" autocomplete="current-password" required>
+<button type="submit">Sign in</button>
+</form>
+</body></html>"""
+    return HTMLResponse(
+        page, status_code=401 if error else 200,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _consent_page(
+    *, client_name: str, scopes: list[str], subject: str, fields: str,
+) -> HTMLResponse:
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Authorize {html.escape(client_name)}</title>
+<style>{_PAGE_STYLE}</style></head><body>
+<h1>Authorize {html.escape(client_name)}</h1>
+<p class="subject">Signed in as <strong>{html.escape(subject)}</strong></p>
+<p><code>{html.escape(client_name)}</code> requests MCP access with scopes
+<code>{html.escape(" ".join(scopes))}</code>.</p>
+<form method="post" action="/oauth/authorize">{fields}
+<input type="hidden" name="decision" value="approve">
+<button type="submit">Approve</button></form>
+<form method="post" action="/oauth/authorize">{fields}
+<input type="hidden" name="decision" value="deny">
+<button type="submit">Deny</button></form>
+</body></html>"""
+    return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
 async def authorize(request: Request) -> Response:
-    """Authorization endpoint: GET renders consent; POST approves/denies."""
+    """Authorization endpoint: login (when users exist), then consent."""
     try:
         params = await _request_params(request)
     except OAuthServerError as exc:
@@ -625,6 +1200,7 @@ async def authorize(request: Request) -> Response:
     redirect_uri = params.get("redirect_uri", "").strip()
     state = params.get("state", "")
     decision = params.get("decision", "").strip().lower()
+    action = params.get("action", "").strip().lower()
 
     try:
         client = await resolve_client(client_id) if client_id else None
@@ -671,54 +1247,62 @@ async def authorize(request: Request) -> Response:
     except OAuthServerError as exc:
         return _error_redirect(exc.error, exc.description)
 
+    client_name = str(client.get("client_name") or client_id)
+    subject = ""
+    logged_in_now = False
+    if login_required():
+        user = _session_user(request)
+        if request.method == "POST" and action == "login":
+            candidate = verify_user_password(
+                params.get("username", "").strip(),
+                params.get("password", ""),
+            )
+            if candidate is None:
+                return _login_page(
+                    params=params, client_name=client_name, challenge=challenge,
+                    scopes=scopes, resource=resource,
+                    error="Invalid username or password",
+                )
+            user = candidate
+            logged_in_now = True
+        if user is None:
+            return _login_page(
+                params=params, client_name=client_name, challenge=challenge,
+                scopes=scopes, resource=resource,
+                error=(
+                    "Sign in to continue"
+                    if request.method == "POST" and decision else ""
+                ),
+            )
+        subject = str(user["username"])
+    else:
+        subject = (os.environ.get("JAMBU_OAUTH_SUBJECT") or "local-user").strip()
+
     if decision == "deny" or (
-        request.method == "POST" and decision in ("", "deny", "cancel")
+        request.method == "POST" and action != "login"
+        and decision in ("", "deny", "cancel")
     ):
-        return _error_redirect("access_denied", "user denied the request")
+        resp = _error_redirect("access_denied", "user denied the request")
+        if logged_in_now:
+            _set_session_cookie(resp, subject, request)
+        return resp
 
     auto_approve = (os.environ.get("JAMBU_OAUTH_AUTO_APPROVE") or "").lower()
     approved = decision == "approve" or auto_approve in ("1", "true", "yes")
     if not approved:
-        hidden = {
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "scope": " ".join(scopes),
-            "resource": resource,
-            "state": state,
-        }
-        fields = "".join(
-            f'<input type="hidden" name="{html.escape(k)}" '
-            f'value="{html.escape(v)}">'
-            for k, v in hidden.items()
+        fields = _auth_hidden_fields(
+            params, challenge=challenge, scopes=scopes, resource=resource,
         )
-        client_name = html.escape(client.get("client_name") or client_id)
-        page = f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<title>Authorize {client_name}</title>
-<style>
-body {{ font: 14px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }}
-code {{ background: color-mix(in srgb, currentColor 10%, transparent); padding: 1px 4px; border-radius: 4px; }}
-form {{ display: inline-block; margin-right: .75rem; }}
-button {{ padding: .5rem 1rem; border-radius: 6px; cursor: pointer; }}
-</style></head><body>
-<h1>Authorize {client_name}</h1>
-<p><code>{html.escape(client_name)}</code> requests MCP access with scopes
-<code>{html.escape(" ".join(scopes))}</code>.</p>
-<form method="post" action="/oauth/authorize">{fields}
-<input type="hidden" name="decision" value="approve">
-<button type="submit">Approve</button></form>
-<form method="post" action="/oauth/authorize">{fields}
-<input type="hidden" name="decision" value="deny">
-<button type="submit">Deny</button></form>
-</body></html>"""
-        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+        resp: Response = _consent_page(
+            client_name=client_name, scopes=scopes, subject=subject,
+            fields=fields,
+        )
+        if logged_in_now:
+            _set_session_cookie(resp, subject, request)
+        return resp
 
     code = secrets.token_urlsafe(32)
     now = time.time()
-    subject = (os.environ.get("JAMBU_OAUTH_SUBJECT") or "local-user").strip()
     with _connect() as conn:
         conn.execute(
             "INSERT INTO oauth_codes "
@@ -733,7 +1317,10 @@ button {{ padding: .5rem 1rem; border-radius: 6px; cursor: pointer; }}
     query = {"code": code, "iss": issuer}
     if state:
         query["state"] = state
-    return _redirect(redirect_uri, query)
+    resp = _redirect(redirect_uri, query)
+    if logged_in_now:
+        _set_session_cookie(resp, subject, request)
+    return resp
 
 
 async def token(request: Request) -> Response:
@@ -940,3 +1527,120 @@ async def jwks(_request: Request) -> Response:
         {"keys": builtin_jwks()},
         headers={"Cache-Control": "public, max-age=300"},
     )
+
+
+async def logout(request: Request) -> Response:
+    """Clear the OAuth session cookie (POST /oauth/logout)."""
+    response = Response(status_code=200, headers={"Cache-Control": "no-store"})
+    response.delete_cookie(SESSION_COOKIE, path="/oauth")
+    return response
+
+
+def auth_server_status() -> dict[str, Any]:
+    env_pinned = _env_signing_key_bundle() is not None
+    jwks_keys = builtin_jwks()
+    return {
+        "db_path": _db_path(),
+        "signing_algorithm": _signing_algorithm(),
+        "signing_key_pinned_by_env": env_pinned,
+        "jwks_kids": [str(k.get("kid")) for k in jwks_keys],
+        "users": list_users(),
+        "user_count": user_count(),
+        "login_required": login_required(),
+        "auto_approve": (os.environ.get("JAMBU_OAUTH_AUTO_APPROVE") or "").strip(),
+        "key_rotate_days": _float_env("JAMBU_OAUTH_KEY_ROTATE_DAYS", 0.0),
+        "key_grace_seconds": _key_grace_seconds(),
+        "issuer_configured": bool(
+            (os.environ.get("JAMBU_MCP_ISSUER")
+             or os.environ.get("JAMBU_MCP_AUTH_SERVER") or "").strip()
+        ),
+    }
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.mcp_oauth_server",
+        description="Built-in OAuth 2.1 authorization server admin CLI",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("status", help="print key/user/client status JSON")
+    rot = sub.add_parser("rotate-key", help="rotate the RS256 signing key")
+    rot.add_argument("--grace-seconds", type=float, default=None)
+
+    user_p = sub.add_parser("user", help="manage local OAuth users")
+    user_sub = user_p.add_subparsers(dest="user_cmd")
+    add_p = user_sub.add_parser("add", help="create a user")
+    add_p.add_argument("--username", required=True)
+    add_p.add_argument("--password", default="")
+    add_p.add_argument("--password-env", default="")
+    add_p.add_argument("--role", default="user")
+    for name in ("disable", "enable", "delete"):
+        p = user_sub.add_parser(name)
+        p.add_argument("--username", required=True)
+    pass_p = user_sub.add_parser("set-password")
+    pass_p.add_argument("--username", required=True)
+    pass_p.add_argument("--password", default="")
+    pass_p.add_argument("--password-env", default="")
+    user_sub.add_parser("list", help="list users without password hashes")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.cmd == "status":
+        print(json.dumps(auth_server_status(), indent=2, sort_keys=True))
+        return 0
+    if args.cmd == "rotate-key":
+        try:
+            result = rotate_signing_key(grace_seconds=args.grace_seconds)
+        except OAuthServerError as exc:
+            print(f"rotate-key failed: {exc.description}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    if args.cmd == "user":
+        try:
+            if args.user_cmd == "add":
+                password = args.password
+                if not password:
+                    var = args.password_env or "JAMBU_OAUTH_NEW_PASSWORD"
+                    password = os.environ.get(var, "")
+                if not password:
+                    import getpass
+                    password = getpass.getpass("Password: ")
+                print(json.dumps(
+                    create_user(args.username, password, role=args.role),
+                    indent=2, sort_keys=True,
+                ))
+                return 0
+            if args.user_cmd in ("disable", "enable"):
+                changed = disable_user(args.username, args.user_cmd == "disable")
+                print(json.dumps({"username": args.username,
+                                  "changed": changed}))
+                return 0
+            if args.user_cmd == "delete":
+                changed = delete_user(args.username)
+                print(json.dumps({"username": args.username,
+                                  "deleted": changed}))
+                return 0
+            if args.user_cmd == "set-password":
+                password = args.password
+                if not password:
+                    var = args.password_env or "JAMBU_OAUTH_NEW_PASSWORD"
+                    password = os.environ.get(var, "")
+                if not password:
+                    import getpass
+                    password = getpass.getpass("New password: ")
+                changed = set_user_password(args.username, password)
+                print(json.dumps({"username": args.username,
+                                  "changed": changed}))
+                return 0
+            if args.user_cmd == "list":
+                print(json.dumps(list_users(), indent=2, sort_keys=True))
+                return 0
+        except ValueError as exc:
+            print(f"user command failed: {exc}", file=sys.stderr)
+            return 2
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
