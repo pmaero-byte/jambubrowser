@@ -155,7 +155,7 @@ jobs:
         run: npx tsc --noEmit
 
   kernel-isolation-linux:
-    name: Linux netns egress isolation + OAuth federation (live)
+    name: Linux netns egress isolation + OAuth/TOTP (live)
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -187,4 +187,4 @@ jobs:
           JAMBU_LLM_PROVIDER: mock
         run: |
           python -m pytest tests/test_egress_isolation.py -v --tb=short
-          python -m pytest tests/test_mcp_oauth_oidc.py tests/test_mcp_oauth_multiuser.py -v --tb=short
+          python -m pytest tests/test_mcp_oauth_oidc.py tests/test_mcp_oauth_multiuser.py tests/test_mcp_oauth_totp.py tests/test_mcp_oauth_recovery_throttle.py -v --tb=short
