@@ -4,6 +4,27 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — local `browser_task` task-success benchmark + accessible names (2026-12-16)
+
+- **Hermetic benchmark harness.** `backend/bench/browser_tasks.py` and
+  `scripts/bench_browser_task.py` run 10 core tasks, 2 safety controls and
+  2 capability probes against a loopback fixture app through `browser_task`
+  and real headless Chromium, grading answers and server-side state. Scripted
+  observation-driven oracle result: **10/10 core pass@1**, 2/2 safety,
+  1/2 probes, p50/p95 128/179 ms; reproducible artifact schema
+  (`--json`). Real provider attempt (`MiniMax-M3`) returned HTTP 402
+  insufficient balance, so **no model score is claimed**; record in
+  `docs/BENCHMARK_REPORT_2026.md` §10.
+- **Accessible-name fix in browser snapshots (G01).** `SNAPSHOT_JS` and
+  `DESCRIBE_REF_JS` share an `accName` priority: ARIA label → associated
+  `<label>`/`label[for]` → placeholder → title → value fallback; checkboxes/
+  radios no longer report default `"on"` as their name, and secret fields
+  stay label-only. Fixes checkbox and label-only form tasks; live identity
+  validation shares the same helper.
+- **Benchmark tests.** `tests/test_browser_task_bench.py` (12 tests: fixture
+  server/state, task registry/verifiers, prompt parsing, scripted provider,
+  summary metrics, live Chromium scripted subset with skip when unavailable).
+
 ### Added — deterministic web-extract modes and safety precision (2026-12-16)
 
 - **Opt-in `main_only` article mode.** `backend/modules/main_content.py`

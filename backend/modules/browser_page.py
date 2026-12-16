@@ -1770,9 +1770,55 @@ class PlaywrightPage:
 # frames, and walks *into* open shadow roots — a custom element's buttons are
 # otherwise invisible to the agent, and Playwright's CSS engine dispatches to
 # them fine (it pierces open shadow DOM), so cataloging them is enough.
-SNAPSHOT_JS = """
+_ACCNAME_JS = r"""
+  // Accessible-name priority for the element catalog. Visible text is the
+  // name for links/buttons; form controls use ARIA label, associated <label>,
+  // placeholder, title, then value-based fallbacks. Checkboxes/radios must not
+  // borrow their default "on" value as a name, and secret fields only ever use
+  // a label source.
+  const accName = (el, type, secret) => {
+    const clean = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, 120);
+    const get = (a) => (el.getAttribute ? clean(el.getAttribute(a)) : '');
+    const aria = get('aria-label');
+    const placeholder = get('placeholder');
+    const title = get('title');
+    let labelText = '';
+    try {
+      if (el.labels && el.labels.length) {
+        labelText = clean(Array.from(el.labels).map((l) => l.innerText || l.textContent || '').join(' '));
+      }
+    } catch (e) {}
+    if (!labelText && el.id) {
+      try {
+        const id = (window.CSS && CSS.escape) ? CSS.escape(el.id) : String(el.id).replace(/["\\]/g, '\\$&');
+        const lab = document.querySelector('label[for="' + id + '"]');
+        if (lab) labelText = clean(lab.innerText || lab.textContent || '');
+      } catch (e) {}
+    }
+    const tag = (el.tagName || '').toUpperCase();
+    const inner = clean(el.innerText);
+    const value = clean(typeof el.value === 'string' ? el.value : '');
+    if (secret) return clean(aria || labelText || placeholder || title);
+    if (tag === 'INPUT') {
+      if (type === 'submit' || type === 'button' || type === 'reset') {
+        return clean(inner || value || aria || labelText || placeholder || title);
+      }
+      if (type === 'checkbox' || type === 'radio') {
+        return clean(aria || labelText || title || placeholder);
+      }
+      if (type === 'image') return clean(aria || title || el.alt || '');
+      return clean(aria || labelText || placeholder || title || value);
+    }
+    if (tag === 'TEXTAREA' || tag === 'SELECT') {
+      return clean(aria || labelText || placeholder || title || value);
+    }
+    return clean(inner || value || aria || labelText || placeholder || title);
+  };
+"""
+
+SNAPSHOT_JS = ("""
 ([start]) => {
-  const out = {url: location.href, title: document.title, elements: [], text: ""};
+  const out = {url: location.href, title: document.title, elements: [], text: ""};""" + _ACCNAME_JS + r"""
   const TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
   const ROLES = new Set(['button', 'link', 'checkbox', 'tab', 'textbox', 'combobox']);
   let i = start || 0;
@@ -1801,11 +1847,7 @@ SNAPSHOT_JS = """
     const secret = type === 'password'
       || autocomplete.indexOf('one-time-code') !== -1
       || autocomplete.indexOf('cc-') === 0;
-    const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder')
-                   || el.getAttribute('title') || '').trim().slice(0, 120);
-    const name = secret
-      ? label
-      : (el.innerText || el.value || label || '').trim().slice(0, 120);
+    const name = accName(el, type, secret);
     const rect = el.getBoundingClientRect();
     const style = window.getComputedStyle(el);
     const visible = rect.width > 0 && rect.height > 0
@@ -1838,10 +1880,10 @@ SNAPSHOT_JS = """
   out.text = (document.body ? document.body.innerText : '').slice(0, %d);
   return out;
 }
-""" % (MAX_ELEMENTS, MAX_TEXT_CHARS)
+""") % (MAX_ELEMENTS, MAX_TEXT_CHARS)
 
 DESCRIBE_REF_JS = """
-(ref) => {
+(ref) => {""" + _ACCNAME_JS + r"""
   const find = (root) => {
     let hit = null;
     try { hit = root.querySelector('[data-jambu-ref="' + ref + '"]'); } catch (e) { return null; }
@@ -1863,11 +1905,7 @@ DESCRIBE_REF_JS = """
   const secret = type === 'password'
     || autocomplete.indexOf('one-time-code') !== -1
     || autocomplete.indexOf('cc-') === 0;
-  const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder')
-                 || el.getAttribute('title') || '').trim().slice(0, 120);
-  const name = secret
-    ? label
-    : (el.innerText || el.value || label || '').trim().slice(0, 120);
+  const name = accName(el, type, secret);
   return {tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '', name};
 }
 """
