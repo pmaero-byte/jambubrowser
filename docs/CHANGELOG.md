@@ -4,6 +4,43 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — upstream OIDC federation, Linux netns live tests/CI lane and key-lock fix (2026-12-16)
+
+- **Upstream OIDC federation (`backend/mcp_oauth_server.py`, `backend/mcp_http.py`).**
+  `JAMBU_OAUTH_OIDC_ISSUER` + `JAMBU_OAUTH_OIDC_CLIENT_ID` delegate login to an
+  external OIDC provider: `/oauth/authorize` shows "Sign in with SSO"
+  (`GET /oauth/oidc/start`), which discovers metadata (cached 5 min; endpoint
+  overrides supported), stores a hashed single-use state + PKCE verifier +
+  nonce + pending params in SQLite `oauth_oidc_states`, and redirects with
+  upstream PKCE `S256` + nonce. `GET /oauth/oidc/callback` checks state
+  validity/one-time use, exchanges the code (`client_secret_post` default or
+  `client_secret_basic`), validates ID token signature against provider JWKS
+  (RS/PS/ES/EdDSA), `iss`, `aud`, `exp`/`iat`, `sub`, nonce, plus optional
+  `JAMBU_OAUTH_OIDC_ALLOWED_DOMAINS`. Accounts are linked uniquely by
+  `(oidc_issuer, oidc_subject)`; existing username collisions get a suffix (no
+  takeover), disabled users return `access_denied`, and federated rows store
+  `password_hash=external_oidc` so local password login fails. Callback sets
+  the signed session cookie and resumes consent; federated username becomes
+  token `sub`. IdP/token errors redirect with original client `state`; state
+  is consumed before exchange. OIDC URLs require HTTPS except loopback.
+  `auth_server_status()` includes non-secret OIDC status.
+- **Persistent-key lock fix.** Token flows call `prepare_signing_key()` before
+  write transactions; `_active_rsa_signing_key()` reads active keys without
+  writing (per-path active-kid cache invalidates on rotation);
+  `_prune_signing_keys()` writes only when an expired key exists. Fixes
+  SQLite `database is locked` when exchanging authorization codes with a
+  file-backed DB.
+- **Linux netns live tests + CI lane.** `tests/test_egress_isolation.py` adds
+  live `unshare --net` tests (external connect denied, loopback works with `lo`
+  up and fails in `--no-loopback`), and `.github/workflows/test.yml` adds a
+  `kernel-isolation-linux` job (ubuntu-22.04, iproute2, userns sysctl
+  workaround) that runs egress + OAuth/OIDC tests.
+- **Tests + docs.** New `tests/test_mcp_oauth_oidc.py` (5 tests using a local
+  mock OIDC provider with RSA JWKS and PKCE-verifying token endpoint); full
+  backend suite **3181 passed, 15 skipped, 0 failed**; docs updated in
+  `docs/MCP_REMOTE.md`, `docs/EGRESS.md`, `README.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §23.
+
 ### Added — multi-user OAuth login/sessions + persistent rotating signing keys (2026-12-16)
 
 - **Multi-user accounts & login (`backend/mcp_oauth_server.py`).** PBKDF2-HMAC-

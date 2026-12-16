@@ -52,6 +52,8 @@ from backend.mcp_oauth import (
 from backend.mcp_oauth_server import authorize as oauth_authorize
 from backend.mcp_oauth_server import jwks as oauth_jwks
 from backend.mcp_oauth_server import logout as oauth_logout
+from backend.mcp_oauth_server import oidc_callback as oauth_oidc_callback
+from backend.mcp_oauth_server import oidc_start as oauth_oidc_start
 from backend.mcp_oauth_server import revoke as oauth_revoke
 from backend.mcp_oauth_server import token as oauth_token
 
@@ -269,10 +271,17 @@ def reset_session_manager() -> None:
     except Exception:  # pragma: no cover
         log.debug("OAuth store reset failed", exc_info=True)
     try:
-        from backend.mcp_oauth_server import _BOOTSTRAP_CACHE, _KEY_CACHE
+        from backend.mcp_oauth_server import (
+            _BOOTSTRAP_CACHE,
+            _DB_ACTIVE_CACHE,
+            _KEY_CACHE,
+            _OIDC_CACHE,
+        )
 
         _BOOTSTRAP_CACHE.clear()
         _KEY_CACHE.clear()
+        _DB_ACTIVE_CACHE.clear()
+        _OIDC_CACHE.clear()
     except Exception:  # pragma: no cover
         log.debug("OAuth cache clear failed", exc_info=True)
 
@@ -378,6 +387,8 @@ def build_app() -> Starlette:
             Route("/.well-known/oauth-authorization-server", oauth_authorization_server),
             Route("/.well-known/openid-configuration", oauth_authorization_server),
             Route("/oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
+            Route("/oauth/oidc/start", oauth_oidc_start, methods=["GET"]),
+            Route("/oauth/oidc/callback", oauth_oidc_callback, methods=["GET"]),
             Route("/oauth/token", oauth_token, methods=["POST"]),
             Route("/oauth/revoke", oauth_revoke, methods=["POST"]),
             Route("/oauth/logout", oauth_logout, methods=["POST"]),
@@ -439,6 +450,14 @@ def card_routes():
     @router.get("/oauth/jwks.json")
     async def _oauth_jwks(request: Request):
         return await oauth_jwks(request)
+
+    @router.get("/oauth/oidc/start")
+    async def _oauth_oidc_start(request: Request):
+        return await oauth_oidc_start(request)
+
+    @router.get("/oauth/oidc/callback")
+    async def _oauth_oidc_callback(request: Request):
+        return await oauth_oidc_callback(request)
 
     return router
 

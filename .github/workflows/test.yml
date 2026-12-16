@@ -153,3 +153,38 @@ jobs:
       - name: tsc
         working-directory: browser-app
         run: npx tsc --noEmit
+
+  kernel-isolation-linux:
+    name: Linux netns egress isolation + OAuth federation (live)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Enable unprivileged user namespaces for runner hardening
+        run: |
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Run live Linux kernel isolation + OAuth federation tests
+        env:
+          JAMBU_DB_PATH: ":memory:"
+          JAMBU_VAULT_KEY: "test-key-do-not-use-in-production-32bytes!"
+          JAMBU_LLM_PROVIDER: mock
+        run: |
+          python -m pytest tests/test_egress_isolation.py -v --tb=short
+          python -m pytest tests/test_mcp_oauth_oidc.py tests/test_mcp_oauth_multiuser.py -v --tb=short

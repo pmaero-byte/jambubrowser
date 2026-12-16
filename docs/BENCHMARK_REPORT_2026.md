@@ -1119,9 +1119,85 @@ was pinned. Both gaps are now closed:
   (excl. live e2e/real-LLM/search/socks): **3176 passed, 13 skipped, 0 failed**
   (90.50 s).
 
-**Remaining limits.** Built-in accounts remain single-host (no self-signup,
-password-reset email, MFA or federation); multi-tenant deployments should
-still delegate to an external authorization server via `JAMBU_MCP_ISSUER`.
-SQLite stores private signing-key material on disk (rely on DB/file permissions
-and OS encryption; no HSM/KMS). Real-model `browser_task` pass@1 remains
-blocked by provider HTTP 402 insufficient balance.
+**Remaining limits (addressed in §23).** Built-in local accounts have no
+self-signup, password-reset email or MFA; federation is now available via
+upstream OIDC (§23). Multi-tenant deployments can still delegate wholly to an
+external issuer via `JAMBU_MCP_ISSUER`. SQLite stores private signing-key
+material on disk (no HSM/KMS). Linux netns gets live tests + a CI lane in §23;
+real-model `browser_task` pass@1 remains blocked by provider HTTP 402.
+
+---
+
+## 23. Upstream OIDC federation + Linux netns live test lane (16 December 2026)
+
+**What was added.**
+
+- **Upstream OIDC federation in the built-in AS (`backend/mcp_oauth_server.py`,
+  `backend/mcp_http.py`).** Setting `JAMBU_OAUTH_OIDC_ISSUER` and
+  `JAMBU_OAUTH_OIDC_CLIENT_ID` makes `/oauth/authorize` offer "Sign in with SSO"
+  (`GET /oauth/oidc/start`). Start discovers the provider configuration
+  (`/.well-known/openid-configuration`, cached 5 minutes; optional explicit
+  `AUTHORIZATION_ENDPOINT`/`TOKEN_ENDPOINT`/`JWKS_URI` overrides), stores a
+  hashed single-use state + PKCE verifier + nonce + pending authorize params
+  in SQLite `oauth_oidc_states` (default TTL 600 s), and redirects to the IdP
+  with upstream PKCE `S256` and `nonce`. `GET /oauth/oidc/callback` enforces
+  state validity/one-time use, exchanges the code with `client_secret_post`
+  (default) or `client_secret_basic`, and validates the ID token signature
+  against the provider JWKS (RS/PS/ES/EdDSA, `kid` selection), `iss`, `aud`,
+  `exp`/`iat`, `sub` and nonce. Optional `email` domain allowlist
+  (`JAMBU_OAUTH_OIDC_ALLOWED_DOMAINS`). Valid logins are provisioned/linked in
+  `oauth_users` by unique `(oidc_issuer, oidc_subject)`; existing username
+  collisions receive a deterministic suffix so federated login can never take
+  over a local account, disabled linked users return `access_denied`, and
+  federated rows store `password_hash=external_oidc` (password login cannot
+  match them). Callback sets the existing signed HttpOnly session cookie and
+  resumes `/oauth/authorize` consent, so federated usernames become the token
+  `sub`. IdP/token failures redirect back to the client with its original
+  `state` where possible. State is marked used before token exchange (replay
+  rejected). All OIDC URLs require HTTPS except loopback hosts for local
+  testing.
+- **Signing-key lock avoidance.** `token()` now calls `prepare_signing_key()`
+  before entering per-grant write transactions, and `_active_rsa_signing_key()`
+  uses a read-only DB lookup + per-path active-kid cache (reloading when a key
+  rotates). `_prune_signing_keys()` only issues `DELETE` when an expired key
+  exists. This fixes a real `database is locked` clash discovered by the OIDC
+  test: `_exchange_authorization_code()` holds a write transaction while a
+  second connection previously tried to prune/ensure the signing key.
+- **Linux netns live tests + CI lane.** Added
+  `test_linux_netns_kernel_blocks_external_keeps_loopback` and
+  `test_linux_netns_strict_mode_denies_loopback` to `tests/test_egress_isolation.py`
+  (spawn `unshare --net`, assert external `connect()` fails, loopback works with
+  `lo` up and fails in strict mode). Added a `kernel-isolation-linux` job to
+  `.github/workflows/test.yml` on `ubuntu-22.04` installing `iproute2`, applying
+  the unprivileged-userns sysctl workaround, and running the isolation tests
+  plus OIDC/multiuser OAuth tests. On this macOS host the two Linux tests are
+  skipped; the GitHub Actions job has not been executed from this host.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_oidc.py` — **5 passed** against an in-process mock
+  OIDC provider (real RSA key/JWKS, discovery, PKCE-verifying token endpoint):
+  full SSO login → provisioning → consent → access token `sub` + MCP
+  `tools/list`, SSO-only login page, idempotent relinking, local-password
+  rejection for federated users, nonce mismatch/no session, state replay +
+  expired state + unknown state, upstream error redirect with original state,
+  upstream token failure 502, domain allowlist denial, disabled federated
+  user, `client_secret_basic`, discovery issuer mismatch / HTTPS URL policy,
+  CLI `status` redaction and engine route mounting.
+- OIDC + multiuser + legacy OAuth + MCP 2026 + egress targeted run:
+  **70 passed, 2 skipped** (the 2 skipped are the Linux-only netns live
+  tests on macOS). Full OAuth/MCP subset alone: 66 passed.
+- `tests/test_egress_isolation.py`: **8 passed, 2 skipped** on macOS (the two
+  new Linux netns tests skip without Linux).
+- Full backend suite (excluding live e2e/real-LLM/search/socks):
+  **3181 passed, 15 skipped, 0 failed** (98.93 s).
+- Ruff clean on all modified/new backend, HTTP and test files.
+
+**Remaining limits.** Local built-in accounts still have no self-signup UI,
+password-reset email or MFA (upstream IdP handles those when OIDC is enabled);
+ID token `email_verified` is not enforced (only optional domain allowlist);
+provider tokens are not introspected/revoked upstream; federated accounts rely
+on the IdP's `(iss, sub)` stability. SQLite still stores signing private keys
+on disk (no HSM/KMS). Linux netns live tests are added and wired to CI but were
+not executed on a Linux host during this session. Real-model `browser_task`
+pass@1 remains blocked by provider HTTP 402 insufficient balance.

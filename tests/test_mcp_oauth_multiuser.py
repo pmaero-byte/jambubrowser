@@ -309,6 +309,7 @@ class TestSigningKeyPersistenceRotation:
 
             # Simulate restart: drop in-memory caches; key is reloaded from DB.
             server._KEY_CACHE.clear()
+            server._DB_ACTIVE_CACHE.clear()
             jwks_restart = client.get("/oauth/jwks.json").json()["keys"]
             assert [k["kid"] for k in jwks_restart] == [kid1]
             token2, hkid2 = token()

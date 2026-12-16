@@ -174,14 +174,20 @@ python -m backend.core.egress_isolation run -- \
 `GET /egress` now includes an `isolation` block (mode, platform, mechanism,
 available, active, loopback_allowed, detail).
 
-**Verification and limits.** `tests/test_egress_isolation.py` (8 tests) covers
+**Verification and limits.** `tests/test_egress_isolation.py` (10 tests) covers
 profile/command construction for both mechanisms, platform fail-closed errors,
 startup-wrapper refusal/acceptance, Linux netns inode detection, CLI status,
 and a live macOS test proving loopback works while external `connect()` is
-denied by the kernel. The Linux `unshare --net` path is command-shape tested
-here but not live-executed on this macOS host; it needs `unshare` (and `ip` to
-bring loopback up) on the Linux target. `sandbox-exec` is the platform tool
-present on macOS. Default `off` keeps existing behavior unchanged.
+denied by the kernel. It also defines two live Linux tests
+(`test_linux_netns_kernel_blocks_external_keeps_loopback` and
+`test_linux_netns_strict_mode_denies_loopback`) that run `unshare --net` with
+`lo` up / no loopback and assert external `connect()` fails. On this macOS host
+those two are skipped (local run: 8 passed, 2 skipped); a dedicated
+`kernel-isolation-linux` GitHub Actions job (`ubuntu-22.04`, `iproute2`,
+unprivileged-userns sysctl workaround) runs them live alongside the OIDC
+federation tests, but that CI job has not been observed from this macOS host.
+`sandbox-exec` is the platform tool present on macOS. Default `off` keeps
+existing behavior unchanged.
 
 ---
 

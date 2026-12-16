@@ -27,7 +27,9 @@ Two protocol eras are served on the same endpoint:
 | `GET /.well-known/oauth-protected-resource/mcp` | public | RFC 9728 path-insertion variant |
 | `GET /.well-known/oauth-authorization-server` | public | RFC 8414 Authorization Server Metadata |
 | `GET /.well-known/openid-configuration` | public | OIDC Discovery alias of the above |
-| `GET/POST /oauth/authorize` | public (PKCE/consent) | Built-in OAuth 2.1 authorization endpoint (consent page; POST `decision=approve\|deny`) |
+| `GET/POST /oauth/authorize` | public (PKCE/consent) | Built-in OAuth 2.1 authorization endpoint (login/consent page; POST `action=login`, `decision=approve\|deny`) |
+| `GET /oauth/oidc/start` | public (PKCE/consent) | Starts upstream OIDC federation login (redirects to the provider) |
+| `GET /oauth/oidc/callback` | public | Upstream OIDC callback: validates state/code/ID token, sets session, resumes consent |
 | `POST /oauth/token` | public (client auth) | Authorization code + PKCE, refresh rotation, client credentials |
 | `POST /oauth/revoke` | public | RFC 7009 access-token/refresh-token revocation |
 | `POST /oauth/logout` | public | clears the HttpOnly OAuth session cookie |
@@ -234,8 +236,9 @@ Keep-alive comments are emitted on quiet streams.
   `insufficient_scope` with the challenged scope and metadata URL.
 
 **Built-in authorization server (`backend/mcp_oauth_server.py`).** For local
-and single-operator deployments the metadata endpoints above are backed by a
-working OAuth 2.1 authorization server at `/oauth/*`:
+and single-host deployments the metadata endpoints above are backed by a
+working OAuth 2.1 authorization server at `/oauth/*` (local accounts plus
+optional upstream OIDC federation):
 
 - `GET/POST /oauth/authorize` validates a registered client (env
   `JAMBU_OAUTH_CLIENTS` or an HTTPS Client ID Metadata Document), exact
@@ -279,10 +282,33 @@ working OAuth 2.1 authorization server at `/oauth/*`:
   tokens still validate; expired retired keys are pruned and their tokens
   rejected. Optional lazy rotation via `JAMBU_OAUTH_KEY_ROTATE_DAYS`.
   `python -m backend.mcp_oauth_server status` reports keys/users/rotation state.
-- **Identity scope:** built-in accounts are local/single-host (no self-signup,
-  no password reset email, no MFA); multi-tenant deployments should still
-  point `JAMBU_MCP_ISSUER` at a full external authorization server while
-  keeping the resource-server validation active.
+- **Upstream OIDC federation:** setting `JAMBU_OAUTH_OIDC_ISSUER` and
+  `JAMBU_OAUTH_OIDC_CLIENT_ID` delegates login to an external OIDC provider
+  (Keycloak, Auth0, Okta, Entra, Google, ...). `/oauth/authorize` shows a
+  "Sign in with SSO" link to `/oauth/oidc/start`; start discovers the provider
+  configuration (`/.well-known/openid-configuration`, cached 5 minutes or
+  endpoint overrides), stores a hashed single-use state + PKCE verifier +
+  nonce + pending authorize params in SQLite (`JAMBU_OAUTH_OIDC_STATE_TTL`,
+  default 600 s) and redirects to the upstream authorization endpoint with
+  upstream PKCE `S256` and `nonce`. `/oauth/oidc/callback` rejects replayed,
+  unknown or expired state, exchanges the code at the token endpoint
+  (`client_secret_post` default or `client_secret_basic`), validates the ID
+  token signature against the provider JWKS (RS/PS/ES/EdDSA, `kid` match),
+  `iss`, `aud`, `exp`/`iat`, `sub` and nonce, optionally enforces an `email`
+  domain allowlist (`JAMBU_OAUTH_OIDC_ALLOWED_DOMAINS`), and provisions/links
+  a local account keyed uniquely by `(iss, sub)`. Existing-username collisions
+  get a deterministic suffix (never take over a local account); linked
+  disabled users are refused (`access_denied`). The federated username becomes
+  the OAuth token `sub`; federated rows store `password_hash=external_oidc`
+  and cannot log in with a local password. Callback sets the same signed
+  session cookie and resumes consent; IdP and token errors redirect back to
+  the OAuth client with its original `state` where possible. OIDC URLs must be
+  HTTPS except loopback (`127.0.0.1`/`localhost`/`::1`) for local testing.
+- **Identity scope:** built-in local accounts have no self-signup UI,
+  password-reset email or MFA; enterprise SSO is available via upstream OIDC
+  federation above. Multi-tenant deployments can still delegate wholly to an
+  external issuer with `JAMBU_MCP_ISSUER` while keeping resource-server JWT
+  validation active.
 
 ## Environment variables
 
@@ -309,6 +335,15 @@ working OAuth 2.1 authorization server at `/oauth/*`:
 | `JAMBU_OAUTH_SUBJECT` | Subject for built-in consent approvals when no accounts exist (default `local-user`) |
 | `JAMBU_OAUTH_AUTO_APPROVE` | `1`/`true` to skip the consent form after login in local automation |
 | `JAMBU_OAUTH_ALLOW_LOCAL_CIMD` | `1` to allow `http://localhost` CIMD URLs (HTTPS is required by default) |
+| `JAMBU_OAUTH_OIDC_ISSUER` | Upstream OIDC issuer URL (enables federation when paired with `CLIENT_ID`) |
+| `JAMBU_OAUTH_OIDC_CLIENT_ID` / `JAMBU_OAUTH_OIDC_CLIENT_SECRET` | Upstream OIDC client credentials |
+| `JAMBU_OAUTH_OIDC_SCOPES` | Upstream scopes (default `openid profile email`) |
+| `JAMBU_OAUTH_OIDC_REDIRECT_URI` | Public callback URI (default `<request origin>/oauth/callback`) |
+| `JAMBU_OAUTH_OIDC_TOKEN_AUTH_METHOD` | `client_secret_post` (default) or `client_secret_basic` |
+| `JAMBU_OAUTH_OIDC_ALLOWED_DOMAINS` | Comma-separated allowed `email` domains for federated logins |
+| `JAMBU_OAUTH_OIDC_ROLE` / `JAMBU_OAUTH_OIDC_LABEL` | Provisioned role (default `user`) / SSO link label |
+| `JAMBU_OAUTH_OIDC_AUTHORIZATION_ENDPOINT` / `JAMBU_OAUTH_OIDC_TOKEN_ENDPOINT` / `JAMBU_OAUTH_OIDC_JWKS_URI` | Optional upstream endpoint overrides (skip discovery) |
+| `JAMBU_OAUTH_OIDC_STATE_TTL` / `JAMBU_OAUTH_OIDC_HTTP_TIMEOUT` | Pending login TTL (default 600 s) / upstream HTTP timeout (default 5 s) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
@@ -428,4 +463,10 @@ the tool names.
   `tests/test_mcp_oauth_multiuser.py` (7 tests) covers login/consent/cookie
   sessions, logout/disable/tamper/expiry, bootstrapped users, key persistence
   across cache/restart simulation, rotation/grace/pruning, auto-rotation,
-  pinned-key refusal and CLI admin commands.
+  pinned-key refusal and CLI admin commands. `tests/test_mcp_oauth_oidc.py`
+  (5 tests) runs a local mock OIDC provider (discovery, JWKS, token endpoint
+  with PKCE/client-secret checks) and covers SSO login + provisioning +
+  token `sub`, idempotent relinking, SSO-only login page, nonce mismatch, state
+  replay/expiry, upstream error redirects, token failure 502, domain allowlist,
+  disabled federated user, `client_secret_basic`, discovery mismatch/URL
+  policy, CLI status redaction and engine route mounting.

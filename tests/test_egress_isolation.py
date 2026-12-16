@@ -184,3 +184,73 @@ sys.exit(4)
     assert "loopback-ok" in res.stdout
     assert "external-denied" in res.stdout
     assert "external-allowed" not in res.stdout
+
+
+@pytest.mark.skipif(
+    not (
+        sys.platform.startswith("linux")
+        and shutil.which("unshare")
+        and shutil.which("ip")
+    ),
+    reason="Linux unshare/ip not available",
+)
+def test_linux_netns_kernel_blocks_external_keeps_loopback():
+    """Live Linux verification: fresh netns has only loopback, no route out."""
+    from backend.core.egress_isolation import run_isolated_command
+
+    script = """
+import socket, sys
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+conn = socket.socket()
+conn.settimeout(2)
+conn.connect(("127.0.0.1", port))
+print("loopback-ok")
+ext = socket.socket()
+ext.settimeout(2)
+try:
+    ext.connect(("1.1.1.1", 443))
+except OSError as exc:
+    print("external-denied-" + type(exc).__name__)
+    sys.exit(0)
+print("external-allowed")
+sys.exit(4)
+"""
+    res = run_isolated_command([sys.executable, "-c", script], timeout=20)
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    assert "loopback-ok" in res.stdout
+    assert "external-denied" in res.stdout
+    assert "external-allowed" not in res.stdout
+
+
+@pytest.mark.skipif(
+    not (
+        sys.platform.startswith("linux")
+        and shutil.which("unshare")
+        and shutil.which("ip")
+    ),
+    reason="Linux unshare/ip not available",
+)
+def test_linux_netns_strict_mode_denies_loopback():
+    from backend.core.egress_isolation import run_isolated_command
+
+    script = """
+import socket, sys
+probe = socket.socket()
+probe.settimeout(1)
+try:
+    probe.connect(("127.0.0.1", 9))
+except OSError as exc:
+    print("loopback-denied-" + type(exc).__name__)
+    sys.exit(0)
+print("loopback-allowed")
+sys.exit(4)
+"""
+    res = run_isolated_command(
+        [sys.executable, "-c", script], allow_loopback=False, timeout=20,
+    )
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    assert "loopback-denied" in res.stdout
+    assert "loopback-allowed" not in res.stdout

@@ -126,7 +126,20 @@ _SCHEMA = (
         role TEXT NOT NULL DEFAULT 'user',
         disabled INTEGER NOT NULL DEFAULT 0,
         created_at REAL NOT NULL,
-        last_login REAL
+        last_login REAL,
+        oidc_issuer TEXT,
+        oidc_subject TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_oidc_states (
+        state_hash TEXT PRIMARY KEY,
+        verifier TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        nonce TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0
     )
     """,
 )
@@ -135,7 +148,10 @@ _MEM_CONN: Optional[sqlite3.Connection] = None
 _DB_LOCK = threading.RLock()
 _KEY_CACHE: dict[str, tuple[Any, str, list[dict[str, Any]]]] = {}
 _KEY_LOCK = threading.Lock()
+_DB_ACTIVE_CACHE: dict[str, tuple[str, Any]] = {}
 _BOOTSTRAP_CACHE: set[tuple[str, str]] = set()
+_OIDC_CACHE: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
+_OIDC_LOCK = threading.Lock()
 _PBKDF2_ITERATIONS = 120_000
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$")
 SESSION_COOKIE = "jambu_oauth_session"
@@ -168,6 +184,22 @@ def _db_path() -> str:
     )
 
 
+def _ensure_oauth_schema(conn: sqlite3.Connection) -> None:
+    for statement in _SCHEMA:
+        conn.execute(statement)
+    columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(oauth_users)").fetchall()
+    }
+    for column in ("oidc_issuer", "oidc_subject"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE oauth_users ADD COLUMN {column} TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_users_oidc "
+        "ON oauth_users(oidc_issuer, oidc_subject) "
+        "WHERE oidc_subject IS NOT NULL"
+    )
+
+
 @contextmanager
 def _connect():
     global _MEM_CONN
@@ -177,12 +209,10 @@ def _connect():
             if _MEM_CONN is None:
                 conn = sqlite3.connect(":memory:", check_same_thread=False)
                 conn.row_factory = sqlite3.Row
-                for statement in _SCHEMA:
-                    conn.execute(statement)
+                _ensure_oauth_schema(conn)
                 conn.commit()
                 _MEM_CONN = conn
-            for statement in _SCHEMA:
-                _MEM_CONN.execute(statement)
+            _ensure_oauth_schema(_MEM_CONN)
             try:
                 yield _MEM_CONN
                 _MEM_CONN.commit()
@@ -192,8 +222,7 @@ def _connect():
     conn = sqlite3.connect(path, timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
-        for statement in _SCHEMA:
-            conn.execute(statement)
+        _ensure_oauth_schema(conn)
         yield conn
         conn.commit()
     finally:
@@ -209,8 +238,11 @@ def reset_oauth_store() -> None:
             conn.execute("DELETE FROM oauth_revoked_tokens")
             conn.execute("DELETE FROM oauth_signing_keys")
             conn.execute("DELETE FROM oauth_users")
+            conn.execute("DELETE FROM oauth_oidc_states")
         _BOOTSTRAP_CACHE.clear()
         _KEY_CACHE.clear()
+        _DB_ACTIVE_CACHE.clear()
+        _OIDC_CACHE.clear()
     except Exception:  # noqa: BLE001 - reset best-effort
         log.debug("OAuth store reset failed", exc_info=True)
 
@@ -326,11 +358,17 @@ def _key_grace_seconds(grace_seconds: Optional[float] = None) -> float:
 
 
 def _prune_signing_keys(conn: sqlite3.Connection, now: float) -> None:
-    conn.execute(
-        "DELETE FROM oauth_signing_keys "
-        "WHERE active = 0 AND not_after IS NOT NULL AND not_after <= ?",
+    expired = conn.execute(
+        "SELECT kid FROM oauth_signing_keys "
+        "WHERE active = 0 AND not_after IS NOT NULL AND not_after <= ? LIMIT 1",
         (now,),
-    )
+    ).fetchone()
+    if expired is not None:
+        conn.execute(
+            "DELETE FROM oauth_signing_keys "
+            "WHERE active = 0 AND not_after IS NOT NULL AND not_after <= ?",
+            (now,),
+        )
 
 
 def _rotate_signing_key_locked(
@@ -412,10 +450,39 @@ def _active_rsa_signing_key() -> tuple[Any, str]:
     env = _env_signing_key_bundle()
     if env is not None:
         return env[0], env[1]
+    path = _db_path()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT kid, private_pem FROM oauth_signing_keys "
+            "WHERE active = 1 ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        with _KEY_LOCK:
+            with _connect() as conn:
+                row = _ensure_active_signing_key(conn, time.time())
+    kid = str(row["kid"])
+    cached = _DB_ACTIVE_CACHE.get(path)
+    if cached is not None and cached[0] == kid:
+        return cached[1], kid
+    private_key = _deserialize_private_key(str(row["private_pem"]))
+    with _KEY_LOCK:
+        _DB_ACTIVE_CACHE[path] = (kid, private_key)
+    return private_key, kid
+
+
+def prepare_signing_key() -> None:
+    """Ensure an active SQLite signing key and apply rotation/pruning.
+
+    Called outside request write transactions so token issuance can read the
+    active key without opening a second writer on the same SQLite database.
+    """
+    if _signing_algorithm() != "RS256":
+        return
+    if _env_signing_key_bundle() is not None:
+        return
     with _KEY_LOCK:
         with _connect() as conn:
-            row = _ensure_active_signing_key(conn, time.time())
-            return _deserialize_private_key(row["private_pem"]), str(row["kid"])
+            _ensure_active_signing_key(conn, time.time())
 
 
 def rotate_signing_key(grace_seconds: Optional[float] = None) -> dict[str, Any]:
@@ -870,6 +937,8 @@ def _public_user(row: sqlite3.Row) -> dict[str, Any]:
         "disabled": bool(row["disabled"]),
         "created_at": float(row["created_at"]),
         "last_login": float(row["last_login"]) if row["last_login"] is not None else None,
+        "federated": bool(row["oidc_subject"]),
+        "oidc_issuer": str(row["oidc_issuer"]) if row["oidc_issuer"] else None,
     }
 
 
@@ -1017,7 +1086,7 @@ def login_required() -> bool:
         "1", "true", "yes", "on",
     ):
         return True
-    return user_count() > 0
+    return user_count() > 0 or oidc_config() is not None
 
 
 def _session_secret_bytes() -> bytes:
@@ -1102,6 +1171,526 @@ _DUMMY_PASSWORD_HASH = _hash_password("dummy-password-for-timing")
 
 
 # ---------------------------------------------------------------------------
+# Upstream OIDC federation (login delegation)
+# ---------------------------------------------------------------------------
+
+def oidc_config() -> Optional[dict[str, Any]]:
+    """OIDC federation config from env, or ``None`` when unconfigured."""
+    issuer = (os.environ.get("JAMBU_OAUTH_OIDC_ISSUER") or "").strip().rstrip("/")
+    client_id = (os.environ.get("JAMBU_OAUTH_OIDC_CLIENT_ID") or "").strip()
+    if not issuer or not client_id:
+        return None
+    return {
+        "issuer": issuer,
+        "client_id": client_id,
+        "client_secret": (os.environ.get("JAMBU_OAUTH_OIDC_CLIENT_SECRET") or "").strip(),
+        "scopes": (
+            (os.environ.get("JAMBU_OAUTH_OIDC_SCOPES") or "openid profile email").strip()
+        ),
+        "callback_uri": (os.environ.get("JAMBU_OAUTH_OIDC_REDIRECT_URI") or "").strip(),
+        "authorization_endpoint": (
+            os.environ.get("JAMBU_OAUTH_OIDC_AUTHORIZATION_ENDPOINT") or ""
+        ).strip(),
+        "token_endpoint": (os.environ.get("JAMBU_OAUTH_OIDC_TOKEN_ENDPOINT") or "").strip(),
+        "jwks_uri": (os.environ.get("JAMBU_OAUTH_OIDC_JWKS_URI") or "").strip(),
+        "token_auth_method": (
+            os.environ.get("JAMBU_OAUTH_OIDC_TOKEN_AUTH_METHOD") or "client_secret_post"
+        ).strip().lower(),
+        "allowed_domains": [
+            d.strip().lower()
+            for d in (os.environ.get("JAMBU_OAUTH_OIDC_ALLOWED_DOMAINS") or "").split(",")
+            if d.strip()
+        ],
+        "role": (os.environ.get("JAMBU_OAUTH_OIDC_ROLE") or "user").strip().lower(),
+        "label": (os.environ.get("JAMBU_OAUTH_OIDC_LABEL") or "Sign in with SSO").strip(),
+    }
+
+
+def _validate_oidc_url(url: str, label: str) -> str:
+    parts = urlsplit(url or "")
+    if not parts.scheme or not parts.netloc:
+        raise OAuthServerError("server_error", f"OIDC {label} is not an absolute URL", 502)
+    if parts.scheme == "https":
+        return url
+    if parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost", "::1"):
+        return url
+    raise OAuthServerError(
+        "server_error", f"OIDC {label} must use HTTPS", 502,
+    )
+
+
+def _oidc_timeout() -> float:
+    return max(1.0, _float_env("JAMBU_OAUTH_OIDC_HTTP_TIMEOUT", 5.0))
+
+
+def _oidc_state_ttl() -> int:
+    return _int_env("JAMBU_OAUTH_OIDC_STATE_TTL", 600)
+
+
+async def _oidc_fetch_json(url: str, label: str) -> dict[str, Any]:
+    from backend.core.socks import make_async_client
+
+    _validate_oidc_url(url, label)
+    try:
+        async with make_async_client(
+            timeout=_oidc_timeout(), follow_redirects=False,
+        ) as client:
+            reply = await client.get(url, headers={"Accept": "application/json"})
+    except Exception as exc:  # noqa: BLE001 - network/egress failure
+        raise OAuthServerError(
+            "server_error", f"OIDC {label} fetch failed: {exc}", 502,
+        ) from exc
+    if reply.status_code != 200:
+        raise OAuthServerError(
+            "server_error",
+            f"OIDC {label} returned HTTP {reply.status_code}", 502,
+        )
+    if len(reply.content) > 128 * 1024:
+        raise OAuthServerError("server_error", f"OIDC {label} response too large", 502)
+    try:
+        data = reply.json()
+    except Exception as exc:  # noqa: BLE001 - invalid JSON
+        raise OAuthServerError("server_error", f"OIDC {label} is not JSON", 502) from exc
+    if not isinstance(data, dict):
+        raise OAuthServerError("server_error", f"OIDC {label} must be a JSON object", 502)
+    return data
+
+
+async def oidc_metadata(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """OIDC discovery metadata (cached 5 minutes), with env overrides."""
+    cfg = config or oidc_config()
+    if cfg is None:
+        raise OAuthServerError("invalid_request", "OIDC federation is not configured")
+    _validate_oidc_url(cfg["issuer"], "issuer")
+    cache_key = (
+        "meta", cfg["issuer"], cfg["authorization_endpoint"],
+        cfg["token_endpoint"], cfg["jwks_uri"],
+    )
+    now = time.time()
+    with _OIDC_LOCK:
+        cached = _OIDC_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] < 300:
+        return dict(cached[1])
+    if (
+        cfg["authorization_endpoint"] and cfg["token_endpoint"]
+        and cfg["jwks_uri"]
+    ):
+        meta = {
+            "issuer": cfg["issuer"],
+            "authorization_endpoint": cfg["authorization_endpoint"],
+            "token_endpoint": cfg["token_endpoint"],
+            "jwks_uri": cfg["jwks_uri"],
+        }
+    else:
+        discovery_url = cfg["issuer"] + "/.well-known/openid-configuration"
+        doc = await _oidc_fetch_json(discovery_url, "discovery")
+        if str(doc.get("issuer") or "").rstrip("/") != cfg["issuer"]:
+            raise OAuthServerError(
+                "server_error", "OIDC discovery issuer mismatch", 502,
+            )
+        meta = {
+            "issuer": cfg["issuer"],
+            "authorization_endpoint": str(doc.get("authorization_endpoint") or ""),
+            "token_endpoint": str(doc.get("token_endpoint") or ""),
+            "jwks_uri": str(doc.get("jwks_uri") or ""),
+        }
+    for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+        if cfg.get(key):
+            meta[key] = cfg[key]
+        _validate_oidc_url(meta[key], key)
+    with _OIDC_LOCK:
+        _OIDC_CACHE[cache_key] = (now, dict(meta))
+    return meta
+
+
+async def oidc_jwks(config: dict[str, Any], metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    uri = metadata["jwks_uri"]
+    cache_key = ("jwks", uri)
+    now = time.time()
+    with _OIDC_LOCK:
+        cached = _OIDC_CACHE.get(cache_key)
+    if cached is not None and now - cached[0] < 300:
+        return list(cached[1].get("keys") or [])
+    doc = await _oidc_fetch_json(uri, "jwks")
+    keys = doc.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise OAuthServerError("server_error", "OIDC JWKS has no keys", 502)
+    with _OIDC_LOCK:
+        _OIDC_CACHE[cache_key] = (now, {"keys": keys})
+    return [k for k in keys if isinstance(k, dict)]
+
+
+def _select_oidc_jwk(header: dict[str, Any], alg: str, jwks: list[dict[str, Any]]) -> dict[str, Any]:
+    if alg.startswith(("RS", "PS")):
+        kty = "RSA"
+    elif alg.startswith("ES"):
+        kty = "EC"
+    elif alg == "EdDSA":
+        kty = "OKP"
+    else:
+        raise OAuthServerError("invalid_grant", f"unsupported ID token alg: {alg}")
+    candidates = [
+        key for key in jwks
+        if key.get("kty") == kty
+        and key.get("use") in (None, "sig")
+        and (key.get("alg") is None or key.get("alg") == alg)
+    ]
+    kid = header.get("kid")
+    if kid is not None:
+        candidates = [k for k in candidates if k.get("kid") == kid]
+    if not candidates:
+        raise OAuthServerError("invalid_grant", "no matching JWK for ID token", 400)
+    if len(candidates) > 1:
+        exact = [k for k in candidates if k.get("alg") == alg]
+        candidates = exact if len(exact) == 1 else candidates
+    return candidates[0]
+
+
+async def validate_oidc_id_token(
+    id_token: str, config: dict[str, Any], metadata: dict[str, Any],
+    expected_nonce: str,
+) -> dict[str, Any]:
+    import jwt as pyjwt
+
+    try:
+        header = pyjwt.get_unverified_header(id_token)
+    except Exception as exc:  # noqa: BLE001 - malformed token
+        raise OAuthServerError("invalid_grant", "malformed ID token", 400) from exc
+    alg = str(header.get("alg") or "")
+    if alg not in {
+        "RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
+        "ES256", "ES384", "ES512", "EdDSA",
+    }:
+        raise OAuthServerError("invalid_grant", f"unsupported ID token alg: {alg}", 400)
+    jwks = await oidc_jwks(config, metadata)
+    jwk = _select_oidc_jwk(header, alg, jwks)
+    try:
+        key = pyjwt.PyJWK(jwk, algorithm=alg).key
+        claims = pyjwt.decode(
+            id_token, key, algorithms=[alg],
+            audience=config["client_id"], issuer=config["issuer"],
+            options={
+                "require": ["exp", "iat", "sub", "aud", "iss"],
+                "leeway": 60,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001 - signature/claims failure
+        raise OAuthServerError(
+            "invalid_grant", f"ID token validation failed: {exc}", 400,
+        ) from exc
+    if not isinstance(claims, dict):
+        raise OAuthServerError("invalid_grant", "malformed ID token claims", 400)
+    token_nonce = str(claims.get("nonce") or "")
+    if not hmac.compare_digest(
+        token_nonce.encode("utf-8"), expected_nonce.encode("utf-8"),
+    ):
+        raise OAuthServerError("invalid_grant", "ID token nonce mismatch", 400)
+    domains = config.get("allowed_domains") or []
+    if domains:
+        email = str(claims.get("email") or "").strip().lower()
+        domain = email.rsplit("@", 1)[1] if "@" in email else ""
+        if domain not in domains:
+            raise OAuthServerError(
+                "access_denied", "OIDC account email domain is not allowed", 403,
+            )
+    return claims
+
+
+def _oidc_username_candidate(issuer: str, claims: dict[str, Any]) -> str:
+    for raw in (claims.get("preferred_username"), claims.get("email")):
+        text = str(raw or "").strip().lower().replace(" ", "-")
+        clean = re.sub(r"[^A-Za-z0-9_.@-]", "-", text).strip("-")
+        if clean and _USERNAME_RE.match(clean[:64]):
+            return clean[:64]
+    return "oidc-" + hashlib.sha256(
+        f"{issuer}\0{claims.get('sub', '')}".encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def provision_oidc_user(
+    issuer: str, claims: dict[str, Any], *, role: str = "user",
+) -> dict[str, Any]:
+    """Find/create the local account linked to an upstream (iss, sub)."""
+    subject = str(claims.get("sub") or "").strip()
+    if not subject:
+        raise OAuthServerError("invalid_grant", "ID token is missing sub", 400)
+    now = time.time()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE oidc_issuer = ? AND oidc_subject = ?",
+            (issuer, subject),
+        ).fetchone()
+        if row is not None:
+            if row["disabled"]:
+                raise OAuthServerError("access_denied", "user is disabled", 403)
+            conn.execute(
+                "UPDATE oauth_users SET last_login = ? WHERE username = ?",
+                (now, row["username"]),
+            )
+            row = conn.execute(
+                "SELECT * FROM oauth_users WHERE username = ?", (row["username"],),
+            ).fetchone()
+            return _public_user(row)
+        base = _oidc_username_candidate(issuer, claims)
+        candidate = base
+        suffix = hashlib.sha256(f"{issuer}\0{subject}".encode("utf-8")).hexdigest()[:8]
+        if conn.execute(
+            "SELECT username FROM oauth_users WHERE username = ?", (candidate,),
+        ).fetchone():
+            candidate = f"{base[:54]}-{suffix}"
+        counter = 1
+        while conn.execute(
+            "SELECT username FROM oauth_users WHERE username = ?", (candidate,),
+        ).fetchone():
+            candidate = f"{base[:50]}-{suffix}-{counter}"
+            counter += 1
+        clean_role = role if re.match(r"^[a-z0-9_-]{1,24}$", role or "") else "user"
+        conn.execute(
+            "INSERT INTO oauth_users "
+            "(username, password_hash, role, disabled, created_at, last_login, "
+            "oidc_issuer, oidc_subject) VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
+            (
+                candidate, "external_oidc", clean_role, now, now,
+                issuer, subject,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (candidate,),
+        ).fetchone()
+    return _public_user(row)
+
+
+def _oidc_callback_uri(request: Request, config: dict[str, Any]) -> str:
+    callback = config.get("callback_uri") or (
+        request_base_url(request.scope).rstrip("/") + "/oauth/callback"
+    )
+    return _validate_oidc_url(callback, "redirect_uri")
+
+
+async def oidc_start(request: Request) -> Response:
+    """Start upstream OIDC login: store transaction state and redirect to IdP."""
+    config = oidc_config()
+    if config is None:
+        return _oauth_error_response(
+            "invalid_request", "OIDC federation is not configured",
+        )
+    try:
+        params = await _request_params(request)
+    except OAuthServerError as exc:
+        return _oauth_error_response(exc.error, exc.description, exc.status_code)
+    issuer = _request_issuer(request)
+    client_id = params.get("client_id", "").strip()
+    redirect_uri = params.get("redirect_uri", "").strip()
+    state = params.get("state", "")
+    try:
+        client = await resolve_client(client_id) if client_id else None
+    except OAuthServerError as exc:
+        return _oauth_error_response(exc.error, exc.description, exc.status_code)
+    if client is None:
+        return _oauth_error_response("invalid_client", "unknown client_id")
+    if not redirect_uri or redirect_uri not in client["redirect_uris"]:
+        return _oauth_error_response(
+            "invalid_request", "redirect_uri is not registered for this client",
+        )
+
+    def _error_redirect(error: str, description: str) -> RedirectResponse:
+        query = {"error": error, "error_description": description, "iss": issuer}
+        if state:
+            query["state"] = state
+        return _redirect(redirect_uri, query)
+
+    try:
+        if params.get("response_type") != "code":
+            raise OAuthServerError("unsupported_response_type", "response_type must be code")
+        challenge = params.get("code_challenge", "").strip()
+        method = params.get("code_challenge_method", "").strip()
+        if not challenge or method != "S256":
+            raise OAuthServerError(
+                "invalid_request",
+                "PKCE code_challenge with code_challenge_method=S256 is required",
+            )
+        scopes = _parse_scope(params.get("scope", ""), client["scopes"])
+        resource = _resource_param(params.get("resource", "").strip())
+    except OAuthServerError as exc:
+        return _error_redirect(exc.error, exc.description)
+
+    try:
+        metadata = await oidc_metadata(config)
+    except OAuthServerError as exc:
+        return _oauth_error_response(exc.error, exc.description, exc.status_code)
+
+    verifier = secrets.token_urlsafe(48)
+    nonce = secrets.token_urlsafe(24)
+    oidc_state = secrets.token_urlsafe(32)
+    now = time.time()
+    stored_params = {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "scope": " ".join(scopes),
+        "resource": resource,
+        "state": state,
+    }
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO oauth_oidc_states "
+            "(state_hash, verifier, params_json, nonce, created_at, expires_at, used) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0)",
+            (
+                _hash_token(oidc_state), verifier,
+                json.dumps(stored_params, separators=(",", ":")), nonce,
+                now, now + _oidc_state_ttl(),
+            ),
+        )
+    try:
+        callback = _oidc_callback_uri(request, config)
+    except OAuthServerError as exc:
+        return _oauth_error_response(exc.error, exc.description, exc.status_code)
+    query = {
+        "response_type": "code",
+        "client_id": config["client_id"],
+        "redirect_uri": callback,
+        "scope": config["scopes"],
+        "state": oidc_state,
+        "nonce": nonce,
+        "code_challenge": pkce_challenge(verifier),
+        "code_challenge_method": "S256",
+    }
+    endpoint = metadata["authorization_endpoint"]
+    sep = "&" if "?" in endpoint else "?"
+    return RedirectResponse(endpoint + sep + urlencode(query), status_code=302)
+
+
+async def oidc_callback(request: Request) -> Response:
+    """Complete upstream OIDC login, validate ID token, set session, return to consent."""
+    config = oidc_config()
+    if config is None:
+        return _oauth_error_response(
+            "invalid_request", "OIDC federation is not configured",
+        )
+    try:
+        params = await _request_params(request)
+    except OAuthServerError as exc:
+        return _oauth_error_response(exc.error, exc.description, exc.status_code)
+    oidc_state = params.get("state", "").strip()
+    if not oidc_state:
+        return _oauth_error_response("invalid_request", "missing OIDC state")
+    state_hash = _hash_token(oidc_state)
+    now = time.time()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_oidc_states WHERE state_hash = ?", (state_hash,),
+        ).fetchone()
+        if row is None or row["used"] or float(row["expires_at"]) <= now:
+            return _oauth_error_response(
+                "invalid_request", "OIDC login state is invalid or expired",
+            )
+        updated = conn.execute(
+            "UPDATE oauth_oidc_states SET used = 1 WHERE state_hash = ? AND used = 0",
+            (state_hash,),
+        )
+        if updated.rowcount != 1:
+            return _oauth_error_response(
+                "invalid_request", "OIDC login state already used",
+            )
+    try:
+        original = json.loads(str(row["params_json"]))
+    except json.JSONDecodeError:
+        return _oauth_error_response("server_error", "stored OAuth params corrupt", 500)
+    redirect_uri = str(original.get("redirect_uri") or "")
+    original_state = str(original.get("state") or "")
+    issuer = _request_issuer(request)
+
+    def _error_redirect(error: str, description: str) -> Response:
+        if not redirect_uri:
+            return _oauth_error_response(error, description)
+        query = {"error": error, "error_description": description, "iss": issuer}
+        if original_state:
+            query["state"] = original_state
+        return _redirect(redirect_uri, query)
+
+    idp_error = params.get("error", "").strip()
+    if idp_error:
+        return _error_redirect(
+            "access_denied" if idp_error == "access_denied" else "invalid_request",
+            f"upstream identity provider error: {idp_error}",
+        )
+    code = params.get("code", "").strip()
+    if not code:
+        return _oauth_error_response("invalid_request", "missing authorization code")
+    try:
+        user = await _oidc_exchange(config, code, request, row)
+    except OAuthServerError as exc:
+        if exc.error == "access_denied":
+            return _error_redirect("access_denied", exc.description)
+        return _oauth_error_response(exc.error, exc.description, exc.status_code)
+    query = {k: str(v) for k, v in original.items() if str(v) != ""}
+    resp = RedirectResponse(
+        "/oauth/authorize?" + urlencode(query), status_code=302,
+    )
+    _set_session_cookie(resp, user["username"], request)
+    return resp
+
+
+async def _oidc_exchange(
+    config: dict[str, Any], code: str, request: Request, state_row: sqlite3.Row,
+) -> dict[str, Any]:
+    """Exchange upstream code, validate ID token and provision the local user."""
+    from backend.core.socks import make_async_client
+
+    metadata = await oidc_metadata(config)
+    callback_uri = _oidc_callback_uri(request, config)
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": callback_uri,
+        "client_id": config["client_id"],
+        "code_verifier": str(state_row["verifier"]),
+    }
+    headers = {"Accept": "application/json"}
+    secret = config.get("client_secret") or ""
+    if secret:
+        if config["token_auth_method"] in ("basic", "client_secret_basic"):
+            pair = base64.b64encode(
+                f"{config['client_id']}:{secret}".encode("utf-8")
+            ).decode("ascii")
+            headers["Authorization"] = f"Basic {pair}"
+        else:
+            form["client_secret"] = secret
+    try:
+        async with make_async_client(
+            timeout=_oidc_timeout(), follow_redirects=False,
+        ) as client:
+            reply = await client.post(
+                metadata["token_endpoint"], data=form, headers=headers,
+            )
+    except Exception as exc:  # noqa: BLE001 - network/egress failure
+        raise OAuthServerError(
+            "server_error", f"OIDC token exchange failed: {exc}", 502,
+        ) from exc
+    if reply.status_code != 200:
+        log.warning("OIDC token exchange failed: HTTP %s", reply.status_code)
+        raise OAuthServerError("server_error", "OIDC token exchange failed", 502)
+    try:
+        token_body = reply.json()
+    except Exception as exc:  # noqa: BLE001 - invalid JSON
+        raise OAuthServerError("server_error", "OIDC token response invalid", 502) from exc
+    if not isinstance(token_body, dict):
+        raise OAuthServerError("server_error", "OIDC token response invalid", 502)
+    id_token = str(token_body.get("id_token") or "")
+    if not id_token:
+        raise OAuthServerError("server_error", "OIDC response missing id_token", 502)
+    claims = await validate_oidc_id_token(
+        id_token, config, metadata, str(state_row["nonce"]),
+    )
+    return provision_oidc_user(
+        config["issuer"], claims, role=config.get("role") or "user",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
@@ -1135,6 +1724,27 @@ input[type=text], input[type=password] { width: 100%; padding: .5rem; margin: .2
 """
 
 
+def _sso_link(params: dict[str, str], challenge: str,
+               scopes: list[str], resource: str) -> str:
+    config = oidc_config()
+    if config is None:
+        return ""
+    query = urlencode({
+        "response_type": params.get("response_type", "code"),
+        "client_id": params.get("client_id", ""),
+        "redirect_uri": params.get("redirect_uri", ""),
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "scope": " ".join(scopes),
+        "resource": resource,
+        "state": params.get("state", ""),
+    })
+    return (
+        f'<p><a id="sso-login" href="/oauth/oidc/start?'
+        f'{html.escape(query, quote=True)}">{html.escape(config["label"])}</a></p>'
+    )
+
+
 def _login_page(
     *, params: dict[str, str], client_name: str, challenge: str,
     scopes: list[str], resource: str, error: str = "",
@@ -1145,13 +1755,10 @@ def _login_page(
     err = (
         f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
     )
-    page = f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<title>Sign in · {html.escape(client_name)}</title>
-<style>{_PAGE_STYLE}</style></head><body>
-<h1>Sign in to authorize {html.escape(client_name)}</h1>
-{err}
-<form method="post" action="/oauth/authorize">
+    sso = _sso_link(params, challenge, scopes, resource)
+    local_form = ""
+    if oidc_config() is None or user_count() > 0:
+        local_form = f"""<form method="post" action="/oauth/authorize">
 {fields}
 <input type="hidden" name="action" value="login">
 <label for="oauth-username">Username</label>
@@ -1159,7 +1766,15 @@ def _login_page(
 <label for="oauth-password">Password</label>
 <input id="oauth-password" type="password" name="password" autocomplete="current-password" required>
 <button type="submit">Sign in</button>
-</form>
+</form>"""
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Sign in · {html.escape(client_name)}</title>
+<style>{_PAGE_STYLE}</style></head><body>
+<h1>Sign in to authorize {html.escape(client_name)}</h1>
+{err}
+{sso}
+{local_form}
 </body></html>"""
     return HTMLResponse(
         page, status_code=401 if error else 200,
@@ -1353,6 +1968,7 @@ async def token(request: Request) -> Response:
             raise OAuthServerError(
                 "unsupported_grant_type", f"unsupported grant_type: {grant_type!r}",
             )
+        prepare_signing_key()
         if grant_type == "authorization_code":
             body = _exchange_authorization_code(
                 params, client, issuer=issuer,
@@ -1539,6 +2155,17 @@ async def logout(request: Request) -> Response:
 def auth_server_status() -> dict[str, Any]:
     env_pinned = _env_signing_key_bundle() is not None
     jwks_keys = builtin_jwks()
+    oidc = oidc_config()
+    oidc_status: dict[str, Any] = {"configured": oidc is not None}
+    if oidc is not None:
+        oidc_status.update({
+            "issuer": oidc["issuer"],
+            "client_id": oidc["client_id"],
+            "scopes": oidc["scopes"],
+            "allowed_domains": oidc["allowed_domains"],
+            "token_auth_method": oidc["token_auth_method"],
+            "label": oidc["label"],
+        })
     return {
         "db_path": _db_path(),
         "signing_algorithm": _signing_algorithm(),
@@ -1547,6 +2174,7 @@ def auth_server_status() -> dict[str, Any]:
         "users": list_users(),
         "user_count": user_count(),
         "login_required": login_required(),
+        "oidc": oidc_status,
         "auto_approve": (os.environ.get("JAMBU_OAUTH_AUTO_APPROVE") or "").strip(),
         "key_rotate_days": _float_env("JAMBU_OAUTH_KEY_ROTATE_DAYS", 0.0),
         "key_grace_seconds": _key_grace_seconds(),
