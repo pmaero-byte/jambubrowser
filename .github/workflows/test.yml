@@ -9,7 +9,7 @@ on:
 jobs:
   backend:
     name: Backend tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
@@ -150,6 +150,10 @@ jobs:
           cache: npm
           cache-dependency-path: browser-app/package-lock.json
 
+      - name: Install frontend dependencies for tsc
+        working-directory: browser-app
+        run: npm ci || npm install
+
       - name: tsc
         working-directory: browser-app
         run: npx tsc --noEmit
@@ -187,4 +191,4 @@ jobs:
           JAMBU_LLM_PROVIDER: mock
         run: |
           python -m pytest tests/test_egress_isolation.py -v --tb=short
-          python -m pytest tests/test_mcp_oauth_oidc.py tests/test_mcp_oauth_multiuser.py tests/test_mcp_oauth_totp.py tests/test_mcp_oauth_recovery_throttle.py tests/test_mcp_oauth_signup_reset.py tests/test_mcp_oauth_webauthn.py -v --tb=short
+          python -m pytest tests/test_mcp_oauth_oidc.py tests/test_mcp_oauth_multiuser.py tests/test_mcp_oauth_totp.py tests/test_mcp_oauth_recovery_throttle.py tests/test_mcp_oauth_signup_reset.py tests/test_mcp_oauth_webauthn.py tests/test_mcp_oauth_key_provider.py -v --tb=short

@@ -435,18 +435,45 @@ optional upstream OIDC federation):
   origin and display name default from the request origin (or
   `JAMBU_OAUTH_EMAIL_LINK_BASE`) and can be pinned with
   `JAMBU_OAUTH_WEBAUTHN_RP_ID`/`JAMBU_OAUTH_WEBAUTHN_ORIGIN`/`..._RP_NAME`.
+- **Pluggable key/secret providers (`backend/core/key_provider.py`):** signing
+  keys and at-rest secrets (TOTP secrets, WebAuthn credential material) use a
+  configurable provider (`JAMBU_OAUTH_KEY_PROVIDER` = `local` default,
+  `command`, or `module:attr`). `local` generates RS256 keys and stores PEM in
+  SQLite; when `JAMBU_OAUTH_MASTER_KEY` (32-byte base64/hex) or
+  `JAMBU_OAUTH_MASTER_KEY_FILE` is set it encrypts signing keys, TOTP secrets
+  and passkey public-key material with AES-256-GCM (random nonce, context as
+  AAD, envelope `kp1:local:…`) — legacy plaintext rows remain readable and new
+  writes are encrypted; without a master key local storage keeps legacy
+  plaintext behavior (`status.key_provider.secret_encryption=false`).
+  `command` runs `JAMBU_OAUTH_KEY_PROVIDER_COMMAND` per operation with JSON on
+  stdin/stdout (`create_signing_key`, `sign_rs256`, `encrypt`, `decrypt`,
+  timeout `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT`), storing only the provider's
+  opaque `key_ref` (never a private key PEM) and provider tag
+  (`JAMBU_OAUTH_KEY_PROVIDER_NAME`, default `command`) in
+  `oauth_signing_keys.provider`; JWT RS256 signatures are produced through the
+  KMS/HSM command. `module:attr` imports a `KeyProvider` factory/class and
+  validates required methods. Secret envelopes are tagged `kp1:<provider>:…`
+  and decryption fails closed if the active provider differs from the writer;
+  switching provider requires `rotate-key` so a new active key is minted
+  (retired keys remain in JWKS grace; old tokens continue to validate).
+  `status` reports non-secret `key_provider` metadata
+  (`name`/`kind`/`secret_encryption`, no secrets/commands). Password/recovery
+  hashes remain PBKDF2/SHA-256 separately.
 - **Identity scope:** built-in local accounts support optional self-signup with
   email-token verification, password reset, TOTP MFA with hashed recovery codes,
   per-account lockout and WebAuthn/passkeys; upstream OIDC federation covers
-  enterprise SSO/MFA. Still no HSM/KMS-backed secret storage, email templates/
-  change-email flow, separate resend endpoint (repeat signup rotates), CAPTCHA
-  or per-IP signup/reset throttling; passkey login is username-first (not
-  discoverable-credential-only conditional UI), attestation trust is not
-  evaluated for formats other than `none`/`packed`, and TOTP secrets/signing
-  keys/emails guard only local SQLite. Deployments should keep signup/reset
-  disabled unless email delivery and public URL are configured. Multi-tenant
-  deployments can still delegate wholly to an external issuer with
-  `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation active.
+  enterprise SSO/MFA. Secret protection is pluggable (`local` AES-GCM with a
+  master key, or `command`/`module` KMS/HSM adapters), though the default local
+  mode is unencrypted unless a master key is configured and no vendor-specific
+  KMS SDK is bundled. Still no email templates/change-email flow, separate
+  resend endpoint (repeat signup rotates), CAPTCHA or per-IP signup/reset
+  throttling; passkey login is username-first (not discoverable-credential-only
+  conditional UI), attestation trust is not evaluated for formats other than
+  `none`/`packed`, and local SQLite remains the metadata store. Deployments
+  should keep signup/reset disabled unless email delivery and public URL are
+  configured. Multi-tenant deployments can still delegate wholly to an external
+  issuer with `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation
+  active.
 
 ## Environment variables
 
@@ -506,6 +533,11 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_WEBAUTHN_RP_ID` | Passkey relying-party ID (default hostname of request/link origin) |
 | `JAMBU_OAUTH_WEBAUTHN_ORIGIN` | Expected WebAuthn origin (default request/link origin) |
 | `JAMBU_OAUTH_WEBAUTHN_RP_NAME` | Relying-party display name (default `Jambubrowser`) |
+| `JAMBU_OAUTH_KEY_PROVIDER` | `local` (default), `command`, or `module:attr` key/secret provider |
+| `JAMBU_OAUTH_KEY_PROVIDER_COMMAND` | Command argv for `command` provider (JSON stdin/stdout KMS/HSM adapter) |
+| `JAMBU_OAUTH_KEY_PROVIDER_NAME` | Stable provider tag stored with keys/envelopes (default `command`) |
+| `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT` | Command provider per-operation timeout seconds (default 15) |
+| `JAMBU_OAUTH_MASTER_KEY` / `JAMBU_OAUTH_MASTER_KEY_FILE` | 32-byte base64/base64url or 64-char hex master key (or file) enabling local AES-256-GCM encryption |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
@@ -661,4 +693,11 @@ the tool names.
   management page JS hooks, session enforcement/federated rejection/tampered
   attestation, challenge expiry/replay, failed-assertion lockout blocking valid
   assertions, unlock, disabled user, credential DELETE and CLI list/remove +
-  status count.
+  status count. `tests/test_mcp_oauth_key_provider.py` (5 tests) covers local
+  AES-256-GCM encrypt/decrypt + context/wrong-key/validation failures, local
+  RSA key create/sign/verify, master-key at-rest encryption of signing keys/
+  TOTP/passkey material + passkey login/token issuance/CLI status, legacy
+  plaintext compatibility after enabling a master key, fake `command` KMS
+  plugin end-to-end (KMS-held private key, opaque key_ref stored, RS256 token
+  issuance/validation, rotation + JWKS grace, encrypted TOTP/passkey),
+  `module:attr` plugin loading and invalid provider configuration errors.

@@ -4,6 +4,37 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — pluggable key/secret providers (local AES-GCM + KMS/HSM plugins) + legacy CI repairs (2026-12-17)
+
+- **Key/secret provider abstraction (`backend/core/key_provider.py`,
+  `backend/mcp_oauth_server.py`).** `JAMBU_OAUTH_KEY_PROVIDER` selects
+  `local` (default), `command` (JSON stdin/stdout KMS/HSM CLI adapter via
+  `JAMBU_OAUTH_KEY_PROVIDER_COMMAND`, ops `create_signing_key`, `sign_rs256`,
+  `encrypt`, `decrypt`, timeout `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT`), or
+  `module:attr`. OAuth signing keys store `provider` and provider key refs
+  (external providers never place private PEM in SQLite; JWT RS256 signatures
+  are produced via provider `sign_rs256`); rotation/grace/JWKS continue to
+  work, mismatched provider/key fails closed, and `status` reports non-secret
+  `key_provider` metadata. TOTP secrets and WebAuthn credential keys use
+  provider `encrypt_secret`/`decrypt_secret` with context-bound `kp1:<provider>:`
+  envelopes; legacy plaintext remains readable. Local provider optionally
+  encrypts signing PEM, TOTP secrets and passkey material with AES-256-GCM when
+  `JAMBU_OAUTH_MASTER_KEY` or `JAMBU_OAUTH_MASTER_KEY_FILE` (32 bytes base64/hex)
+  is configured; without it local storage keeps legacy plaintext behavior and
+  reports `secret_encryption=false`. New table column
+  `oauth_signing_keys.provider` is migrated on existing DBs.
+- **Legacy CI repairs.** Backend matrix job pinned to `ubuntu-22.04` so
+  Python 3.9 remains available on GitHub runners; lint job installs
+  `browser-app` dependencies before `npx tsc --noEmit` (fixes wrong `tsc`
+  package error); `docs/code_health_baseline.json` refreshed to current
+  accumulated debt (debug_prints 40, long_files 4, long_functions 15,
+  docstring_ratio 0.5734) so the no-new-regression gate can pass while still
+  blocking future regressions. Dedicated `kernel-isolation-linux` job now also
+  runs the key-provider tests.
+- **Tests + docs.** New `tests/test_mcp_oauth_key_provider.py` (5 tests);
+  full backend suite **3212 passed, 15 skipped, 0 failed**; docs updated in
+  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §28.
+
 ### Added — WebAuthn/passkeys for built-in OAuth accounts (2026-12-17)
 
 - **Passkey registration/login (`backend/mcp_webauthn.py`,

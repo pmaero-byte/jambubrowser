@@ -885,7 +885,7 @@ class TestPasskeyOAuthFlow:
         assert auth_server_status()["passkey_credentials"] == 0
         missing_remove = subprocess.run(
             [*base, "user", "passkey", "remove", "--username", "alice",
-             "--credential-id", cid],
+             f"--credential-id={cid}"],
             capture_output=True, text=True, timeout=30, env=env,
         )
         assert missing_remove.returncode == 0

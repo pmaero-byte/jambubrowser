@@ -61,6 +61,13 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from backend.core.key_provider import (
+    KeyProviderError,
+    get_key_provider,
+    reset_key_provider_cache,
+    unwrap_secret,
+    wrap_secret,
+)
 from backend.mcp_oauth import (
     canonical_resource_uri,
     issuer_for_base,
@@ -131,7 +138,8 @@ _SCHEMA = (
         created_at REAL NOT NULL,
         retired_at REAL,
         not_after REAL,
-        active INTEGER NOT NULL DEFAULT 0
+        active INTEGER NOT NULL DEFAULT 0,
+        provider TEXT NOT NULL DEFAULT 'local'
     )
     """,
     """
@@ -253,7 +261,7 @@ _MEM_CONN: Optional[sqlite3.Connection] = None
 _DB_LOCK = threading.RLock()
 _KEY_CACHE: dict[str, tuple[Any, str, list[dict[str, Any]]]] = {}
 _KEY_LOCK = threading.Lock()
-_DB_ACTIVE_CACHE: dict[str, tuple[str, Any]] = {}
+_DB_ACTIVE_CACHE: dict[str, tuple[str, str, str]] = {}
 _BOOTSTRAP_CACHE: set[tuple[str, str]] = set()
 _OIDC_CACHE: dict[tuple[str, ...], tuple[float, dict[str, Any]]] = {}
 _OIDC_LOCK = threading.Lock()
@@ -322,6 +330,19 @@ def _ensure_oauth_schema(conn: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_users_email "
         "ON oauth_users(lower(email)) WHERE email IS NOT NULL"
     )
+    signing_columns = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(oauth_signing_keys)").fetchall()
+    }
+    if "provider" not in signing_columns:
+        try:
+            conn.execute(
+                "ALTER TABLE oauth_signing_keys ADD COLUMN provider TEXT "
+                "NOT NULL DEFAULT 'local'"
+            )
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 @contextmanager
@@ -374,12 +395,38 @@ def reset_oauth_store() -> None:
         _KEY_CACHE.clear()
         _DB_ACTIVE_CACHE.clear()
         _OIDC_CACHE.clear()
+        reset_key_provider_cache()
     except Exception:  # noqa: BLE001 - reset best-effort
         log.debug("OAuth store reset failed", exc_info=True)
 
 
 def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _protect_secret(plaintext: str, *, context: str) -> str:
+    """Encrypt a stored secret through the configured key/secret provider."""
+    provider = get_key_provider()
+    if not getattr(provider, "encrypts_secrets", True):
+        return plaintext
+    token = provider.encrypt_secret(plaintext, context=context)
+    if not isinstance(token, str) or not token:
+        raise KeyProviderError("key provider returned empty ciphertext")
+    return wrap_secret(str(provider.name), token)
+
+
+def _unprotect_secret(stored: str, *, context: str) -> str:
+    """Decrypt a stored secret; unprefixed values are legacy plaintext."""
+    name, token = unwrap_secret(stored)
+    if name is None:
+        return stored
+    provider = get_key_provider()
+    if str(provider.name) != name:
+        raise KeyProviderError(
+            f"secret was encrypted by provider {name!r}, active provider is "
+            f"{provider.name!r}"
+        )
+    return str(provider.decrypt_secret(token, context=context))
 
 
 def is_token_revoked(jti: str) -> bool:
@@ -448,28 +495,28 @@ def _env_signing_key_bundle() -> Optional[tuple[Any, str, list[dict[str, Any]]]]
         return bundle
 
 
-def _serialize_private_key(private_key) -> str:
-    from cryptography.hazmat.primitives import serialization
-
-    return private_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    ).decode("ascii")
-
-
-def _deserialize_private_key(pem: str):
-    from cryptography.hazmat.primitives import serialization
-
-    return serialization.load_pem_private_key(pem.encode("ascii"), password=None)
-
-
-def _generate_signing_key_row(now: float) -> tuple[str, str, str]:
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    kid, jwk = _jwk_for_private_key(private_key)
-    return kid, _serialize_private_key(private_key), json.dumps(jwk, separators=(",", ":"))
+def _generate_signing_key_row(now: float) -> tuple[str, str, str, str]:
+    provider = get_key_provider()
+    created = provider.create_rsa_signing_key()
+    if not isinstance(created, tuple) or len(created) != 3:
+        raise KeyProviderError("key provider returned invalid signing key tuple")
+    kid, key_ref, jwk = created
+    if not isinstance(kid, str) or not kid.strip():
+        raise KeyProviderError("key provider returned invalid kid")
+    if not isinstance(key_ref, str) or not key_ref:
+        raise KeyProviderError("key provider returned empty key reference")
+    if not isinstance(jwk, dict):
+        raise KeyProviderError("key provider returned invalid public JWK")
+    jwk = dict(jwk)
+    jwk.setdefault("kid", kid)
+    jwk.setdefault("alg", "RS256")
+    jwk.setdefault("use", "sig")
+    if str(jwk.get("kid")) != kid:
+        raise KeyProviderError("key provider public JWK kid mismatch")
+    return (
+        kid, key_ref, json.dumps(jwk, separators=(",", ":")),
+        str(provider.name),
+    )
 
 
 def _key_grace_seconds(grace_seconds: Optional[float] = None) -> float:
@@ -515,18 +562,19 @@ def _rotate_signing_key_locked(
             "not_after = ? WHERE active = 1",
             (now, now + grace_seconds),
         )
-    new_kid, private_pem, public_jwk = _generate_signing_key_row(now)
+    new_kid, key_ref, public_jwk, provider_name = _generate_signing_key_row(now)
     conn.execute(
         "INSERT INTO oauth_signing_keys "
-        "(kid, private_pem, public_jwk, created_at, retired_at, not_after, active) "
-        "VALUES (?, ?, ?, ?, NULL, NULL, 1)",
-        (new_kid, private_pem, public_jwk, now),
+        "(kid, private_pem, public_jwk, provider, created_at, retired_at, "
+        "not_after, active) VALUES (?, ?, ?, ?, ?, NULL, NULL, 1)",
+        (new_kid, key_ref, public_jwk, provider_name, now),
     )
     _prune_signing_keys(conn, now)
     return {
         "new_kid": new_kid,
         "active_kid": new_kid,
         "retired_kids": old_kids,
+        "provider": provider_name,
         "grace_seconds": grace_seconds,
     }
 
@@ -549,42 +597,39 @@ def _ensure_active_signing_key(conn: sqlite3.Connection, now: float) -> sqlite3.
     _prune_signing_keys(conn, now)
     _maybe_auto_rotate_signing_keys(conn, now)
     row = conn.execute(
-        "SELECT kid, private_pem FROM oauth_signing_keys "
+        "SELECT kid, private_pem, provider FROM oauth_signing_keys "
         "WHERE active = 1 ORDER BY created_at DESC LIMIT 1"
     ).fetchone()
     if row is not None:
         return row
-    new_kid, private_pem, public_jwk = _generate_signing_key_row(now)
+    new_kid, key_ref, public_jwk, provider_name = _generate_signing_key_row(now)
     try:
         conn.execute(
             "INSERT INTO oauth_signing_keys "
-            "(kid, private_pem, public_jwk, created_at, retired_at, not_after, active) "
-            "VALUES (?, ?, ?, ?, NULL, NULL, 1)",
-            (new_kid, private_pem, public_jwk, now),
+            "(kid, private_pem, public_jwk, provider, created_at, retired_at, "
+            "not_after, active) VALUES (?, ?, ?, ?, ?, NULL, NULL, 1)",
+            (new_kid, key_ref, public_jwk, provider_name, now),
         )
     except sqlite3.IntegrityError:
         conn.rollback()
         row = conn.execute(
-            "SELECT kid, private_pem FROM oauth_signing_keys "
+            "SELECT kid, private_pem, provider FROM oauth_signing_keys "
             "WHERE active = 1 ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
         if row is not None:
             return row
         raise
     return conn.execute(
-        "SELECT kid, private_pem FROM oauth_signing_keys WHERE kid = ?",
+        "SELECT kid, private_pem, provider FROM oauth_signing_keys WHERE kid = ?",
         (new_kid,),
     ).fetchone()
 
 
-def _active_rsa_signing_key() -> tuple[Any, str]:
-    env = _env_signing_key_bundle()
-    if env is not None:
-        return env[0], env[1]
+def _active_rsa_signing_material() -> tuple[str, str, str]:
     path = _db_path()
     with _connect() as conn:
         row = conn.execute(
-            "SELECT kid, private_pem FROM oauth_signing_keys "
+            "SELECT kid, private_pem, provider FROM oauth_signing_keys "
             "WHERE active = 1 ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
     if row is None:
@@ -592,13 +637,14 @@ def _active_rsa_signing_key() -> tuple[Any, str]:
             with _connect() as conn:
                 row = _ensure_active_signing_key(conn, time.time())
     kid = str(row["kid"])
+    key_ref = str(row["private_pem"])
+    provider_name = str(row["provider"] or "local")
     cached = _DB_ACTIVE_CACHE.get(path)
-    if cached is not None and cached[0] == kid:
-        return cached[1], kid
-    private_key = _deserialize_private_key(str(row["private_pem"]))
+    if cached is not None and cached[0] == kid and cached[1] == key_ref:
+        return kid, key_ref, provider_name
     with _KEY_LOCK:
-        _DB_ACTIVE_CACHE[path] = (kid, private_key)
-    return private_key, kid
+        _DB_ACTIVE_CACHE[path] = (kid, key_ref, provider_name)
+    return kid, key_ref, provider_name
 
 
 def prepare_signing_key() -> None:
@@ -946,12 +992,29 @@ def _client_credentials(
         )
 
 
+def _jwt_b64url_json(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=False).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _mint_rs256_jwt(
+    claims: dict[str, Any], *, kid: str, signer,
+) -> str:
+    header = {"alg": "RS256", "typ": "JWT", "kid": kid}
+    signing_input = (
+        f"{_jwt_b64url_json(header)}.{_jwt_b64url_json(claims)}"
+    ).encode("ascii")
+    signature = signer(signing_input)
+    if not isinstance(signature, (bytes, bytearray)) or not signature:
+        raise KeyProviderError("key provider returned an empty signature")
+    sig_b64 = base64.urlsafe_b64encode(bytes(signature)).decode("ascii").rstrip("=")
+    return f"{signing_input.decode('ascii')}.{sig_b64}"
+
+
 def _issue_access_token(
     *, subject: str, client_id: str, scopes: list[str],
     resource: str, issuer: str,
 ) -> tuple[str, int, int]:
-    import jwt as pyjwt
-
     from backend.mcp_oauth import mint_jwt_hs256
 
     ttl = _access_ttl()
@@ -972,10 +1035,32 @@ def _issue_access_token(
         secret = (os.environ.get("JAMBU_MCP_OAUTH_SECRET") or "").strip()
         token = mint_jwt_hs256(claims, secret)
     else:
-        private_key, kid = _active_rsa_signing_key()
-        token = pyjwt.encode(
-            claims, private_key, algorithm="RS256", headers={"kid": kid},
-        )
+        env = _env_signing_key_bundle()
+        if env is not None:
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import padding
+
+            private_key, kid, _ = env
+
+            def signer(data: bytes) -> bytes:
+                return private_key.sign(
+                    data, padding.PKCS1v15(), hashes.SHA256(),
+                )
+        else:
+            kid, key_ref, provider_name = _active_rsa_signing_material()
+            provider = get_key_provider()
+            if str(provider.name) != provider_name:
+                raise KeyProviderError(
+                    f"active signing key belongs to provider {provider_name!r}, "
+                    f"configured provider is {provider.name!r}; rotate signing key"
+                )
+
+            def signer(data: bytes) -> bytes:
+                return provider.sign_rs256(
+                    key_ref=key_ref, kid=kid, signing_input=data,
+                )
+
+        token = _mint_rs256_jwt(claims, kid=kid, signer=signer)
     return token, jti, ttl
 
 
@@ -1410,10 +1495,11 @@ def enroll_totp(username: str) -> dict[str, Any]:
         if row["totp_confirmed_at"]:
             raise ValueError("TOTP is already enabled; disable it first")
         secret = _totp_encode_secret(secrets.token_bytes(20))
+        protected_secret = _protect_secret(secret, context=f"totp:{username}")
         conn.execute(
             "UPDATE oauth_users SET totp_secret = ?, totp_confirmed_at = NULL, "
             "totp_last_step = NULL WHERE username = ?",
-            (secret, username),
+            (protected_secret, username),
         )
         conn.execute(
             "DELETE FROM oauth_mfa_challenges WHERE username = ?", (username,),
@@ -1451,12 +1537,15 @@ def confirm_totp(
             raise ValueError(f"unknown user: {username}")
         if row["disabled"]:
             raise ValueError("user is disabled")
-        secret = row["totp_secret"]
-        if not secret:
+        stored_secret = row["totp_secret"]
+        if not stored_secret:
             raise ValueError("no pending TOTP enrollment")
         if row["totp_confirmed_at"]:
             raise ValueError("TOTP is already confirmed")
-        step = _match_totp_step(str(secret), code, now)
+        secret = _unprotect_secret(
+            str(stored_secret), context=f"totp:{username}",
+        )
+        step = _match_totp_step(secret, code, now)
         if step is None:
             raise ValueError("invalid authenticator code")
         conn.execute(
@@ -1729,10 +1818,13 @@ def _create_mfa_challenge(
 def _verify_totp_for_user(
     conn: sqlite3.Connection, row: sqlite3.Row, code: str, now: float,
 ) -> bool:
-    secret = row["totp_secret"]
-    if not secret or not row["totp_confirmed_at"]:
+    stored_secret = row["totp_secret"]
+    if not stored_secret or not row["totp_confirmed_at"]:
         return False
-    step = _match_totp_step(str(secret), code, now)
+    secret = _unprotect_secret(
+        str(stored_secret), context=f"totp:{row['username']}",
+    )
+    step = _match_totp_step(secret, code, now)
     if step is None:
         return False
     last_step = row["totp_last_step"]
@@ -2528,7 +2620,10 @@ def finish_passkey_registration(
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
                 (
                     cid, username,
-                    result["public_key_cbor"],
+                    _protect_secret(
+                        result["public_key_cbor"],
+                        context=f"webauthn:{username}:{cid}",
+                    ),
                     result["algorithm"], result["sign_count"],
                     result["aaguid"], json.dumps(transports or []),
                     clean_name, now, int(result["backup_eligible"]),
@@ -2659,8 +2754,12 @@ def finish_passkey_authentication(
     if failure is not None:
         raise ValueError(failure)
     try:
+        stored_public_key = _unprotect_secret(
+            str(credential_row["public_key"]),
+            context=f"webauthn:{username}:{cid}",
+        )
         result = verify_webauthn_authentication(
-            credential, stored_public_key=str(credential_row["public_key"]),
+            credential, stored_public_key=stored_public_key,
             expected_challenge=challenge, expected_origin=origin, rp_id=rp_id,
             stored_sign_count=int(credential_row["sign_count"] or 0),
             require_user_verification=_webauthn_require_uv(),
@@ -4333,6 +4432,8 @@ async def token(request: Request) -> Response:
             body,
             headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
+    except KeyProviderError as exc:
+        return _oauth_error_response("server_error", str(exc), 500)
     except OAuthServerError as exc:
         return _oauth_error_response(
             exc.error, exc.description, exc.status_code, exc.headers,
@@ -4529,11 +4630,16 @@ def auth_server_status() -> dict[str, Any]:
             "token_auth_method": oidc["token_auth_method"],
             "label": oidc["label"],
         })
+    try:
+        provider_status = get_key_provider().status()
+    except KeyProviderError as exc:
+        provider_status = {"error": str(exc)}
     users = list_users()
     return {
         "db_path": _db_path(),
         "signing_algorithm": _signing_algorithm(),
         "signing_key_pinned_by_env": env_pinned,
+        "key_provider": provider_status,
         "jwks_kids": [str(k.get("kid")) for k in jwks_keys],
         "users": users,
         "user_count": len(users),
