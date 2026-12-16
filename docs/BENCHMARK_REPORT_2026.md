@@ -1785,3 +1785,116 @@ and does not create/rotate the signing key (use `rotate-key` separately). No
 vendor-specific cloud KMS SDK, WebAuthn attestation trust chains beyond
 `none`/`packed`, or CAPTCHA yet. Real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance.
+
+## 30. Discoverable/conditional passkey login and attestation trust-chain policy (17 December 2026)
+
+**What was added (`backend/mcp_oauth_server.py`, `backend/mcp_webauthn.py`).**
+
+- **Discoverable (username-less) passkey login.** `POST
+  /oauth/webauthn/login/begin` now treats a missing or empty username as a
+  discoverable ceremony: it returns `discoverable: true`, an empty
+  `allowCredentials` list, and a stored single-use challenge with an empty
+  username that still carries bound OAuth parameters. `finish` looks up the
+  returned credential id, resolves the account, requires a `userHandle` equal
+  to `base64url(username)` (the registration `user.id`), rejects unknown or
+  disabled/federated credentials and locked accounts, records assertion
+  failures against the resolved account's per-account lockout, and returns
+  `discoverable: true` alongside the OAuth redirect (when params were bound)
+  or `null`. Username-first login (`allowCredentials` list, non-enumerating
+  empty list for unknown/disabled users) is preserved. `/oauth/passkey` adds
+  an explicit "Use a passkey (no username)" button and conditional-UI autofill
+  using `PublicKeyCredential.isConditionalMediationAvailable()` +
+  `mediation: "conditional"` + `autocomplete="username webauthn"`, aborting
+  the pending conditional request via `AbortController` when a manual attempt
+  starts.
+- **Attestation trust-chain policy and allowlists.** New settings:
+  - `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY`: `none` (default),
+    `if-present`, or `required`.
+  - `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE`: PEM bundle of trusted
+    attestation root CAs (required for `required`, read/validated when set).
+  - `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS`: comma-separated allowed
+    attestation formats.
+  - `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS`: comma-separated allowed
+    AAGUID hex values (dashes ignored).
+  Registration `begin` now returns `attestation: "direct"` for `if-present` /
+  `required` policies (`"none"` by default). `verify_attestation_chain`
+  validates current validity of x5c certificates, issuer/subject name linkage,
+  RSA/ECDSA/EdDSA signatures, CA BasicConstraints, path-length constraints and
+  KeyUsage `keyCertSign` when present, plus root matching against DER or PEM
+  trust anchors. Policy behavior: `none` validates `none`/`packed` statements
+  and opportunistically checks x5c only when roots are supplied; `if-present`
+  validates any presented x5c chain against roots (including custom formats
+  carrying x5c) while still allowing `none`/packed self-attestation;
+  `required` accepts only packed x5c attestation that chains to a configured
+  root and rejects `none`, packed self-attestation and formats without
+  format-specific statement verification. Optional format/AAGUID allowlists
+  run before policy checks. New migrated
+  `oauth_webauthn_credentials.attestation_format` and
+  `attestation_chain_trusted` columns persist registration results and are
+  returned by credential metadata/list APIs. `status.webauthn_attestation`
+  reports `policy`, `roots_configured`, `allowed_formats`, `allowed_aaguids`,
+  or `error`; misconfigured policy or root files fail closed on registration
+  begin/finish.
+
+**Tests + local evidence.**
+
+- `tests/test_mcp_oauth_webauthn.py` — **10 passed** (up from 6): existing
+  vector/flow/lockout/CLI coverage plus `test_assertion_user_handle_binding`,
+  `test_attestation_trust_chain_policy_and_allowlists` (valid/invalid roots,
+  PEM parsing, untrusted/missing chain, validity expiry, CA BasicConstraints,
+  path-length, keyCertSign, issuer/subject mismatch, `none`/packed
+  self-attestation under policies, unsupported format under `required`,
+  format/AAGUID allowlists), `test_discoverable_passkey_login_user_handle_binding`
+  (empty allow list, missing/mismatched userHandle rejection and lockout
+  accounting, unknown credential, valid discoverable login resuming bound
+  OAuth params and clearing lockout), and
+  `test_attestation_policy_env_enforcement` (direct conveyance, trusted packed
+  storage metadata, untrusted/`none`/format/AAGUID failures, `if-present`
+  `none` acceptance, misconfigured policy/roots errors in `status` and HTTP
+  400).
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **61 passed** in 13.30 s.
+- CI determinism fix (`backend/core/sandbox.py`, `.github/workflows/test.yml`,
+  `tests/test_exec_request.py` **18 passed**): the failing draft-PR run
+  [49894561911](https://github.com/pmaero-byte/jambubrowser/actions/runs/49894561911)
+  showed `Backend integration (live API)` failing on
+  `TestExecEndpoint.test_exec_simple_code` (GitHub runner's Docker daemon
+  present but `python:3.11-slim` image pull/run unavailable, returning exit
+  125/false). Added `JAMBU_SANDBOX_DISABLE_DOCKER` opt-out (`1`/`true`/`yes`/
+  `on` -> `DockerSandbox.is_available()` false, `/exec` selects
+  `SubprocessSandbox`) and set it in the `backend-integration` job env.
+  `TestSandboxSelection` covers the opt-out and subprocess execution + import
+  blocking.
+- Full backend suite (excluding live e2e / real-LLM / search / socks) after
+  the sandbox fix: **3223 passed, 15 skipped, 0 failed** in 111.11 s.
+- Ruff clean on modified files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (debug-prints 40,
+  long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
+- Remote GitHub Actions CI (commit `f665bd4`, temporary draft PR
+  [#7](https://github.com/pmaero-byte/jambubrowser/pull/7), closed after
+  recording evidence):
+  - `test` workflow run
+    [49895741755](https://github.com/pmaero-byte/jambubrowser/actions/runs/49895741755)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 2.77 s (with `JAMBU_SANDBOX_DISABLE_DOCKER=1`), and Linux
+    netns egress isolation + OAuth/TOTP (live) job `153768398891`: egress
+    **9 passed, 1 skipped** in 1.34 s and OAuth/OIDC/TOTP/recovery/signup-
+    reset/WebAuthn/key-provider/email-abuse **50 passed** in 29.18 s.
+  - `Jambubrowser Audit` run
+    [49895741682](https://github.com/pmaero-byte/jambubrowser/actions/runs/49895741682)
+    — **success**.
+  - The preceding run on `9a6904f` (49894561911) was green on lint, frontend,
+    all three Python backends, the live kernel/OAuth job and Audit, but failed
+    the integration job on Docker image pull/run unavailability; the
+    `JAMBU_SANDBOX_DISABLE_DOCKER` fix made the rerun fully green.
+
+**Remaining limits.** Attestation trust relies on a static PEM root bundle
+with no CRL/OCSP revocation checks, no FIDO Metadata Service / AAGUID metadata
+refresh, and no attestation-statement verification for formats other than
+`packed`/`none` (`required` fails closed for them; `if-present` still checks
+their x5c certificate chains). Allowlists are comma-separated environment
+values rather than a managed admin API. Discoverable login is still backed by
+local SQLite credentials and requires browsers/authenticators to return
+`userHandle`; conditional UI depends on browser support and manual buttons
+remain the fallback. Real-model `browser_task` pass@1 remains blocked by
+provider HTTP 402 insufficient balance.

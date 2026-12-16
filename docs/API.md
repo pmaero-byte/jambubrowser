@@ -242,7 +242,11 @@ Execute browser actions (click, type, scroll).
 
 ### POST /exec
 
-Execute Python code in a sandboxed subprocess.
+Execute Python code in a sandbox. Uses `DockerSandbox` (Python 3.11 slim
+container, no network, memory/CPU limits) when Docker is available, otherwise
+falls back to `SubprocessSandbox` (isolated subprocess with import/open
+blocklist and timeout). Set `JAMBU_SANDBOX_DISABLE_DOCKER=1` to force the
+subprocess sandbox (used by CI integration tests for deterministic runs).
 
 **Request:**
 ```json

@@ -221,6 +221,9 @@ AGENT_VPN_PROXY=socks5://127.0.0.1:9050
 
 # Search
 SEARXNG_URL=http://localhost:8888/search
+
+# Sandbox (/exec): force SubprocessSandbox instead of Docker
+JAMBU_SANDBOX_DISABLE_DOCKER=1
 ```
 
 ### Vite Proxy Configuration

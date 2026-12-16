@@ -4,6 +4,65 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — discoverable/conditional passkey login and attestation trust-chain policy (2026-12-17)
+
+- **Discoverable (username-less) passkey login + conditional UI
+  (`backend/mcp_oauth_server.py`, `backend/mcp_webauthn.py`).**
+  `POST /oauth/webauthn/login/begin` accepts an omitted/empty username and
+  returns `discoverable: true` with an empty `allowCredentials` list plus a
+  stored single-use challenge with no username (bound OAuth params preserved).
+  `finish` resolves the account from the returned credential id, requires a
+  `userHandle` equal to `base64url(username)` (the registration `user.id`),
+  rejects unknown/disabled/federated credentials and locked accounts, records
+  verification failures against the resolved account's lockout, and returns
+  `discoverable: true` in the result (with the OAuth redirect when params were
+  bound). Username-first behavior is unchanged. `/oauth/passkey` adds an
+  explicit "no username" discoverable button and conditional-UI autofill
+  (`PublicKeyCredential.isConditionalMediationAvailable()`,
+  `mediation: "conditional"`, `autocomplete="username webauthn"`) with an
+  `AbortController` so manual attempts cancel a pending conditional request.
+- **Attestation trust-chain policy + allowlists.** New environment settings
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY` (`none` default, `if-present`,
+  `required`), `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE` (PEM bundle of
+  trusted roots; required for `required`, validated when set),
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS` and
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS` comma-separated allowlists.
+  Registration `begin` requests `attestation: "direct"` for non-`none`
+  policies (still `"none"` by default). Attestation chain verification validates
+  current certificate validity, issuer/subject linkage, RSA/ECDSA/EdDSA
+  signatures, CA BasicConstraints, path-length limits and KeyUsage
+  `keyCertSign` when present. `none` keeps prior behavior; `if-present`
+  validates any presented x5c chain against configured roots while allowing
+  `none`/packed self-attestation; `required` accepts only trusted packed x5c
+  chains and rejects `none`, self-attestation and other formats. New
+  `oauth_webauthn_credentials` columns `attestation_format` and
+  `attestation_chain_trusted` (migrated on existing DBs) are stored and exposed
+  in passkey metadata. `status.webauthn_attestation` reports the active policy,
+  root count, allowlists, or configuration error; misconfiguration fails closed
+  on begin/finish.
+- **CI determinism (`backend/core/sandbox.py`, `.github/workflows/test.yml`).**
+  New `JAMBU_SANDBOX_DISABLE_DOCKER=1` (also `true`/`yes`/`on`) makes
+  `DockerSandbox.is_available()` return false so `/exec` uses
+  `SubprocessSandbox`. The `backend-integration` workflow job sets it to avoid
+  Docker Hub image-pull flakiness observed during this tranche. Added
+  `TestSandboxSelection` tests for the env opt-out and subprocess execution/
+  blocked-import behavior (`tests/test_exec_request.py` now 18 tests).
+- **Tests + docs.** `tests/test_mcp_oauth_webauthn.py` grows from 6 to 10
+  tests: discoverable login + `userHandle` binding + failure lockout;
+  CA/constraint/issuer unit coverage; end-to-end
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_*` policy enforcement (trusted/untrusted,
+  `none` rejection under `required` and acceptance under `if-present`,
+  format/AAGUID allowlists, misconfiguration errors). Full backend suite
+  **3223 passed, 15 skipped, 0 failed**; all OAuth suites (`tests/test_mcp_oauth_*.py`)
+  **61 passed**; targeted ruff clean on changed files; code-health baseline
+  gate passes unchanged. Remote GitHub Actions on commit `f665bd4`
+  ([test run 49895741755](https://github.com/pmaero-byte/jambubrowser/actions/runs/49895741755))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed, kernel job egress 9 passed/1 skipped + OAuth suites 50 passed in
+  29.18 s); [Audit run 49895741682](https://github.com/pmaero-byte/jambubrowser/actions/runs/49895741682)
+  passed. Docs updated in `docs/MCP_REMOTE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §30.
+
 ### Added — per-IP abuse throttling, email templates/resend/change-email, master-key rotation tooling (2026-12-17)
 
 - **Per-IP signup/reset/change-email throttling (`backend/mcp_oauth_server.py`).**
