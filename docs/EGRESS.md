@@ -192,12 +192,12 @@ Before that sysctl, non-root `unshare --net --map-root-user` failed with
 24.04's AppArmor restriction blocks unprivileged user namespaces; the CI job
 uses `ubuntu-22.04` plus the same sysctl workaround. The dedicated
 `kernel-isolation-linux` GitHub Actions job has also been observed passing
-remotely on `ubuntu-22.04` (latest run 49877706660, job 153704641076): egress
+remotely on `ubuntu-22.04` (latest run 49886472188, job 153735670468): egress
 **9 passed, 1 skipped** (both Linux netns tests passed live on the runner) and
-OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn **36 passed**. On macOS they
-remain skipped (local macOS run: 8 passed, 2 skipped). `sandbox-exec` is the
-platform tool present on macOS. Default `off` keeps existing behavior
-unchanged.
+OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/key-provider **41 passed**. On
+macOS they remain skipped (local macOS run: 8 passed, 2 skipped).
+`sandbox-exec` is the platform tool present on macOS. Default `off` keeps
+existing behavior unchanged.
 
 ---
 

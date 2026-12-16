@@ -23,17 +23,29 @@ All notable changes to Jambubrowser.
   is configured; without it local storage keeps legacy plaintext behavior and
   reports `secret_encryption=false`. New table column
   `oauth_signing_keys.provider` is migrated on existing DBs.
-- **Legacy CI repairs.** Backend matrix job pinned to `ubuntu-22.04` so
-  Python 3.9 remains available on GitHub runners; lint job installs
-  `browser-app` dependencies before `npx tsc --noEmit` (fixes wrong `tsc`
-  package error); `docs/code_health_baseline.json` refreshed to current
-  accumulated debt (debug_prints 40, long_files 4, long_functions 15,
-  docstring_ratio 0.5734) so the no-new-regression gate can pass while still
-  blocking future regressions. Dedicated `kernel-isolation-linux` job now also
-  runs the key-provider tests.
+- **Legacy CI repairs (final state all green).** Backend matrix reduced to
+  Python 3.10–3.12 (the pinned `mcp>=1.0,<2` requires Python >=3.10); `pyproject.toml`
+  `requires-python`, classifiers, README and requirements notes updated to
+  >=3.10; backend/lint/kernel jobs pinned/used on `ubuntu-22.04` where needed.
+  Lint job installs `browser-app` dependencies before `npx tsc --noEmit`.
+  `docs/code_health_baseline.json` refreshed to current accumulated debt
+  (debug_prints 40, long_files 4, long_functions 15, docstring_ratio 0.5734) so
+  the no-new-regression gate passes while still blocking future regressions.
+  `tools/mcp/generate_docs.py` now uses raw source annotations so generated
+  docs are identical on Python 3.10 and 3.14. Frontend SettingsPanel tests
+  `waitFor` async-loaded provider values. Backend integration job installs the
+  missing runtime deps and DockerSandbox now chmods its temp dir/file so uid
+  1000 can read the mount and applies the same import/open guard preamble as
+  the subprocess sandbox. Audit workflow granted `pull-requests/issues: write`
+  for PR summary comments. Dedicated `kernel-isolation-linux` job runs the
+  key-provider tests too.
 - **Tests + docs.** New `tests/test_mcp_oauth_key_provider.py` (5 tests);
-  full backend suite **3212 passed, 15 skipped, 0 failed**; docs updated in
-  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §28.
+  full backend suite **3212 passed, 15 skipped, 0 failed**; remote GitHub
+  Actions run 49886472188 at commit `160a050` passed **all 7 `test.yml` jobs**
+  (Python 3.10/3.11/3.12 backend, lint, frontend, backend integration 27
+  passed, kernel job 9 passed/1 skipped + OAuth/key-provider 41 passed) and
+  Audit run 49886472186 passed; docs updated in `docs/MCP_REMOTE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §28.
 
 ### Added — WebAuthn/passkeys for built-in OAuth accounts (2026-12-17)
 

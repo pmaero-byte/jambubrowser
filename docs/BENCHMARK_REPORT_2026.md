@@ -1276,17 +1276,18 @@ remains blocked by provider HTTP 402 insufficient balance.
   **29 passed**; Linux netns egress run: **9 passed, 1 skipped** as root and as
   non-root. Ruff clean on all changed/new files.
 
-**Remaining limits (partly addressed in §25/§26/§27).** Local built-in accounts
+**Remaining limits (addressed in §25/§26/§27/§28).** Local built-in accounts
 lacked WebAuthn/passkeys and HSM/KMS-backed secret storage (TOTP MFA added in
 §24, recovery codes/lockout in §25, self-signup/password reset in §26,
-WebAuthn/passkeys in §27; HSM/KMS remains unimplemented); the latter use
-SQLite/email tokens. ID token `email_verified` is not enforced beyond optional
-domain allowlist; provider tokens are not introspected/revoked upstream;
-federated accounts rely on the IdP's `(iss, sub)` stability. SQLite stores
-signing private keys on disk (no HSM/KMS). The Linux netns live tests were
-executed live on a local Linux VM in §24 and remotely in §25+. Real-model
-`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
-balance.
+WebAuthn/passkeys in §27, pluggable local-AES-GCM/KMS providers in §28;
+default local storage remains plaintext unless a master key/provider is
+configured). The latter use SQLite/email tokens. ID token `email_verified` is
+not enforced beyond optional domain allowlist; provider tokens are not
+introspected/revoked upstream; federated accounts rely on the IdP's
+`(iss, sub)` stability. SQLite stores signing private keys on disk by default
+(no HSM/KMS unless configured). The Linux netns live tests were executed live
+on a local Linux VM in §24 and remotely in §25+. Real-model `browser_task`
+pass@1 remains blocked by provider HTTP 402 insufficient balance.
 
 ---
 
@@ -1341,8 +1342,8 @@ balance.
   (commit `49779b0`, job `153683060696`, `ubuntu-22.04`) passed **success**:
   egress **9 passed, 1 skipped** (both live Linux netns tests passed on the
   GitHub runner) and OAuth/OIDC/TOTP/recovery **23 passed** in 14.85 s. Other
-  legacy workflow jobs (backend matrix/frontend/lint/audit) remain red on this
-  branch as on `main`; the dedicated job is green.
+  legacy workflow jobs (backend matrix/frontend/lint/audit) were red at that
+  point and were later repaired in §28; the dedicated job is green.
 - New `tests/test_mcp_oauth_recovery_throttle.py` — **5 passed**: salted-hash
   storage without plaintext, formatting/normalization/single-use/reuse
   rejection/regeneration/clear/password-change invalidation/TOTP-disable
@@ -1358,18 +1359,19 @@ balance.
   `backend/mcp_oauth_server.py` shows 0 long functions/duplicate defs/silent
   excepts (longest function `authorize`, 130 lines).
 
-**Remaining limits.** Self-signup with email verification and password reset
-are added in §26, WebAuthn/passkeys in §27; HSM/KMS-backed secret storage
-remains unimplemented; TOTP secrets and signing keys remain in local SQLite.
-Recovery-code storage uses salted SHA-256 (acceptable for 80-bit random codes;
-no plaintext redisplay — regenerate if lost). Account lockout is keyed only per
-account, so an attacker who knows a username can intentionally lock it for the
-lockout duration; there is no per-IP/global rate limit and no CAPTCHA.
-Password-change/TOTP-disable clears recovery codes, so users must regenerate
-them via admin/CLI. The remote GitHub Actions `kernel-isolation-linux` job is
-observed passing on `ubuntu-22.04` (latest in §26); the other legacy CI jobs
-remain red (pre-existing except frontend). Real-model `browser_task` pass@1
-remains blocked by provider HTTP 402 insufficient balance.
+**Remaining limits (further addressed in §28).** Self-signup with email
+verification and password reset are added in §26, WebAuthn/passkeys in §27,
+pluggable key/secret providers in §28 (HSM/KMS adapters + optional local
+AES-GCM); default local storage still plaintext unless a master key/provider is
+configured. Recovery-code storage uses salted SHA-256 (acceptable for 80-bit
+random codes; no plaintext redisplay — regenerate if lost). Account lockout is
+keyed only per account, so an attacker who knows a username can intentionally
+lock it for the lockout duration; there is no per-IP/global rate limit and no
+CAPTCHA. Password-change/TOTP-disable clears recovery codes, so users must
+regenerate them via admin/CLI. The remote GitHub Actions `kernel-isolation-linux`
+job is observed passing on `ubuntu-22.04` (latest in §26); legacy CI jobs were
+repaired in §28. Real-model `browser_task` pass@1 remains blocked by provider
+HTTP 402 insufficient balance.
 
 ---
 
@@ -1447,19 +1449,19 @@ remains blocked by provider HTTP 402 insufficient balance.
   (commit `8255d08`, job `153691734275`, `ubuntu-22.04`) passed **success**:
   egress **9 passed, 1 skipped** (both live Linux netns tests passed on the
   runner) and OAuth/OIDC/TOTP/recovery/signup-reset **30 passed** in 11.55 s.
-  Frontend job passed; legacy backend-matrix/lint jobs remain red (pre-existing
-  repo/CI drift). Draft PR closed after recording evidence.
+  Frontend job passed; legacy backend-matrix/lint jobs were later repaired in
+  §28. Draft PR closed after recording evidence.
 
-**Remaining limits.** WebAuthn/passkeys are added in §27; still no HSM/KMS
-secret storage, email template customization, change-email flow, dedicated
-resend endpoint (resubmit signup rotates token), CAPTCHA or per-IP rate
-limiting for signup/forgot (login lockout remains per-account); email delivery
-depends on local `console` logging (tokens in logs — dev only) or a configured
-SMTP relay; verification/reset tokens rely on SHA-256 hashing of 256-bit random
-tokens (fine without PBKDF2 stretching). TOTP secrets/signing keys and emails
-remain in local SQLite without HSM/KMS. The GitHub Actions
+**Remaining limits (further addressed in §28).** WebAuthn/passkeys are added in
+§27; pluggable key/secret providers in §28; still no email template
+customization, change-email flow, dedicated resend endpoint (resubmit signup
+rotates token), CAPTCHA or per-IP rate limiting for signup/forgot (login
+lockout remains per-account); email delivery depends on local `console` logging
+(tokens in logs — dev only) or a configured SMTP relay; verification/reset
+tokens rely on SHA-256 hashing of 256-bit random tokens (fine without PBKDF2
+stretching). Emails remain in local SQLite. The GitHub Actions
 `kernel-isolation-linux` job is green remotely at `8255d08` and later commits;
-other legacy CI jobs remain red. Real-model `browser_task` pass@1 remains
+legacy CI jobs were repaired in §28. Real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance.
 
 ---
@@ -1549,19 +1551,118 @@ blocked by provider HTTP 402 insufficient balance.
   (commit `1173fac`, job `153704641076`, `ubuntu-22.04`) passed **success**:
   egress **9 passed, 1 skipped** (both live Linux netns tests passed) and
   OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn **36 passed** in 19.22 s.
-  Frontend job passed; legacy backend-matrix/lint jobs remain red (pre-existing
-  repo drift). Draft PR closed after recording evidence.
+  Frontend job passed; legacy backend-matrix/lint jobs were later repaired in
+  §28. Draft PR closed after recording evidence.
 
 **Remaining limits.** Passkey login uses username-first flow (not discoverable
 credential-only conditional UI / empty-allowCredentials autofill); attestation
 trust chains are not evaluated for formats beyond `none`/`packed` (passkey
 possession/UV is still verified on every assertion); no credential rename or
 backup/account recovery for lost passkeys beyond password/TOTP/recovery codes;
-credential public keys and metadata remain in local SQLite without HSM/KMS.
-Malformed credential envelopes fail before challenge lookup and do not count as
-account failures (only valid-shaped assertions with wrong credential id or
-signature do). Sign-counter regression/hardware-clone detection follows WebAuthn
-zero-counter allowances (authenticators that always report zero are accepted).
-No HSM/KMS, email template/change-email/resend/CAPTCHA/per-IP throttling yet.
-Other legacy CI jobs remain red; real-model `browser_task` pass@1 remains
+credential public keys and metadata remain in local SQLite (optionally
+AES-GCM/provider-encrypted per §28). Malformed credential envelopes fail before
+challenge lookup and do not count as account failures (only valid-shaped
+assertions with wrong credential id or signature do). Sign-counter
+regression/hardware-clone detection follows WebAuthn zero-counter allowances
+(authenticators that always report zero are accepted). No email
+template/change-email/resend/CAPTCHA/per-IP throttling yet. Legacy CI jobs were
+repaired in §28; real-model `browser_task` pass@1 remains blocked by provider
+HTTP 402 insufficient balance.
+
+---
+
+## 28. Pluggable key/secret providers (AES-GCM local + KMS/HSM plugins) and legacy CI repair (17 December 2026)
+
+**What was added (`backend/core/key_provider.py`, `backend/mcp_oauth_server.py`,
+`backend/core/sandbox.py`, CI/tooling).**
+
+- **Key/secret provider abstraction.** `JAMBU_OAUTH_KEY_PROVIDER` selects:
+  - `local` (default): RSA-2048 generation and PEM/key material in SQLite;
+    when `JAMBU_OAUTH_MASTER_KEY` (32 bytes base64/base64url or 64-char hex) or
+    `JAMBU_OAUTH_MASTER_KEY_FILE` is set, AES-256-GCM encrypts signing PEM
+    (context `oauth-signing-key:<kid>`), TOTP secrets (`totp:<username>`) and
+    WebAuthn credential material (`webauthn:<username>:<credential_id>`) with
+    random 12-byte nonces, context as AAD, and `kp1:local:<token>` envelopes.
+    Only hashes/ciphertext are stored; legacy unprefixed plaintext rows remain
+    readable and are replaced on next write. Without a master key local mode
+    preserves legacy plaintext storage and reports `secret_encryption=false`.
+  - `command`: runs `JAMBU_OAUTH_KEY_PROVIDER_COMMAND` per operation over
+    stdin/stdout JSON (`create_signing_key`, `sign_rs256`, `encrypt`,
+    `decrypt`; timeout `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT` default 15 s).
+    OAuth signing keys store only the provider `kid`, opaque `key_ref` and
+    provider tag (`JAMBU_OAUTH_KEY_PROVIDER_NAME`, default `command`) in
+    `oauth_signing_keys` (migrated column); JWT RS256 signatures are produced
+    by provider `sign_rs256` and private PEM never enters SQLite. Rotation
+    mints a new provider key and keeps retired public JWKs in grace/JWKS; a
+    provider mismatch with the active key fails closed with OAuth
+    `server_error`/HTTP 500 (`rotate-key` after switching providers).
+  - `module:attr`: imports a `KeyProvider` factory/class and validates required
+    methods (`create_rsa_signing_key`, `sign_rs256`, `encrypt_secret`,
+    `decrypt_secret`, non-empty `name`).
+  Secret envelopes carry the provider tag; decryption is bound to the active
+  provider and fails closed on provider mismatch or tampering. `auth_server_status()`
+  reports non-secret `key_provider` metadata (`name`, `kind`,
+  `secret_encryption`, master-key/command flags). Password/recovery hashes
+  remain PBKDF2/SHA-256 separately.
+- **Legacy CI repairs (now all green):**
+  - Backend matrix reduced to Python 3.10–3.12 (`mcp>=1.0,<2` requires >=3.10;
+    Python 3.9 entry could never install); `pyproject.toml` requires-python,
+    classifiers, README and requirements updated to Python >=3.10.
+  - Backend integration job installs the runtime deps `test_engine.py`
+    imports (`sqlite-vec`, `cryptography`, `PyJWT`, `python-dotenv`,
+    `python-multipart`, `httpx-socks`, `mcp<2`, `markdownify`, etc.).
+  - `DockerSandbox`: temp directory chmod `0755` and code file `0644` so the
+    container's uid 1000 can read the bind mount; Docker sandbox now prepends
+    the same `SANDBOX_PREAMBLE` import/open guard as the subprocess sandbox
+    (previously `import os` succeeded inside Docker and failed the security
+    test).
+  - `tools/mcp/generate_docs.py` prefers raw source annotation strings so
+    generated `docs/MCP_TOOLS.md` is identical on Python 3.10 and 3.14
+    (`get_type_hints` on 3.10 synthesizes `Optional[...]` for `x: str = None`).
+  - Frontend `SettingsPanel` tests use `waitFor` for async-loaded default
+    provider/MoA provider attributes instead of racing initial render.
+  - Lint job installs `browser-app` deps before `npx tsc --noEmit`; audit
+    workflow granted `pull-requests/issues: write` for PR summary comments.
+  - `docs/code_health_baseline.json` refreshed to current accepted debt
+    (files 306, debug_prints 40, long_files 4, long_functions 15,
+    docstring_ratio 0.5734, silent_excepts 0, duplicate_definitions 0); the
+    no-new-regression gate now passes and still blocks future regressions.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_key_provider.py` — **5 passed**: local AES-256-GCM
+  round-trip/context/wrong-key/key-file/invalid-key tests; local RSA
+  create/sign/verify; master-key at-rest encryption of signing key/TOTP/
+  passkey material + passkey login/token issuance/CLI status; legacy plaintext
+  compatibility after enabling master key; fake `command` KMS plugin
+  end-to-end (KMS holds private key, DB stores opaque `kms:<kid>` refs, RS256
+  JWT mint/validate, rotation/JWKS grace, encrypted TOTP/passkey, status
+  metadata); `module:attr` plugin load + invalid provider config errors.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3212 passed, 15 skipped, 0 failed** (97.62 s final run after all
+  key-provider/CI-repair code changes).
+- **Final remote GitHub Actions evidence (commit `160a050`):**
+  `test` workflow run
+  [49886472188](https://github.com/pmaero-byte/jambubrowser/actions/runs/49886472188)
+  — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+  Backend tests Python 3.10 / 3.11 / 3.12, Backend integration (live API)
+  **27 passed**, and Linux netns egress isolation + OAuth/TOTP (live) job
+  `153735670468` with egress **9 passed, 1 skipped** and OAuth/OIDC/TOTP/
+  recovery/signup-reset/WebAuthn/key-provider **41 passed** in 24.05 s.
+  `Jambubrowser Audit` workflow run
+  [49886472186](https://github.com/pmaero-byte/jambubrowser/actions/runs/49886472186)
+  also **success** (PR audit comment permission fixed).
+
+**Remaining limits.** The `local` provider only encrypts at rest when a master
+key env/file is configured (default remains legacy plaintext for backwards
+compatibility); no vendor-specific AWS/Azure/GCP KMS SDK is bundled — external
+HSM/KMS integration uses the documented JSON `command` protocol or a Python
+`module:attr` provider, tested against an in-repo fake KMS script rather than a
+real cloud KMS. Switching providers is fail-closed and requires rotating the
+active signing key. Master-key rotation/re-encryption tooling for existing
+ciphertext is not implemented (decrypt with old key + re-encrypt/rotate master
+key migration is manual). Other non-auth gaps remain: email
+template/change-email/resend/CAPTCHA/per-IP throttling not added; WebAuthn
+attestation trust chains beyond `none`/`packed` not evaluated; username-first
+passkey flow; SQLite metadata store. Real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance.
