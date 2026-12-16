@@ -80,9 +80,10 @@ def _expected_tool_names() -> set[str]:
         "dcm_earnings", "dcm_settlement_log",
         # MeshPay (2)
         "meshpay_audit", "meshpay_anchor",
-        # Browser Sessions (7)
+        # Browser Sessions (8)
         "browser_session_open", "browser_session_snapshot", "browser_session_act",
         "browser_session_receipts", "browser_session_close",
+        "browser_session_navigate",
         "browser_session_run", "browser_test_flow",
         # Browser Testing / Planning (3)
         "browser_test_plan", "browser_test_matrix", "browser_export_playwright",

@@ -373,10 +373,17 @@ Allowed actions:
 {{"action": "check", "ref": "@e6", "reason": "why"}}
 {{"action": "uncheck", "ref": "@e6", "reason": "why"}}
 {{"action": "hover", "ref": "@e7", "reason": "why"}}
+{{"action": "dblclick", "ref": "@e8", "reason": "why"}}
+{{"action": "wheel", "ref": "@e8", "dx": 0, "dy": -240, "reason": "why"}}
+{{"action": "set_range", "ref": "@e9", "value": 50, "reason": "why"}}
+{{"action": "navigate", "url": "https://example.com/next", "reason": "why"}}
+{{"action": "upload", "ref": "@e10", "files": ["/path/file.pdf"], "reason": "why"}}
 {{"action": "done", "answer": "what you accomplished or why you stopped"}}
 
 Rules:
 - Use only refs that appear in the current catalog. Never guess a ref.
+- press may omit ref to press the key on the focused page (e.g. Escape).
+- drag requires approve=true and is refused by this tool without an operator.
 - If the goal is already answered by the page text, return done.
 - If you hit a CAPTCHA, login wall or 2FA prompt, return done with an explanation; do not try to bypass it.
 - Do not repeat an action that just failed; choose a different element or return done.
@@ -547,10 +554,42 @@ async def browser_task(
             elif kind == "press":
                 pressed = action.get("key") or action.get("text") or "Enter"
                 await session.act("press", ref, key=str(pressed))
-                history.append(f"#{i + 1} press {ref} {pressed}: {action.get('reason', '')}")
-            elif kind in ("check", "uncheck", "hover"):
+                where = ref or "page"
+                history.append(f"#{i + 1} press {where} {pressed}: {action.get('reason', '')}")
+            elif kind in ("check", "uncheck", "hover", "dblclick"):
                 await session.act(kind, ref)
                 history.append(f"#{i + 1} {kind} {ref}: {action.get('reason', '')}")
+            elif kind == "wheel":
+                dx = float(action.get("dx", 0) or 0)
+                dy = float(action.get("dy", 0) or 0)
+                await session.act("wheel", ref, dx=dx, dy=dy)
+                history.append(f"#{i + 1} wheel {ref}: {action.get('reason', '')}")
+            elif kind == "set_range":
+                chosen = action.get("value")
+                if chosen is None or str(chosen) == "":
+                    chosen = action.get("text") or ""
+                await session.act("set_range", ref, value=str(chosen))
+                history.append(f"#{i + 1} set_range {ref}: {action.get('reason', '')}")
+            elif kind == "drag":
+                to = action.get("to") or action.get("end") or {}
+                await session.act("drag", ref, to=to)
+                history.append(f"#{i + 1} drag {ref}: {action.get('reason', '')}")
+            elif kind == "navigate":
+                target_url = str(action.get("url") or action.get("text") or "").strip()
+                if not target_url:
+                    history.append(f"#{i + 1} navigate: missing url")
+                    continue
+                await session.navigate(target_url)
+                history.append(f"#{i + 1} navigate {target_url[:120]}: {action.get('reason', '')}")
+            elif kind == "upload":
+                raw_files = action.get("files")
+                if isinstance(raw_files, str):
+                    raw_files = [f.strip() for f in raw_files.split(",") if f.strip()]
+                if not isinstance(raw_files, list) or not raw_files:
+                    history.append(f"#{i + 1} upload: missing files list")
+                    continue
+                await session.act("upload", ref, files=[str(f) for f in raw_files])
+                history.append(f"#{i + 1} upload {ref}: {action.get('reason', '')}")
             else:
                 history.append(f"#{i + 1} unsupported action {kind!r}")
         return {

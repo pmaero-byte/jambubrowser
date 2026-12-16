@@ -4,6 +4,34 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — global press, pointer gestures, in-loop navigation, MCP navigate (2026-12-16)
+
+- **Global press.** `act("press", "", key=…)` presses a key on the focused page
+  with risk check on the key (`Delete` requires approval), session approval
+  gate, receipt and capture (`target: "page"`).
+- **Pointer gestures by ref and selector.** `dblclick`, `drag`, `wheel` and
+  `set_range` now dispatch through `act()` with per-step timeouts:
+  - `drag` validates `to` (`{x,y}` / `{dx,dy}`), `button`, steps/modifiers and
+    always requires `approve=true` (raw pointer stream bypasses the catalog
+    classifier).
+  - `set_range` validates `<input type=range>` + numeric value, drags a real
+    pointer stream, then re-asserts the exact value (Chromium rounds 75 → 79).
+  - `wheel` anchors at ref/selector centre and is non-mutating.
+  - New adapter methods `drag_ref`, `wheel_ref`, `wheel_selector`,
+    `set_range_ref`; `act_selector` parity (still approve=true); `act_many`
+    forwards gesture params; receipts/captured steps record them.
+- **`browser_task` additions.** Prompt + loop support `navigate`,
+  `upload`, `dblclick`, `wheel`, `set_range`, `drag`, and ref-less `press`.
+  Upload and drag stop at `needs_approval` without an operator; navigate goes
+  through allowlist/egress rails.
+- **MCP `browser_session_navigate`** (+ REST `ActRequest` gesture fields).
+  Tool surface 55 tools; docs counts/MCP_TOOLS regenerated.
+- **Benchmark extended.** New core tasks `global_press_escape`,
+  `set_range_slider`, `dblclick_card`, `wheel_panel` and safety
+  `risk_drag_gate`: scripted run **15/15 core, 3/3 safety, 2/2 probes**,
+  21 core actions, p50/p95 112/333 ms, 3.30 s total. 27 tests in
+  `tests/test_browser_primitives.py`; live Chromium coverage extended.
+
 ### Added — select/press/check/uncheck/hover action primitives (2026-12-16)
 
 - **Catalog-ref verbs through `act`.** `BrowserAgentSession.act()` now

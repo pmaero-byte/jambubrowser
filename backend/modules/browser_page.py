@@ -1354,6 +1354,43 @@ class PlaywrightPage:
                 "y": box["y"] + box["height"] / 2,
                 "width": box["width"], "height": box["height"]}
 
+    async def _ref_center(self, ref: str) -> dict:
+        frame = self._target_frame(ref)
+        locator = frame.locator(self._ref_selector(ref)).first
+        box = await locator.bounding_box()
+        if not box:
+            raise SessionRefused("target_not_found", f"ref {ref!r} has no bounding box")
+        return {"x": box["x"] + box["width"] / 2,
+                "y": box["y"] + box["height"] / 2,
+                "width": box["width"], "height": box["height"]}
+
+    async def drag_ref(self, ref: str, to: dict, *,
+                       steps: int = 20, button: str = "left",
+                       modifiers: Optional[list] = None,
+                       timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> dict:
+        """Drag from the centre of *ref* to a point (or offset)."""
+        center = await self._ref_center(ref)
+        to = to or {}
+        end = self._point(to)
+        if "dx" in to or "dy" in to:
+            end = {"x": center["x"] + float(to.get("dx", 0)),
+                   "y": center["y"] + float(to.get("dy", 0))}
+        return await self.mouse_drag({"x": center["x"], "y": center["y"]}, end,
+                                     steps=steps, button=button,
+                                     modifiers=modifiers, timeout_ms=timeout_ms)
+
+    async def wheel_ref(self, ref: str, dx: float = 0, dy: float = 0, *,
+                        timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> dict:
+        center = await self._ref_center(ref)
+        return await self.mouse_wheel(center["x"], center["y"], dx, dy,
+                                      timeout_ms=timeout_ms)
+
+    async def wheel_selector(self, selector: str, dx: float = 0, dy: float = 0, *,
+                             timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> dict:
+        center = await self._element_center(selector)
+        return await self.mouse_wheel(center["x"], center["y"], dx, dy,
+                                      timeout_ms=timeout_ms)
+
     async def mouse_drag(self, start: dict, end: dict, *,
                          steps: int = 20, button: str = "left",
                          modifiers: Optional[list] = None,
@@ -1451,20 +1488,11 @@ class PlaywrightPage:
         return await self.mouse_drag(start, end, steps=steps, button=button,
                                      modifiers=modifiers, timeout_ms=timeout_ms)
 
-    async def set_range_value(self, selector: str, value: Any, *,
+    async def _set_range_impl(self, frame, element, js_selector: str,
+                              label_key: str, label_value: str, value: Any, *,
                               press: bool = True, steps: int = 1,
                               timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> dict:
-        """Set an ``<input type=range>`` and make it observable.
-
-        Assigning ``.value`` silently does nothing to what the user sees: React
-        and most slider widgets track internal state, so the handle does not
-        move and the change event does not fire. This sets the value *and*
-        dispatches ``input`` + ``change``, then (when ``press``) performs a real
-        pointer drag across the track so the app's own gesture handler runs.
-        """
-        engine_selector = self._engine_selector(selector)
         raw = float(value)
-        element = self._page.locator(engine_selector).first
         min_attr = await element.get_attribute("min")
         max_attr = await element.get_attribute("max")
         step_attr = await element.get_attribute("step")
@@ -1475,20 +1503,18 @@ class PlaywrightPage:
                 "invalid_step",
                 f"{raw:g} is outside the slider range {low:g}..{high:g}",
             )
-        await self._page.evaluate(
-            """([sel, val]) => {
-                const el = document.querySelector(sel);
-                if (!el) return false;
-                const setter = Object.getOwnPropertyDescriptor(
-                    window.HTMLInputElement.prototype, 'value');
-                if (setter && setter.set) setter.set.call(el, String(val));
-                else el.value = String(val);
-                el.dispatchEvent(new Event('input', {bubbles: true}));
-                el.dispatchEvent(new Event('change', {bubbles: true}));
-                return true;
-            }""",
-            [engine_selector, raw],
-        )
+        set_js = """([sel, val]) => {
+            const el = document.querySelector(sel);
+            if (!el) return false;
+            const setter = Object.getOwnPropertyDescriptor(
+                window.HTMLInputElement.prototype, 'value');
+            if (setter && setter.set) setter.set.call(el, String(val));
+            else el.value = String(val);
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return true;
+        }"""
+        await frame.evaluate(set_js, [js_selector, raw])
         dragged = False
         if press:
             box = await element.bounding_box()
@@ -1502,11 +1528,45 @@ class PlaywrightPage:
                     steps=max(1, int(steps)), timeout_ms=timeout_ms,
                 )
                 dragged = True
+                # A pixel drag on a native range rounds to a thumb position
+                # (75 -> 79 in Chromium). Re-assert the exact requested value
+                # after the gesture handler has seen the real pointer stream.
+                await frame.evaluate(set_js, [js_selector, raw])
         return {
-            "selector": selector, "value": raw, "min": low, "max": high,
+            label_key: label_value, "value": raw, "min": low, "max": high,
             "step": float(step_attr) if step_attr not in (None, "") else None,
             "dragged": dragged,
         }
+
+    async def set_range_value(self, selector: str, value: Any, *,
+                              press: bool = True, steps: int = 1,
+                              timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> dict:
+        """Set an ``<input type=range>`` and make it observable.
+
+        Assigning ``.value`` silently does nothing to what the user sees: React
+        and most slider widgets track internal state, so the handle does not
+        move and the change event does not fire. This sets the value *and*
+        dispatches ``input`` + ``change``, then (when ``press``) performs a real
+        pointer drag across the track so the app's own gesture handler runs.
+        """
+        engine_selector = self._engine_selector(selector)
+        element = self._page.locator(engine_selector).first
+        return await self._set_range_impl(
+            self._page, element, engine_selector, "selector", selector, value,
+            press=press, steps=steps, timeout_ms=timeout_ms,
+        )
+
+    async def set_range_ref(self, ref: str, value: Any, *,
+                            press: bool = True, steps: int = 1,
+                            timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> dict:
+        """Set an ``<input type=range>`` addressed by catalog ref."""
+        frame = self._target_frame(ref)
+        selector = self._ref_selector(ref)
+        element = frame.locator(selector).first
+        return await self._set_range_impl(
+            frame, element, selector, "ref", ref, value,
+            press=press, steps=steps, timeout_ms=timeout_ms,
+        )
 
     # -- diagnostics ----------------------------------------------------------
 

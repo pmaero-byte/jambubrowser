@@ -2,7 +2,7 @@
 
 Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/generate_docs.py`. Do not edit by hand — re-run the generator after adding or renaming a tool.
 
-**Total tools:** 54
+**Total tools:** 55
 
 ## Table of contents
 
@@ -14,6 +14,7 @@ Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/genera
 - [`browser_session_act`](#browser_session_act)
 - [`browser_session_act_batch`](#browser_session_act_batch)
 - [`browser_session_close`](#browser_session_close)
+- [`browser_session_navigate`](#browser_session_navigate)
 - [`browser_session_open`](#browser_session_open)
 - [`browser_session_receipts`](#browser_session_receipts)
 - [`browser_session_run`](#browser_session_run)
@@ -213,6 +214,24 @@ Close a browser session (ephemeral context is torn down).
 
 Args:
     session_id: Session id
+
+### `browser_session_navigate`
+
+**Signature**
+
+```python
+browser_session_navigate(session_id: str, url: str)
+```
+
+**Description**
+
+Navigate an open hardened browser session to a URL. The allowlist and
+egress policy are enforced before the request; redirects landing outside
+the allowlist are reverted. A blocked navigation returns the refusal.
+
+Args:
+    session_id: Session id
+    url: Target URL (must be inside the session's allowlist)
 
 ### `browser_session_open`
 

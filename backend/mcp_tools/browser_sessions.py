@@ -346,6 +346,28 @@ async def browser_session_receipts(session_id: str) -> str:
     return "\n".join(lines)
 
 
+async def browser_session_navigate(session_id: str, url: str) -> str:
+    """
+    Navigate an open hardened browser session to a URL. The allowlist and
+    egress policy are enforced before the request; redirects landing outside
+    the allowlist are reverted. A blocked navigation returns the refusal.
+
+    Args:
+        session_id: Session id
+        url: Target URL (must be inside the session's allowlist)
+    """
+    if not (url or "").strip():
+        return "url is required."
+    result = await _shared.call_engine(
+        "POST", f"/browser/sessions/{session_id}/navigate",
+        {"url": url.strip()}, timeout=60.0,
+    )
+    if "error" in result:
+        return f"Navigate refused/failed: {result['error']}"
+    step = result.get("step") or {}
+    return f"Navigated to {result.get('url')} (step {step.get('seq', '?')})."
+
+
 async def browser_session_close(session_id: str) -> str:
     """
     Close a browser session (ephemeral context is torn down).
@@ -363,11 +385,12 @@ async def browser_session_close(session_id: str) -> str:
 
 
 def register(mcp) -> None:
-    """Register all 8 browser_sessions tools with the server."""
+    """Register all 9 browser_sessions tools with the server."""
     mcp.tool()(browser_session_open)
     mcp.tool()(browser_session_snapshot)
     mcp.tool()(browser_session_act)
     mcp.tool()(browser_session_act_batch)
+    mcp.tool()(browser_session_navigate)
     mcp.tool()(browser_session_telemetry)
     mcp.tool()(browser_token_savings)
     mcp.tool()(browser_session_receipts)

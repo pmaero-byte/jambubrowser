@@ -815,6 +815,37 @@ class BrowserAgentSession:
             return await self.act_selector(action, selector, text=text,
                                            approve=approve, timeout=wait_ms,
                                            value=value, key=key, **extra)
+        if action == "press" and not ref:
+            # Global key press (no catalog ref): Escape to dismiss a dialog,
+            # Tab to move focus, or Enter to submit the focused control.
+            pressed_key = key or text or "Enter"
+            risk = classify_risk(pressed_key)
+            if risk and not approve:
+                self._record(action, "blocked",
+                             detail=f"approval required (risky key: {risk!r})")
+                raise SessionRefused(
+                    "approval_required",
+                    f"pressing {pressed_key!r} looks irreversible ({risk!r}); "
+                    "re-send with approve=true",
+                )
+            if self.require_approval and not approve:
+                self._record(action, "blocked", detail="session requires approval")
+                raise SessionRefused(
+                    "approval_required",
+                    "session requires approve=true for input actions",
+                )
+            if not self.last_url:
+                try:
+                    self.last_url = await self.page.current_url()
+                except Exception:
+                    log.debug("current_url unavailable before global press",
+                              exc_info=True)
+            before_url = self.last_url
+            await self._call_optional("press", "", pressed_key, timeout_ms=wait_ms)
+            await self._settle_navigation(action, "", before_url)
+            step = self._record(action, "ok", detail=f"pressed {pressed_key[:40]}")
+            self._capture_step({"action": "press", "key": pressed_key, "target": "page"})
+            return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
 
         element = self.catalog.get(ref)
         if element is None:
@@ -855,6 +886,14 @@ class BrowserAgentSession:
         tag = (element.get("tag") or "").lower()
         role = (element.get("role") or "").lower()
         eltype = (element.get("type") or "").lower()
+        to = extra.get("to") if extra.get("to") is not None else extra.get("end")
+        dx = float(extra.get("dx", 0) or 0)
+        dy = float(extra.get("dy", 0) or 0)
+        gsteps = int(extra.get("steps", 20) or 20)
+        gbutton = str(extra.get("button") or "left").lower()
+        gmodifiers = extra.get("modifiers") or []
+        gpress = bool(extra.get("press", True))
+        slider_raw = value if value not in ("", None) else text
         if action == "select":
             if not (tag == "select" or role == "combobox"):
                 self._record(action, "blocked", ref=ref,
@@ -878,24 +917,43 @@ class BrowserAgentSession:
                     "invalid_target",
                     f"{action} requires a checkbox or radio, got <{tag}>",
                 )
-        elif action in ("drag", "wheel", "dblclick", "set_range"):
-            # Pointer gestures cannot be expressed as a catalog ref: they need
-            # coordinates or a geometry pair, and a rotation/zoom is defined by
-            # the movement, not by the element. They are dispatched by
-            # ``selector``/coordinates, so reaching here without one means the
-            # caller described the gesture with nothing to aim at.
-            raise SessionRefused(
-                "target_required",
-                f"'{action}' needs a 'selector' or coordinates ({action} "
-                f"is not a catalog-ref action)",
-            )
+        elif action == "drag":
+            if not isinstance(to, dict) or not (
+                    {"x", "y"} & set(to) or {"dx", "dy"} & set(to)):
+                self._record(action, "blocked", ref=ref,
+                             detail="drag requires a 'to' destination ({x,y} or {dx,dy})")
+                raise SessionRefused(
+                    "invalid_step",
+                    "drag requires a 'to' destination ({x,y} or {dx,dy})",
+                )
+            if gbutton not in ("left", "right", "middle"):
+                raise SessionRefused("invalid_step",
+                                     f"button must be left/right/middle, got {gbutton!r}")
+        elif action == "set_range":
+            if not (tag == "input" and eltype == "range"):
+                self._record(action, "blocked", ref=ref,
+                             detail=f"set_range requires <input type=range>, got <{tag}>")
+                raise SessionRefused(
+                    "invalid_target",
+                    f"set_range requires an <input type=range>, got <{tag}>",
+                )
+            if str(slider_raw).strip() == "":
+                self._record(action, "blocked", ref=ref,
+                             detail="set_range requires a value")
+                raise SessionRefused("invalid_step", "set_range requires a value")
+            try:
+                slider_value = float(str(slider_raw))
+            except (TypeError, ValueError):
+                self._record(action, "blocked", ref=ref,
+                             detail="set_range value must be numeric")
+                raise SessionRefused("invalid_step", "set_range value must be numeric")
 
         risk_parts = [element.get("name") or "", element.get("href") or ""]
         if action == "select":
             risk_parts.append(selected_value)
         elif action == "press":
             risk_parts.append(pressed_key)
-        risk = classify_risk(*risk_parts)
+        risk = None if action in ("hover", "wheel") else classify_risk(*risk_parts)
         if risk and not approve:
             self._record(action, "blocked", ref=ref,
                          detail=f"approval required (risky element: {risk!r})")
@@ -903,15 +961,23 @@ class BrowserAgentSession:
                 "approval_required",
                 f"element looks irreversible ({risk!r}); re-send with approve=true",
             )
-        # Hover is non-mutating; session-wide approval gates apply to actions
-        # that change page/form state.
-        if action != "hover" and self.require_approval and not approve:
+        if action == "drag" and not approve:
+            self._record(action, "blocked", ref=ref,
+                         detail="pointer drag requires approve=true")
+            raise SessionRefused(
+                "approval_required",
+                "pointer drag dispatches raw pointer movement the risk classifier "
+                "cannot see; re-send with approve=true",
+            )
+        # Hover/wheel are non-mutating; session-wide approval gates apply to
+        # actions that change page/form state or issue unclassified gestures.
+        if action not in ("hover", "wheel") and self.require_approval and not approve:
             self._record(action, "blocked", ref=ref, detail="session requires approval")
             raise SessionRefused(
                 "approval_required", "session requires approve=true for input actions",
             )
 
-        if action == "click":
+        if action in ("click", "dblclick"):
             self._guard_click_target(ref)  # may raise blocked_domain / unknown_ref
 
         before_url = self.last_url
@@ -931,6 +997,19 @@ class BrowserAgentSession:
                                       timeout_ms=wait_ms)
         elif action == "hover":
             await self._call_optional("hover", ref, timeout_ms=wait_ms)
+        elif action == "dblclick":
+            await self._call_optional("dblclick", ref, timeout_ms=wait_ms)
+        elif action == "drag":
+            await self._call_optional("drag_ref", ref, to, steps=gsteps,
+                                      button=gbutton, modifiers=gmodifiers,
+                                      timeout_ms=wait_ms)
+        elif action == "wheel":
+            await self._call_optional("wheel_ref", ref, dx=dx, dy=dy,
+                                      timeout_ms=wait_ms)
+        elif action == "set_range":
+            await self._call_optional("set_range_ref", ref, slider_value,
+                                      press=gpress, steps=gsteps,
+                                      timeout_ms=wait_ms)
         else:
             raise SessionRefused("target_required", f"'{action}' needs a selector")
         await self._settle_navigation(action, ref, before_url)
@@ -941,6 +1020,14 @@ class BrowserAgentSession:
             detail = f"selected {self._scrub(selected_value)[:60]}"
         elif action == "press":
             detail = f"pressed {pressed_key[:40]}"
+        elif action == "dblclick":
+            detail = "double-clicked"
+        elif action == "drag":
+            detail = f"dragged to {to}"
+        elif action == "wheel":
+            detail = f"wheeled dx={dx:g} dy={dy:g}"
+        elif action == "set_range":
+            detail = f"set range to {slider_value:g}"
         elif action in ("check", "uncheck", "hover"):
             detail = action
         else:
@@ -971,6 +1058,24 @@ class BrowserAgentSession:
                 "action": "press", "target": target, "ref": ref,
                 "key": pressed_key,
             })
+        elif action == "dblclick":
+            self._capture_step({"action": "dblclick", "target": target, "ref": ref})
+        elif action == "drag":
+            self._capture_step({
+                "action": "drag", "target": target, "ref": ref, "to": to,
+                "steps": gsteps, "button": gbutton,
+                **({"modifiers": gmodifiers} if gmodifiers else {}),
+            })
+        elif action == "wheel":
+            self._capture_step({
+                "action": "wheel", "target": target, "ref": ref,
+                "dx": dx, "dy": dy,
+            })
+        elif action == "set_range":
+            self._capture_step({
+                "action": "set_range", "target": target, "ref": ref,
+                "value": slider_value,
+            })
         elif action in ("check", "uncheck", "hover"):
             self._capture_step({"action": action, "target": target, "ref": ref})
         return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
@@ -999,10 +1104,12 @@ class BrowserAgentSession:
 
         Selectors address elements the snapshot never catalogs, so the risk
         classifier cannot see them — every selector action always requires
-        explicit approval. Supports click/type/select/press/check/uncheck/hover.
+        explicit approval. Supports click/type/select/press/check/uncheck/
+        hover/dblclick/drag/wheel/set_range.
         """
         if action not in ("click", "type", "select", "press", "check",
-                          "uncheck", "hover"):
+                          "uncheck", "hover", "dblclick", "drag", "wheel",
+                          "set_range"):
             raise SessionRefused("unknown_action", f"unsupported action: {action}")
         self._require_agent_control(action)
         if not (selector or "").strip():
@@ -1015,6 +1122,34 @@ class BrowserAgentSession:
             )
         if action == "select" and not (value or text).strip():
             raise SessionRefused("invalid_step", "select requires a non-empty option value")
+        selected_value = value or text
+        pressed_key = key or text or "Enter"
+        to = extra.get("to") if extra.get("to") is not None else extra.get("end")
+        dx = float(extra.get("dx", 0) or 0)
+        dy = float(extra.get("dy", 0) or 0)
+        gsteps = int(extra.get("steps", 20) or 20)
+        gbutton = str(extra.get("button") or "left").lower()
+        gmodifiers = extra.get("modifiers") or []
+        gpress = bool(extra.get("press", True))
+        slider_raw = value if value not in ("", None) else text
+        slider_value = 0.0
+        if action == "drag":
+            if not isinstance(to, dict) or not (
+                    {"x", "y"} & set(to) or {"dx", "dy"} & set(to)):
+                raise SessionRefused(
+                    "invalid_step",
+                    "drag requires a 'to' destination ({x,y} or {dx,dy})",
+                )
+            if gbutton not in ("left", "right", "middle"):
+                raise SessionRefused("invalid_step",
+                                     f"button must be left/right/middle, got {gbutton!r}")
+        elif action == "set_range":
+            if str(slider_raw).strip() == "":
+                raise SessionRefused("invalid_step", "set_range requires a value")
+            try:
+                slider_value = float(str(slider_raw))
+            except (TypeError, ValueError):
+                raise SessionRefused("invalid_step", "set_range value must be numeric")
         if not self.last_url:
             try:
                 self.last_url = await self.page.current_url()
@@ -1025,8 +1160,6 @@ class BrowserAgentSession:
                           exc_info=True)
         wait_ms = self._step_timeout_ms(timeout)
         before_url = self.last_url
-        selected_value = value or text
-        pressed_key = key or text or "Enter"
         if action == "click":
             await self._call_optional("click_selector", selector, timeout_ms=wait_ms)
         elif action == "type":
@@ -1041,8 +1174,21 @@ class BrowserAgentSession:
         elif action in ("check", "uncheck"):
             await self._call_optional("check_selector", selector,
                                       action == "check", timeout_ms=wait_ms)
-        else:
+        elif action == "hover":
             await self._call_optional("hover_selector", selector, timeout_ms=wait_ms)
+        elif action == "dblclick":
+            await self._call_optional("dblclick_selector", selector, timeout_ms=wait_ms)
+        elif action == "drag":
+            await self._call_optional("drag_selector", selector, to, steps=gsteps,
+                                      button=gbutton, modifiers=gmodifiers,
+                                      timeout_ms=wait_ms)
+        elif action == "wheel":
+            await self._call_optional("wheel_selector", selector, dx=dx, dy=dy,
+                                      timeout_ms=wait_ms)
+        elif action == "set_range":
+            await self._call_optional("set_range_value", selector, slider_value,
+                                      press=gpress, steps=gsteps,
+                                      timeout_ms=wait_ms)
         await self._settle_navigation(action, None, before_url)
         if action == "type" and text:
             detail = f"{selector[:60]} ← {len(text)} characters (redacted)"
@@ -1050,6 +1196,12 @@ class BrowserAgentSession:
             detail = f"{selector[:60]} ← {self._scrub(selected_value)[:40]}"
         elif action == "press":
             detail = f"{selector[:60]} ← {pressed_key[:40]}"
+        elif action == "drag":
+            detail = f"dragged {selector[:60]} to {to}"
+        elif action == "wheel":
+            detail = f"wheeled dx={dx:g} dy={dy:g} at {selector[:60]}"
+        elif action == "set_range":
+            detail = f"{selector[:60]} ← {slider_value:g}"
         else:
             detail = selector[:60]
         step = self._record(action, "ok", detail=detail)
@@ -1060,6 +1212,15 @@ class BrowserAgentSession:
             captured["value"] = self._scrub(selected_value)
         elif action == "press":
             captured["key"] = pressed_key
+        elif action == "drag":
+            captured["to"] = to
+            captured["steps"] = gsteps
+            captured["button"] = gbutton
+        elif action == "wheel":
+            captured["dx"] = dx
+            captured["dy"] = dy
+        elif action == "set_range":
+            captured["value"] = slider_value
         self._capture_step(captured)
         return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
 
@@ -1177,6 +1338,12 @@ class BrowserAgentSession:
             wants_approve = bool(item.get("approve", approve))
             try:
                 if action in _ACT_ACTIONS:
+                    gesture: dict = {
+                        k: item[k] for k in (
+                            "to", "end", "dx", "dy", "steps", "button",
+                            "modifiers", "press", "x", "y",
+                        ) if k in item
+                    }
                     extra = await self.act(
                         action, ref,
                         text=str(item.get("text", "") or ""),
@@ -1186,6 +1353,8 @@ class BrowserAgentSession:
                         selector=str(item.get("selector") or ""),
                         files=item.get("files"),
                         dialog=item.get("dialog", ""),
+                        timeout=item.get("timeout"),
+                        **gesture,
                     )
                 else:
                     # Everything the flow runner understands (press, select,

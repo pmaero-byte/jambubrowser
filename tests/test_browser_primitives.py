@@ -43,6 +43,10 @@ class RichFakePage:
                  "name": "Continue", "href": "", "value": ""},
                 {"ref": "@e4", "tag": "input", "role": "", "type": "search",
                  "name": "Search products", "href": "", "value": ""},
+                {"ref": "@e5", "tag": "input", "role": "", "type": "range",
+                 "name": "Volume", "href": "", "value": "10"},
+                {"ref": "@e6", "tag": "textarea", "role": "", "type": "",
+                 "name": "Notes panel", "href": "", "value": ""},
             ],
         }
 
@@ -54,8 +58,41 @@ class RichFakePage:
             "@e2": {"tag": "input", "role": "", "name": "Accept terms"},
             "@e3": {"tag": "button", "role": "", "name": "Continue"},
             "@e4": {"tag": "input", "role": "", "name": "Search products"},
+            "@e5": {"tag": "input", "role": "", "name": "Volume"},
+            "@e6": {"tag": "textarea", "role": "", "name": "Notes panel"},
         }
         return mapping.get(ref)
+
+    async def dblclick(self, ref, *, timeout_ms=10000):
+        self.calls.append(("dblclick", ref, timeout_ms))
+
+    async def drag_ref(self, ref, to, *, steps=20, button="left",
+                       modifiers=None, timeout_ms=10000):
+        self.calls.append(("drag_ref", ref, to, steps, button, modifiers,
+                           timeout_ms))
+
+    async def wheel_ref(self, ref, *, dx=0, dy=0, timeout_ms=10000):
+        self.calls.append(("wheel_ref", ref, dx, dy, timeout_ms))
+
+    async def set_range_ref(self, ref, value, *, press=True, steps=1,
+                            timeout_ms=10000):
+        self.calls.append(("set_range_ref", ref, value, press, steps, timeout_ms))
+
+    async def dblclick_selector(self, selector, *, timeout_ms=10000):
+        self.calls.append(("dblclick_selector", selector, timeout_ms))
+
+    async def drag_selector(self, selector, to, *, steps=20, button="left",
+                            modifiers=None, timeout_ms=10000):
+        self.calls.append(("drag_selector", selector, to, steps, button,
+                           modifiers, timeout_ms))
+
+    async def wheel_selector(self, selector, *, dx=0, dy=0, timeout_ms=10000):
+        self.calls.append(("wheel_selector", selector, dx, dy, timeout_ms))
+
+    async def set_range_value(self, selector, value, *, press=True, steps=1,
+                              timeout_ms=10000):
+        self.calls.append(("set_range_value", selector, value, press, steps,
+                           timeout_ms))
 
     async def select_option(self, ref, value, *, timeout_ms=10000):
         self.calls.append(("select_option", ref, value, timeout_ms))
@@ -231,9 +268,11 @@ class _TaskSession:
 
     def __init__(self):
         self.calls: list[dict] = []
+        self.navigations: list[str] = []
         self.catalog = {"@e1": {"name": "Plan"}}
 
     async def navigate(self, url):
+        self.navigations.append(url)
         self.last_url = url
 
     async def snapshot(self):
@@ -307,6 +346,152 @@ class TestBrowserTaskVerbForwarding:
         for verb in ("select", "press", "check", "uncheck", "hover"):
             assert f'"action": "{verb}"' in _BROWSER_TASK_PROMPT
 
+    def test_pointer_navigate_upload_forwarded(self, monkeypatch):
+        import backend.llm as llm_mod
+        import backend.modules.browser_agent as agent_mod
+        from backend.agent.builtin_tools import browser_task
+
+        session = _TaskSession()
+        service = _Service(session)
+        replies = [
+            '{"action": "press", "key": "Escape", "reason": "close"}',
+            '{"action": "dblclick", "ref": "@e3", "reason": "open"}',
+            '{"action": "wheel", "ref": "@e3", "dx": 0, "dy": 120, "reason": "scroll"}',
+            '{"action": "set_range", "ref": "@e1", "value": 75, "reason": "set"}',
+            '{"action": "drag", "ref": "@e3", "to": {"dx": 40, "dy": 0}, "reason": "move"}',
+            '{"action": "upload", "ref": "@e3", "files": ["/tmp/a.pdf"], "reason": "attach"}',
+            '{"action": "navigate", "url": "https://example.com/next", "reason": "go"}',
+            '{"action": "done", "answer": "done"}',
+        ]
+        monkeypatch.setattr(agent_mod, "get_browser_agent_service", lambda: service)
+        monkeypatch.setattr(llm_mod, "get_default", lambda: _Replies(replies))
+        result = run(browser_task("https://example.com/", "exercise verbs"))
+        assert result["status"] == "done"
+        assert session.calls[0] == {
+            "action": "press", "ref": "", "key": "Escape"}
+        assert session.calls[1] == {"action": "dblclick", "ref": "@e3"}
+        assert session.calls[2] == {
+            "action": "wheel", "ref": "@e3", "dx": 0.0, "dy": 120.0}
+        assert session.calls[3] == {
+            "action": "set_range", "ref": "@e1", "value": "75"}
+        assert session.calls[4] == {
+            "action": "drag", "ref": "@e3", "to": {"dx": 40, "dy": 0}}
+        assert session.calls[5] == {
+            "action": "upload", "ref": "@e3", "files": ["/tmp/a.pdf"]}
+        assert session.navigations == [
+            "https://example.com/", "https://example.com/next"]
+
+
+class TestGlobalPressAndPointerPrimitives:
+    def test_global_press_dispatch_and_gates(self):
+        s, page = session(require_approval=False)
+        out = run(s.act("press", "", key="Escape"))
+        assert out["outcome"] == "ok"
+        assert page.calls[-1][:3] == ("press", "", "Escape")
+        assert s.recorded_steps[-1] == {
+            "action": "press", "key": "Escape", "target": "page"}
+
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("press", "", key="Delete"))
+        assert e.value.reason == "approval_required"
+        run(s.act("press", "", key="Delete", approve=True))
+        assert page.calls[-1][:3] == ("press", "", "Delete")
+
+        strict, _ = session(require_approval=True)
+        with pytest.raises(SessionRefused) as e:
+            run(strict.act("press", "", key="Escape"))
+        assert e.value.reason == "approval_required"
+        run(strict.act("press", "", key="Escape", approve=True))
+        assert strict.steps[-1].action == "press"
+
+    def test_dblclick_by_ref_and_selector(self):
+        s, page = session(require_approval=False)
+        run(s.act("dblclick", "@e3", timeout=1200))
+        assert page.calls[-1] == ("dblclick", "@e3", 1200)
+        assert s.recorded_steps[-1] == {
+            "action": "dblclick", "target": "Continue", "ref": "@e3"}
+        strict, spage = session(require_approval=True)
+        with pytest.raises(SessionRefused) as e:
+            run(strict.act("dblclick", "@e3"))
+        assert e.value.reason == "approval_required"
+        run(strict.act("dblclick", "@e3", approve=True))
+        run(strict.act("dblclick", "", selector="#card", approve=True))
+        assert spage.calls[-2][:2] == ("dblclick", "@e3")
+        assert spage.calls[-1][:2] == ("dblclick_selector", "#card")
+        assert strict.recorded_steps[-1] == {
+            "action": "dblclick", "selector": "#card"}
+
+    def test_wheel_by_ref_and_selector(self):
+        s, page = session(require_approval=True)
+        run(s.act("wheel", "@e6", dx=0, dy=120, timeout=800))
+        assert page.calls[-1] == ("wheel_ref", "@e6", 0.0, 120.0, 800)
+        assert s.recorded_steps[-1] == {
+            "action": "wheel", "target": "Notes panel", "ref": "@e6",
+            "dx": 0.0, "dy": 120.0}
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("wheel", "", selector="#notes"))
+        assert e.value.reason == "approval_required"
+        run(s.act("wheel", "", selector="#notes", dx=0, dy=-50, approve=True))
+        assert page.calls[-1][:4] == ("wheel_selector", "#notes", 0.0, -50.0)
+
+    def test_set_range_by_ref_and_selector(self):
+        s, page = session(require_approval=False)
+        run(s.act("set_range", "@e5", value="75"))
+        assert page.calls[-1][:3] == ("set_range_ref", "@e5", 75.0)
+        assert s.recorded_steps[-1] == {
+            "action": "set_range", "target": "Volume", "ref": "@e5",
+            "value": 75.0}
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("set_range", "@e3", value="5"))
+        assert e.value.reason == "invalid_target"
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("set_range", "@e5", value=""))
+        assert e.value.reason == "invalid_step"
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("set_range", "@e5", value="loud"))
+        assert e.value.reason == "invalid_step"
+
+        strict, spage = session(require_approval=True)
+        with pytest.raises(SessionRefused) as e:
+            run(strict.act("set_range", "@e5", value=10))
+        assert e.value.reason == "approval_required"
+        run(strict.act("set_range", "@e5", value=10, approve=True))
+        run(strict.act("set_range", "", selector="#vol", value=10, approve=True))
+        assert spage.calls[-2][:3] == ("set_range_ref", "@e5", 10.0)
+        assert spage.calls[-1][:3] == ("set_range_value", "#vol", 10.0)
+
+    def test_drag_by_ref_requires_destination_and_approval(self):
+        s, page = session(require_approval=False)
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("drag", "@e3", to={"dx": 40}))
+        assert e.value.reason == "approval_required"
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("drag", "@e3", to={}, approve=True))
+        assert e.value.reason == "invalid_step"
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("drag", "@e3", to={"dx": 40}, button="thumb", approve=True))
+        assert e.value.reason == "invalid_step"
+        run(s.act("drag", "@e3", to={"dx": 40}, steps=5, button="right",
+                  modifiers=["Shift"], approve=True, timeout=500))
+        assert page.calls[-1] == ("drag_ref", "@e3", {"dx": 40}, 5, "right",
+                                  ["Shift"], 500)
+        assert s.recorded_steps[-1]["action"] == "drag"
+        assert s.recorded_steps[-1]["to"] == {"dx": 40}
+
+    def test_drag_and_pointer_selector_verbs(self):
+        s, page = session(require_approval=False)
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("drag", "", selector="#pad", to={"dx": 10}))
+        assert e.value.reason == "approval_required"
+        run(s.act("drag", "", selector="#pad", to={"dx": 10}, approve=True))
+        assert page.calls[-1][:3] == ("drag_selector", "#pad", {"dx": 10})
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("drag", "", selector="#pad", approve=True))
+        assert e.value.reason == "invalid_step"
+        with pytest.raises(SessionRefused) as e:
+            run(s.act("set_range", "", selector="#vol", approve=True))
+        assert e.value.reason == "invalid_step"
+
 
 class TestRestAndMcpForwarding:
     def test_act_request_accepts_value_and_key(self):
@@ -315,6 +500,28 @@ class TestRestAndMcpForwarding:
         assert req.value == "Team" and req.key == ""
         req2 = ActRequest(action="press", ref="@e2", key="Enter")
         assert req2.key == "Enter"
+        req3 = ActRequest(action="drag", ref="@e3", to={"dx": 20}, steps=5,
+                          button="left", modifiers=["Shift"], press=False)
+        assert req3.to == {"dx": 20} and req3.steps == 5
+        req4 = ActRequest(action="wheel", ref="@e1", dx=0, dy=-120)
+        assert req4.dx == 0 and req4.dy == -120
+
+    def test_mcp_browser_session_navigate(self, monkeypatch):
+        from backend.mcp_tools import _shared
+        from backend.mcp_tools.browser_sessions import browser_session_navigate
+        calls = []
+
+        async def fake(method, path, json_data=None, timeout=60.0):
+            calls.append({"method": method, "path": path, "json": json_data})
+            return {"url": "https://example.com/next", "step": {"seq": 4}}
+
+        monkeypatch.setattr(_shared, "call_engine", fake)
+        out = run(browser_session_navigate("bs-1", "https://example.com/next"))
+        assert "Navigated to https://example.com/next" in out
+        assert calls[-1] == {
+            "method": "POST", "path": "/browser/sessions/bs-1/navigate",
+            "json": {"url": "https://example.com/next"}}
+        assert "url is required" in run(browser_session_navigate("bs-1", " "))
 
     def test_mcp_browser_session_act_forwards_value_and_key(self, monkeypatch):
         from backend.mcp_tools import _shared

@@ -141,6 +141,14 @@ class ActRequest(BaseModel):
     selector: str = ""
     files: Optional[list[str]] = None
     dialog: Optional[str] = None
+    # Optional gesture parameters for drag/wheel/dblclick/set_range.
+    to: Optional[dict] = None
+    dx: Optional[float] = None
+    dy: Optional[float] = None
+    steps: Optional[int] = None
+    button: Optional[str] = None
+    modifiers: Optional[list[str]] = None
+    press: Optional[bool] = None
     # Per-step wait budget in ms. Previously read and then ignored by every
     # action except wait/api/download, so a "this must not be here" assertion
     # always cost the full default.
@@ -418,11 +426,17 @@ async def session_gaps(session_id: str, probe: Optional[bool] = None):
 @router.post("/{session_id}/act")
 async def act(session_id: str, req: ActRequest):
     session = _get(session_id)
+    gesture = {
+        k: v for k, v in {
+            "to": req.to, "dx": req.dx, "dy": req.dy, "steps": req.steps,
+            "button": req.button, "modifiers": req.modifiers, "press": req.press,
+        }.items() if v is not None
+    }
     try:
         return await session.act(
             req.action, req.ref, text=req.text, approve=req.approve,
             selector=req.selector, files=req.files, dialog=req.dialog,
-            timeout=req.timeout, value=req.value, key=req.key,
+            timeout=req.timeout, value=req.value, key=req.key, **gesture,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)

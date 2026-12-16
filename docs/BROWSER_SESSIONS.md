@@ -22,8 +22,9 @@ POST /browser/sessions/{id}/evidence                  # signed bundle (E3)
 DELETE /browser/sessions/{id}
 ```
 
-MCP tools mirror it: `browser_session_open`, `browser_session_snapshot`,
-`browser_session_act`, `browser_session_receipts`, `browser_session_close`.
+MCP tools mirror it: `browser_session_open`, `browser_session_navigate`,
+`browser_session_snapshot`, `browser_session_act`, `browser_session_receipts`,
+`browser_session_close`.
 
 ## Spending fewer tokens on perception
 
@@ -97,9 +98,12 @@ The in-process agent does not have to drive the primitive loop itself. Its
 `browser_task(url, goal, max_steps=8, local=False)` builtin opens a hardened
 session, observes the live page, asks the configured LLM for one action at a
 time, and returns a transcript plus `done`, `max_steps`, `needs_approval` or
-`blocked`. Catalog actions are `click`, `type`, `select`, `press`, `check`,
-`uncheck`, `hover` and `done`; select takes `value`, press takes `key`
-(default Enter). Risky elements stop at `approval_required`; the tool never
+`blocked`. Catalog actions are `click`, `type`, `select`, `press` (with or
+without a ref), `check`, `uncheck`, `hover`, `dblclick`, `wheel`,
+`set_range`, `navigate`, `upload`, `drag` and `done`; select takes `value`,
+press takes `key` (default Enter), drag takes `to` and always stops at
+`needs_approval` in `browser_task`, and upload also requires operator
+approval. Risky elements stop at `approval_required`; the tool never
 self-approves. The result is quarantined as untrusted data before synthesis,
 using the `browser_task_result` schema (`backend/core/schemas.py`).
 
