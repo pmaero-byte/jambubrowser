@@ -5588,9 +5588,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         try:
             result = reencrypt_oauth_secrets(dry_run=args.dry_run)
         except KeyProviderError as exc:
-            print(f"reencrypt-secrets failed: {exc}", file=sys.stderr)
+            sys.stderr.write(f"reencrypt-secrets failed: {exc}\n")
             return 2
-        print(json.dumps(result, indent=2, sort_keys=True))
+        sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
         return 0
     if args.cmd == "user":
         return _run_user_command(args)
