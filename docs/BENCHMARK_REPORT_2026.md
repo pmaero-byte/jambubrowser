@@ -1898,3 +1898,97 @@ local SQLite credentials and requires browsers/authenticators to return
 `userHandle`; conditional UI depends on browser support and manual buttons
 remain the fallback. Real-model `browser_task` pass@1 remains blocked by
 provider HTTP 402 insufficient balance.
+
+## 31. CRL revocation validation for WebAuthn attestation chains (17 December 2026)
+
+**What was added (`backend/mcp_webauthn.py`, `backend/mcp_oauth_server.py`).**
+
+- **CRL parsing and verification.** `parse_crls` accepts a PEM bundle of
+  `-----BEGIN X509 CRL-----` blocks or a single DER CRL and returns DER bytes;
+  malformed or empty input raises `WebAuthnError`. `verify_attestation_chain`
+  gains `crls` and `revocation_policy` (`off` default, `if-present`,
+  `required`). After signature, validity, CA-constraint and root matching
+  succeed, each non-root chain link (leaf -> intermediate(s) -> last -> matched
+  root) is checked against configured CRLs:
+  - CRLs whose issuer subject does not match the link issuer are ignored.
+  - CRL signatures are verified with the link issuer's public key using the
+    shared `_verify_public_key_signature` helper (RSA PKCS#1 v1.5, ECDSA,
+    Ed25519/Ed448).
+  - Revoked serials are rejected with "attestation certificate is revoked"
+    (even from stale CRLs / optional coverage mode).
+  - CRL freshness requires `last_update <= now <= next_update` before a CRL
+    counts as coverage.
+  - `if-present` rejects revoked certificates but accepts incomplete CRL
+    coverage; `required` requires current valid CRL coverage for every
+    non-root chain certificate and otherwise fails with "attestation
+    revocation status unavailable: no valid CRL for issuer".
+  `verify_registration` gains `attestation_crls` and `revocation_policy`
+  options, extracts validation into `_attestation_verify_options`, rejects
+  non-`off` revocation with attestation policy `none`, rejects revocation
+  `required` unless attestation policy is `required`, requires roots and CRLs
+  for any non-`off` policy, and returns `attestation_revocation_policy` /
+  `attestation_revocation_checked`.
+- **OAuth server wiring.**
+  - `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY`: `off` (default),
+    `if-present`, or `required`; invalid values fail closed.
+  - `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE`: PEM bundle or single DER CRL;
+    read/parsed on each settings resolution (changes take effect on next
+    begin/finish/status call), malformed/empty files fail closed.
+  - Non-`off` policies require attestation policy `if-present`/`required`,
+    `..._ROOTS_FILE` and `..._CRLS_FILE`; revocation `required` requires
+    attestation policy `required`.
+  - Migrated `oauth_webauthn_credentials` columns
+    `attestation_revocation_policy TEXT` and
+    `attestation_revocation_checked INTEGER NOT NULL DEFAULT 0` store results
+    and expose them in registration responses and credential list metadata.
+  - `status.webauthn_attestation` adds `revocation_policy` and
+    `crls_configured` (or `error` when misconfigured).
+
+**Tests + local evidence.**
+
+- `tests/test_mcp_oauth_webauthn.py` — **12 passed** (up from 10):
+  - `test_attestation_crl_revocation_policy`: PEM bundle / DER / empty CRL
+    parsing and malformed PEM/DER errors; required-policy trusted success and
+    result flags; revoked leaf and intermediate rejection; stale CRL revoking
+    leaf still rejected; missing leaf-issuer CRL, expired CRL, future-dated
+    CRL, wrong-signature CRL and wrong-issuer CRL fail required coverage;
+    `if-present` partial-coverage success; invalid revocation policy, policy
+    pairing, missing roots, missing CRLs and malformed CRL bundle errors.
+  - `test_attestation_revocation_env_enforcement`: required/if-present env
+    loading, status `revocation_policy`/`crls_configured`, registration
+    metadata persistence, revoked-leaf HTTP 400 without storing credentials,
+    missing coverage 400, optional coverage 200, invalid policy/policy
+    mismatch/missing CRL file misconfiguration in status and HTTP 400.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **63 passed** in 13.85 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3225 passed, 15 skipped, 0 failed** in 100.89 s.
+- Ruff clean on modified files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (initial
+  `verify_registration` growth to 177 LOC was refactored into
+  `_attestation_verify_options`, restoring 0 new long functions, debug-prints
+  40, long functions 15, long files 4).
+- Remote GitHub Actions CI (commit `5f494b3`, temporary draft PR
+  [#8](https://github.com/pmaero-byte/jambubrowser/pull/8), closed after
+  recording evidence):
+  - `test` workflow run
+    [49898209546](https://github.com/pmaero-byte/jambubrowser/actions/runs/49898209546)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 2.67 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `153777442413`: egress **9 passed, 1 skipped** in 1.73 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/key-provider/email-abuse
+    **52 passed** in 28.38 s (including both new CRL tests).
+  - `Jambubrowser Audit` run
+    [49898209935](https://github.com/pmaero-byte/jambubrowser/actions/runs/49898209935)
+    — **success**.
+
+**Remaining limits.** Revocation is offline CRL validation against a manually
+managed PEM/DER bundle: no OCSP stapling/responder validation, no fetching CRL
+distribution points over the network, no delta CRLs, indirect CRLs, or
+IssuingDistributionPoint scope filtering, and no configurable CRL clock skew
+tolerance beyond local UTC time. Malformed CRL issuer/signature entries are
+ignored as coverage candidates rather than aborting registration (required
+policy then fails closed on missing coverage). Trust roots and CRLs are
+synthetic test PKIs in local/CI tests, not independently audited production
+trust stores. Real-model `browser_task` pass@1 remains blocked by provider
+HTTP 402 insufficient balance.

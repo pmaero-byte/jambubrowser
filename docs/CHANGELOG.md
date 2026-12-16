@@ -4,6 +4,55 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — CRL revocation validation for attestation chains (2026-12-17)
+
+- **Offline CRL verification (`backend/mcp_webauthn.py`).**
+  `parse_crls` parses a PEM bundle of `X509 CRL` blocks or a single DER CRL;
+  `verify_attestation_chain` gains `crls` and
+  `revocation_policy="off"|"if-present"|"required"`. For each verified chain
+  link (leaf through intermediate and last certificate to matched root), the
+  verifier selects CRLs whose issuer subject matches the link issuer, verifies
+  the CRL signature with that issuer's public key (RSA/ECDSA/EdDSA via the new
+  shared `_verify_public_key_signature` helper), rejects revoked certificate
+  serials (including from stale CRLs), and checks CRL freshness
+  (`last_update <= now <= next_update`) before counting coverage. `if-present`
+  allows missing CRL coverage while still rejecting revoked certificates;
+  `required` requires a current valid CRL covering every non-root certificate
+  and fails closed with "revocation status unavailable". Malformed/missing CRL
+  bundles, invalid policy names, required policy without required attestation
+  policy, missing roots, or missing CRLs all fail validation.
+- **OAuth configuration, storage and status.** New env vars
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY` (`off` default,
+  `if-present`, `required`) and `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE`
+  (PEM bundle or single DER CRL). Non-`off` revocation policies require
+  attestation policy `if-present`/`required`, a roots file and CRLs; `required`
+  revocation additionally requires attestation policy `required`. New migrated
+  `oauth_webauthn_credentials.attestation_revocation_policy` and
+  `attestation_revocation_checked` columns persist results and appear in
+  registration responses and credential list metadata. `status.webauthn_attestation`
+  adds `revocation_policy` and `crls_configured`, and misconfiguration fails
+  closed on registration begin/finish.
+- **Tests + local evidence.** `tests/test_mcp_oauth_webauthn.py` grows from 10
+  to **12 tests**: `test_attestation_crl_revocation_policy` covers PEM/DER/
+  multiple-CRL parsing and malformed input, required-policy success, revoked
+  leaf/intermediate rejection (including stale CRLs), stale/future-dated/
+  wrong-signature/wrong-issuer CRL coverage failures, `if-present` partial
+  coverage, and option validation; `test_attestation_revocation_env_enforcement`
+  covers end-to-end env policy/CRL file loading, status counts, persisted
+  metadata, revoked-leaf rejection without storing a credential, missing
+  coverage, optional coverage and misconfiguration errors. All OAuth suites
+  (`tests/test_mcp_oauth_*.py`) **63 passed**; full backend suite **3225
+  passed, 15 skipped, 0 failed** in 100.89 s; ruff clean on changed files;
+  code-health baseline gate passes unchanged. Remote GitHub Actions on commit
+  `5f494b3`
+  ([test run 49898209546](https://github.com/pmaero-byte/jambubrowser/actions/runs/49898209546))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 2.67 s, kernel job egress 9 passed/1 skipped in 1.73 s + OAuth
+  suites 52 passed in 28.38 s);
+  [Audit run 49898209935](https://github.com/pmaero-byte/jambubrowser/actions/runs/49898209935)
+  passed. Docs updated in `docs/MCP_REMOTE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §31.
+
 ### Added — discoverable/conditional passkey login and attestation trust-chain policy (2026-12-17)
 
 - **Discoverable (username-less) passkey login + conditional UI
