@@ -476,6 +476,95 @@ class PlaywrightPage:
             except Exception:
                 log.debug("tab load-state wait timed out", exc_info=True)
 
+    async def webmcp_tools(self, *, timeout_ms: int = 3000) -> dict:
+        """List WebMCP tools registered on the page/frames (bounded/untrusted)."""
+        from backend.modules.browser_webmcp import normalize_webmcp_tools
+
+        frames = list(getattr(self._page, "frames", None) or [self._page])
+        tools: list[dict] = []
+        errors: list[dict] = []
+        supported = False
+        for index, frame in enumerate(frames[:MAX_FRAMES]):
+            webmcp = getattr(frame, "webmcp", None)
+            if webmcp is None or not hasattr(webmcp, "tools"):
+                continue
+            supported = True
+            try:
+                raw = await webmcp.tools(timeout=timeout_ms)
+            except Exception as exc:  # noqa: BLE001 - page/browser optional path
+                errors.append({
+                    "frame": index,
+                    "url": str(getattr(frame, "url", "") or "")[:160],
+                    "error": str(exc)[:160],
+                })
+                continue
+            tools.extend(normalize_webmcp_tools(
+                raw,
+                frame_url=str(getattr(frame, "url", "") or ""),
+                frame_index=index,
+            ))
+        return {
+            "supported": supported,
+            "tools": tools[:50],
+            "errors": errors[:10],
+            "count": len(tools[:50]),
+        }
+
+    async def webmcp_call(self, name: str, arguments: Optional[dict] = None,
+                          *, timeout_ms: int = 10000) -> dict:
+        """Execute one page-registered WebMCP tool by exact name."""
+        from backend.modules.browser_webmcp import (
+            normalize_webmcp_result,
+            validate_webmcp_arguments,
+            validate_webmcp_name,
+        )
+
+        ok, message = validate_webmcp_name(name)
+        if not ok:
+            raise SessionRefused("invalid_tool_name", message)
+        args = dict(arguments or {})
+        ok, message = validate_webmcp_arguments(args)
+        if not ok:
+            raise SessionRefused("invalid_arguments", message)
+        frames = list(getattr(self._page, "frames", None) or [self._page])
+        last_error = ""
+        for index, frame in enumerate(frames[:MAX_FRAMES]):
+            webmcp = getattr(frame, "webmcp", None)
+            if webmcp is None or not hasattr(webmcp, "call_tool"):
+                continue
+            try:
+                listed = await webmcp.tools(timeout=min(timeout_ms, 3000))
+            except Exception as exc:  # noqa: BLE001 - try next frame
+                last_error = str(exc)[:200]
+                continue
+            names = {
+                t.get("name") for t in (listed or []) if isinstance(t, dict)
+            }
+            if name not in names:
+                continue
+            try:
+                raw_result = await webmcp.call_tool(
+                    name, args, timeout=timeout_ms,
+                )
+            except Exception as exc:  # noqa: BLE001 - surface as refusal
+                raise SessionRefused(
+                    "webmcp_error",
+                    f"WebMCP tool {name!r} failed: {str(exc)[:200]}",
+                ) from exc
+            return {
+                "name": name,
+                "frame": index,
+                "frame_url": str(getattr(frame, "url", "") or ""),
+                "result": normalize_webmcp_result(raw_result),
+            }
+        if last_error:
+            raise SessionRefused(
+                "webmcp_error", f"WebMCP lookup failed: {last_error}",
+            )
+        raise SessionRefused(
+            "unknown_tool", f"WebMCP tool {name!r} is not registered on this page",
+        )
+
     async def tabs(self) -> list[dict]:
         """Active tabs/popups in this context (ordered by tab id)."""
         out: list[dict] = []

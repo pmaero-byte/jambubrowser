@@ -332,7 +332,7 @@ class TestTools2026:
         result = r.json()["result"]
         names = [t["name"] for t in result["tools"]]
         assert names == sorted(names)
-        assert len(names) == 58
+        assert len(names) == 59
         assert result["ttlMs"] > 0 and result["cacheScope"] == "public"
         assert all("inputSchema" in t for t in result["tools"])
         health = next(t for t in result["tools"] if t["name"] == "check_engine_health")
@@ -823,7 +823,7 @@ class TestResourcesAndSubscriptions:
             assert result["resultType"] == "complete"
             assert result["ttlMs"] > 0 and result["cacheScope"] == "public"
             catalog = json.loads(result["contents"][0]["text"])
-            assert catalog["count"] == 58
+            assert catalog["count"] == 59
 
             one = _rpc(c, "resources/read", params={
                 "uri": "jambu://mcp/tools/check_engine_health",
@@ -1008,7 +1008,7 @@ class TestOAuthBinding:
         with _client() as c:
             ok = _rpc(c, "tools/list", token=token)
             assert ok.status_code == 200
-            assert len(ok.json()["result"]["tools"]) == 58
+            assert len(ok.json()["result"]["tools"]) == 59
 
             call = _rpc(c, "tools/call", params={
                 "name": "check_engine_health", "arguments": {},

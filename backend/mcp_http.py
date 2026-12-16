@@ -64,7 +64,7 @@ PUBLIC_PATHS = {
 }
 
 DEFAULT_DESCRIPTION = (
-    "Audit web apps, drive a real browser, run mesh compute — 58 MCP tools."
+    "Audit web apps, drive a real browser, run mesh compute — 59 MCP tools."
 )
 
 

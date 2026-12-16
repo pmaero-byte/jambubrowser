@@ -1,7 +1,7 @@
 # Remote MCP — Streamable HTTP, MCP 2026-07-28 and OAuth 2.1 binding
 
 `backend/mcp_server.py` is the stdio server for local installs (Claude
-Desktop, Cursor). `backend/mcp_http.py` exposes the same **58 tools** over
+Desktop, Cursor). `backend/mcp_http.py` exposes the same **59 tools** over
 **Streamable HTTP** with token/OAuth auth, plus cacheable MCP resources, the
 official Tasks extension and the **2026-07-28 protocol revision**.
 
@@ -98,6 +98,35 @@ is absent/null must NOT carry its `Mcp-Param-*` header.
   are tool execution errors** (`isError: true` inside a normal result).
 - Resources/prompts lists and `resources/read` are cacheable (`ttlMs` +
   `cacheScope: "public"|"private"`), deterministic and sorted.
+
+### WebMCP page-declared tools (optional fast path)
+
+Pages running in Chromium with the WebMCP origin trial/feature
+(`--enable-features=WebMCP`, added to the engine browser profile) can register
+tools through `document.modelContext.registerTool`. Jambubrowser exposes them
+through the existing session rails:
+
+- `GET /browser/sessions/{id}/webmcp` — `PlaywrightPage.webmcp_tools()` over the
+  page/frames; names validated against `^[A-Za-z0-9_.-]{1,128}$`, descriptions
+  capped at 500 chars (500-char guidance), schemas bounded to 8 KB, annotations
+  mapped to inert booleans (`readOnly`/`untrustedContent`/`consequential`);
+  unsupported browsers/pages return `supported: false, tools: []` (DOM/AX
+  automation remains the fallback).
+- `POST /browser/sessions/{id}/webmcp/call` — validates name/arguments and
+  tool presence, applies the session approval gate (`approve=true`; tools
+  annotated `consequential` always require explicit approval), executes via
+  `frame.webmcp.callTool()`, recursively scrubs result strings, caps result
+  size at 64 KB, marks the result `untrusted: true`, and writes a
+  hash-chained `webmcp_call` receipt with result digest (no raw result in
+  receipt detail).
+- MCP tool `browser_session_webmcp(session_id, action="list"|"call", name,
+  arguments, approve)` renders the tool catalog or call result for an agent.
+  `tools/list` now contains **59 tools** (curated 58, developer 8).
+
+Tests: `tests/test_browser_webmcp.py` covers normalization/bounds, approval
+and unknown-tool refusals, adapter fallback, MCP wrapper rendering, engine
+route registration, and a live Chromium fixture proving discovery + execution
+(`lookup_code` → `WEBMCP-CODE:ALPHA`).
 
 ### MRTR (Multi Round-Trip Requests)
 
@@ -314,8 +343,8 @@ with body `params._meta`:
 
 `JAMBU_MCP_PROFILE` (default `full`):
 
-- `full` — all 58 tools.
-- `curated` — 57 tools; drops `execute_tool` (arbitrary saved-tool
+- `full` — all 59 tools.
+- `curated` — 58 tools; drops `execute_tool` (arbitrary saved-tool
   execution) so remote callers must opt in explicitly to that capability.
   Curated also keeps the surface compact for better tool selection.
 - `developer` — 8 tools; keeps only the high-level browser-testing verbs
@@ -366,4 +395,5 @@ the tool names.
   code→MCP bearer use, refresh rotation, revocation, client credentials,
   HS256 signing, CIMD client metadata, JWKS and engine route mounting.
   `tests/test_mcp_remote.py` keeps auth, profiles, Server Card and the legacy
-  official-client path green.
+  official-client path green. `tests/test_browser_webmcp.py` (8 tests) covers
+  the WebMCP discovery/execution fast path including live Chromium.

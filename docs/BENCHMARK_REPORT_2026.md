@@ -1025,3 +1025,48 @@ provider's HTTP 402 insufficient balance. Kernel isolation on Linux needs a
 Linux host test (command builder + inode detection tested here); macOS
 `sandbox-exec` is the platform-provided mechanism. The Playwright MCP
 comparison uses three local tasks and a scripted policy, not an LLM planner.
+
+---
+
+## 21. WebMCP page-declared tool fast path (16 December 2026)
+
+**What was added.** Following the 2026 platform research (WebMCP is the only
+browser-native agent-tool API with shipping origin-trial momentum), Jambubrowser
+now treats WebMCP as an optional fast path alongside DOM/AX automation:
+
+- Chromium launches with `--enable-features=WebMCP`; `PlaywrightPage.
+  webmcp_tools()` / `webmcp_call()` use Playwright 1.66 `frame.webmcp` across
+  the main page/frames, with exact-name dispatch.
+- `backend/modules/browser_webmcp.py` enforces spec name regex
+  `^[A-Za-z0-9_.-]{1,128}$`, bounds descriptions/schemas/arguments/results
+  (500 char description, 8 KB schema, 32 KB args, 64 KB result), maps
+  readOnly/untrustedContent/consequential annotations, and never trusts page
+  metadata.
+- Session rails (`BrowserAgentSession.webmcp_tools/webmcp_call`) scrub PII
+  recursively, enforce the session approval gate, require explicit approval for
+  consequential-annotated tools, reject unknown/invalid calls, mark results
+  untrusted, and record hash-chained receipts with result digests. Pages/frames
+  without WebMCP report `supported: false, tools: []` and keep snapshot/act as
+  fallback.
+- Surfaces: REST `GET /browser/sessions/{id}/webmcp`,
+  `POST /browser/sessions/{id}/webmcp/call`; MCP
+  `browser_session_webmcp(session_id, action="list"|"call", name, arguments,
+  approve)` (tool surface now **59 tools**, curated 58, developer 8).
+- Tests: `tests/test_browser_webmcp.py` — **8 passed**, including a live
+  Chromium fixture registering `lookup_code` via
+  `document.modelContext.registerTool` and returning `WEBMCP-CODE:ALPHA`,
+  annotation mapping (`readOnly`), approval/unknown-tool/invalid-name/argument
+  refusals, PII scrubbing, adapter fallback and MCP wrapper rendering.
+- Full backend suite (excl. live e2e/real-LLM/search/socks):
+  **3169 passed, 13 skipped, 0 failed** (86.18 s).
+
+**Security position.** Tool names, descriptions, schemas, annotations and
+results are page-controlled untrusted input; annotations are advisory, PII
+scrubbing and receipts apply, and consequential calls always require explicit
+approval. WebMCP remains a progressive enhancement (Chrome/Edge origin trial,
+not Firefox/Safari); DOM/AX automation is unchanged and still the universal
+path.
+
+**Remaining limits.** Real-model `browser_task` pass@1 remains blocked by
+provider HTTP 402 insufficient balance. WebMCP is only available on Chromium
+with the feature flag/trial; no cross-browser WebMCP support exists yet.

@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import json
 import logging
 import os
 import tempfile
@@ -1020,6 +1021,136 @@ class BrowserAgentSession:
             # listing its rows, which is the opposite of a delta.
             options.setdefault("changed_since", previous or None)
         return compact_observation(state, **options)
+
+    def _scrub_value(self, value):
+        """Recursively PII-scrub a bounded JSON value from a page tool."""
+        if isinstance(value, str):
+            return self._scrub(value)
+        if isinstance(value, list):
+            return [self._scrub_value(v) for v in value[:100]]
+        if isinstance(value, dict):
+            return {
+                str(k)[:200]: self._scrub_value(v)
+                for k, v in list(value.items())[:100]
+            }
+        return value
+
+    async def _webmcp_list(self, *, timeout: Optional[int] = None) -> dict:
+        fn = getattr(self.page, "webmcp_tools", None)
+        if not callable(fn):
+            return {
+                "supported": False, "count": 0, "tools": [], "errors": [],
+            }
+        wait_ms = max(100, min(self._step_timeout_ms(timeout), 30000))
+        raw = await self._call_optional("webmcp_tools", timeout_ms=wait_ms)
+        tools = []
+        for tool in (raw or {}).get("tools") or []:
+            cleaned = self._scrub_value(tool)
+            cleaned["frame_url"] = self._scrub(str(cleaned.get("frame_url") or ""))
+            cleaned["untrusted"] = True
+            tools.append(cleaned)
+        return {
+            "supported": bool((raw or {}).get("supported")),
+            "count": len(tools),
+            "tools": tools,
+            "errors": self._scrub_value((raw or {}).get("errors") or []),
+        }
+
+    async def webmcp_tools(self, *, timeout: Optional[int] = None) -> dict:
+        """List page-declared WebMCP tools (untrusted; bounded/scrubbed)."""
+        self.touch()
+        result = await self._webmcp_list(timeout=timeout)
+        self._record("webmcp_list", "ok", detail=f"{result['count']} tool(s)")
+        return result
+
+    async def webmcp_call(self, name: str, arguments: Optional[dict] = None,
+                          *, approve: bool = False,
+                          timeout: Optional[int] = None) -> dict:
+        """Execute one page-declared WebMCP tool under session rails."""
+        self.touch()
+        self._require_agent_control("webmcp_call")
+        from backend.modules.browser_webmcp import (
+            validate_webmcp_arguments,
+            validate_webmcp_name,
+        )
+
+        ok, message = validate_webmcp_name(name)
+        if not ok:
+            self._record("webmcp_call", "blocked", ref=str(name)[:80],
+                         detail=message)
+            raise SessionRefused("invalid_tool_name", message)
+        raw_args = arguments if arguments is not None else {}
+        ok, message = validate_webmcp_arguments(raw_args)
+        if not ok:
+            self._record("webmcp_call", "blocked", ref=name, detail=message)
+            raise SessionRefused("invalid_arguments", message)
+        args = dict(raw_args)
+        listed = await self._webmcp_list(timeout=timeout)
+        tool = next(
+            (t for t in listed["tools"] if t.get("name") == name), None,
+        )
+        if tool is None:
+            detail = (
+                "page did not register this WebMCP tool (snapshot/act via DOM "
+                "remains available)"
+            )
+            self._record("webmcp_call", "blocked", ref=name, detail=detail)
+            raise SessionRefused("unknown_tool", f"{name!r}: {detail}")
+        annotations = tool.get("annotations") or {}
+        if not approve and (
+            self.require_approval
+            or bool(annotations.get("consequential"))
+        ):
+            reason = (
+                "page marks this tool consequential"
+                if annotations.get("consequential")
+                else "session requires approve=true for page tools"
+            )
+            self._record("webmcp_call", "blocked", ref=name, detail=reason)
+            raise SessionRefused(
+                "approval_required", f"WebMCP tool {name!r}: {reason}",
+            )
+        fn = getattr(self.page, "webmcp_call", None)
+        if not callable(fn):
+            self._record("webmcp_call", "blocked", ref=name,
+                         detail="adapter does not support WebMCP")
+            raise SessionRefused(
+                "unsupported_action", "page adapter does not support WebMCP",
+            )
+        wait_ms = max(100, min(self._step_timeout_ms(timeout), 60000))
+        try:
+            raw = await self._call_optional(
+                "webmcp_call", name, args, timeout_ms=wait_ms,
+            )
+        except SessionRefused as refusal:
+            self._record("webmcp_call", "blocked", ref=name,
+                         detail=(refusal.detail or refusal.reason)[:160])
+            raise
+        except Exception as exc:  # noqa: BLE001 - adapter error is a refusal
+            detail = f"WebMCP tool {name!r} failed: {str(exc)[:160]}"
+            self._record("webmcp_call", "blocked", ref=name, detail=detail)
+            raise SessionRefused("webmcp_error", detail) from exc
+        result = self._scrub_value((raw or {}).get("result") or {})
+        frame_url = self._scrub(str((raw or {}).get("frame_url") or ""))
+        is_error = bool(isinstance(result, dict) and result.get("isError"))
+        outcome = "error" if is_error else "ok"
+        digest_src = json.dumps(result, sort_keys=True, default=str)
+        digest = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:12]
+        self._record(
+            "webmcp_call", outcome, ref=name,
+            detail=(
+                f"WebMCP tool {name}; annotations="
+                f"{','.join(sorted(annotations)) or 'none'}; digest={digest}"
+            ),
+        )
+        return {
+            "outcome": outcome,
+            "name": name,
+            "annotations": annotations,
+            "frame_url": frame_url,
+            "result": result,
+            "untrusted": True,
+        }
 
     async def act(self, action: str, ref: str, *, text: str = "",
                   approve: bool = False, selector: str = "",

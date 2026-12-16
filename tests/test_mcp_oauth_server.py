@@ -192,7 +192,7 @@ class TestAuthorizationCodeFlow:
         # OAuth access token works as MCP bearer credential (2026-07-28).
         listed = _mcp_request(client, access)
         assert listed.status_code == 200
-        assert len(listed.json()["result"]["tools"]) == 58
+        assert len(listed.json()["result"]["tools"]) == 59
         called = _mcp_request(
             client, access, method="tools/call",
             params={"name": "check_engine_health", "arguments": {}},

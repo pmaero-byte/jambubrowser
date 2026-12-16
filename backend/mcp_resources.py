@@ -30,6 +30,7 @@ UI_TOOL_NAMES = (
     "browser_session_act",
     "browser_session_act_batch",
     "browser_session_snapshot",
+    "browser_session_webmcp",
     "browser_task",
 )
 

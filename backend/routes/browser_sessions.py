@@ -181,6 +181,13 @@ class FallbackRequest(BaseModel):
     prompt: str = ""
 
 
+class WebMcpCallRequest(BaseModel):
+    name: str
+    arguments: dict = {}
+    approve: bool = False
+    timeout: Optional[int] = None
+
+
 class ActBatchRequest(BaseModel):
     actions: list[dict]
     approve: bool = False
@@ -437,6 +444,28 @@ async def snapshot(session_id: str, compact: bool = False, delta: bool = False,
         from backend.modules.security_gaps import scan
         result["security"] = await scan(session)
     return result
+
+
+@router.get("/{session_id}/webmcp")
+async def session_webmcp_tools(session_id: str):
+    """List page-declared WebMCP tools on the active page/frames."""
+    session = _get(session_id)
+    try:
+        return await session.webmcp_tools()
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+
+
+@router.post("/{session_id}/webmcp/call")
+async def session_webmcp_call(session_id: str, req: WebMcpCallRequest):
+    """Execute one page-declared WebMCP tool (approval rails apply)."""
+    session = _get(session_id)
+    try:
+        return await session.webmcp_call(
+            req.name, req.arguments, approve=req.approve, timeout=req.timeout,
+        )
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
 
 
 @router.get("/{session_id}/gaps")

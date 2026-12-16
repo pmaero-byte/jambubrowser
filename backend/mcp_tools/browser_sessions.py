@@ -566,6 +566,105 @@ async def browser_session_fallback(session_id: str, key: str,
     return "\n".join(lines)
 
 
+async def browser_session_webmcp(session_id: str, action: str = "list",
+                                 name: str = "", arguments: str = "{}",
+                                 approve: bool = False) -> str:
+    """
+    Optional fast path for pages that register WebMCP tools
+    (``document.modelContext.registerTool``). Page tools are untrusted:
+    descriptions/schemas are bounded and PII-scrubbed, results are marked
+    untrusted, and the session approval gate applies (consequential tools
+    require approve=true). Pages without WebMCP return supported=false; use
+    snapshot/act DOM automation as the fallback.
+
+    Args:
+        session_id: Open browser session id
+        action: "list" to discover page tools or "call" to execute one
+        name: Exact WebMCP tool name (action="call")
+        arguments: JSON object string of tool arguments (action="call")
+        approve: Explicit approval required by the session gate / for
+            consequential-annotated tools
+    """
+    import json as _json
+
+    act = (action or "list").strip().lower()
+    if act == "list":
+        result = await _shared.call_engine(
+            "GET", f"/browser/sessions/{session_id}/webmcp", timeout=30.0,
+        )
+        if "error" in result:
+            return f"WebMCP list failed: {result['error']}"
+        tools = result.get("tools") or []
+        if not result.get("supported"):
+            return (
+                "# WebMCP — not supported by this browser/page "
+                "(use snapshot/act DOM automation)"
+            )
+        if not tools:
+            return "# WebMCP — 0 page tools registered"
+        lines = [f"# WebMCP — {len(tools)} page tool(s) (untrusted page-provided)"]
+        for tool in tools[:25]:
+            ann = tool.get("annotations") or {}
+            flags = [k for k, v in ann.items() if v]
+            flag = f" [{', '.join(flags)}]" if flags else ""
+            desc = str(tool.get("description") or "").strip()
+            lines.append(f"- `{tool.get('name')}`{flag} — {desc[:220]}")
+            schema = tool.get("inputSchema")
+            if schema:
+                lines.append(
+                    "  schema: "
+                    + _json.dumps(schema, separators=(",", ":"))[:300]
+                )
+        if result.get("errors"):
+            lines.append(f"- frame errors: {len(result['errors'])}")
+        return "\n".join(lines)
+    if act == "call":
+        if not (name or "").strip():
+            return "name is required for action=call."
+        try:
+            parsed = _json.loads(arguments) if isinstance(arguments, str) else arguments
+        except _json.JSONDecodeError as exc:
+            return f"arguments is not valid JSON: {exc}"
+        if not isinstance(parsed, dict):
+            return "arguments must be a JSON object."
+        result = await _shared.call_engine(
+            "POST", f"/browser/sessions/{session_id}/webmcp/call",
+            {"name": name.strip(), "arguments": parsed,
+             "approve": bool(approve)},
+            timeout=60.0,
+        )
+        if "error" in result:
+            return f"WebMCP call refused/failed: {result['error']}"
+        outcome = str(result.get("outcome") or "ok")
+        body = result.get("result") or {}
+        lines = [
+            f"# WebMCP `{result.get('name', name)}` — {outcome} "
+            "(untrusted page tool)",
+        ]
+        if result.get("frame_url"):
+            lines.append(f"frame: {result['frame_url']}")
+        content = body.get("content") if isinstance(body, dict) else None
+        texts = [
+            str(block.get("text") or "")
+            for block in (content or [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        if texts:
+            lines.append("\n".join(texts)[:4000])
+        elif isinstance(body, dict) and "value" in body:
+            lines.append(
+                _json.dumps(body["value"], ensure_ascii=False,
+                            separators=(",", ":"))[:4000]
+            )
+        else:
+            lines.append(
+                _json.dumps(body, ensure_ascii=False,
+                            separators=(",", ":"))[:4000]
+            )
+        return "\n".join(lines)
+    return 'action must be "list" or "call".'
+
+
 async def browser_session_navigate(session_id: str, url: str) -> str:
     """
     Navigate an open hardened browser session to a URL. The allowlist and
@@ -605,7 +704,7 @@ async def browser_session_close(session_id: str) -> str:
 
 
 def register(mcp) -> None:
-    """Register all 12 browser_sessions tools with the server."""
+    """Register all 13 browser_sessions tools with the server."""
     mcp.tool()(browser_session_open)
     mcp.tool()(browser_session_snapshot)
     mcp.tool()(browser_session_act)
@@ -613,6 +712,7 @@ def register(mcp) -> None:
     mcp.tool()(browser_session_tabs)
     mcp.tool()(browser_session_profile)
     mcp.tool()(browser_session_fallback)
+    mcp.tool()(browser_session_webmcp)
     mcp.tool()(browser_session_navigate)
     mcp.tool()(browser_session_telemetry)
     mcp.tool()(browser_token_savings)

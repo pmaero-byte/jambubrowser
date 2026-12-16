@@ -4,6 +4,27 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — WebMCP page-declared tool fast path (2026-12-16)
+
+- **Browser adapter.** `PlaywrightPage.webmcp_tools/webmcp_call` read/execute
+  WebMCP tools via Playwright 1.66 `frame.webmcp` (Chromium launched with
+  `--enable-features=WebMCP`); `backend/modules/browser_webmcp.py` validates
+  names, bounds descriptions/schemas/results, normalizes annotations, and
+  treats everything as untrusted.
+- **Session rails + REST.** `BrowserAgentSession.webmcp_tools/webmcp_call`
+  scrubs PII recursively, enforces the session approval gate (consequential
+  tools always require `approve=true`), refuses unknown/invalid tools,
+  records hash-chained `webmcp_call` receipts with result digests, and
+  degrades cleanly to DOM/AX fallback when unsupported.
+  `GET /browser/sessions/{id}/webmcp`,
+  `POST /browser/sessions/{id}/webmcp/call`.
+- **MCP tool + counts.** New `browser_session_webmcp(session_id, action,
+  name, arguments, approve)` → **59 tools** (curated 58, developer 8);
+  `docs/MCP_TOOLS.md`, `server.json`, Server Card and count docs updated.
+- **Tests.** `tests/test_browser_webmcp.py` (8 tests) including live Chromium
+  WebMCP discovery/execution; docs MCP_REMOTE/BENCHMARK_REPORT updated. Full
+  backend suite: **3169 passed, 13 skipped, 0 failed**.
+
 ### Added — P3 closure: kernel egress isolation + Playwright MCP head-to-head (2026-12-16)
 
 - **Kernel/OS egress isolation (`backend/core/egress_isolation.py`).**

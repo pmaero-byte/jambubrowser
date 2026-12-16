@@ -2,7 +2,7 @@
 
 Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/generate_docs.py`. Do not edit by hand — re-run the generator after adding or renaming a tool.
 
-**Total tools:** 58
+**Total tools:** 59
 
 ## Table of contents
 
@@ -23,6 +23,7 @@ Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/genera
 - [`browser_session_snapshot`](#browser_session_snapshot)
 - [`browser_session_tabs`](#browser_session_tabs)
 - [`browser_session_telemetry`](#browser_session_telemetry)
+- [`browser_session_webmcp`](#browser_session_webmcp)
 - [`browser_task`](#browser_task)
 - [`browser_test_flow`](#browser_test_flow)
 - [`browser_test_matrix`](#browser_test_matrix)
@@ -410,6 +411,31 @@ errors, failed/4xx-5xx requests and native dialogs since the session opened.
 Args:
     session_id: Session id
     drain: Clear the buffers after reading, so the next call is a fresh delta
+
+### `browser_session_webmcp`
+
+**Signature**
+
+```python
+browser_session_webmcp(session_id: str, action: str = 'list', name: str = '', arguments: str = '{}', approve: bool = False)
+```
+
+**Description**
+
+Optional fast path for pages that register WebMCP tools
+(``document.modelContext.registerTool``). Page tools are untrusted:
+descriptions/schemas are bounded and PII-scrubbed, results are marked
+untrusted, and the session approval gate applies (consequential tools
+require approve=true). Pages without WebMCP return supported=false; use
+snapshot/act DOM automation as the fallback.
+
+Args:
+    session_id: Open browser session id
+    action: "list" to discover page tools or "call" to execute one
+    name: Exact WebMCP tool name (action="call")
+    arguments: JSON object string of tool arguments (action="call")
+    approve: Explicit approval required by the session gate / for
+        consequential-annotated tools
 
 ### `browser_task`
 

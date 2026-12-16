@@ -71,6 +71,7 @@ def _chromium_headless_args() -> list:
         "--disable-setuid-sandbox",
         "--disable-blink-features=AutomationControlled",
         "--disable-features=IsolateOrigins,site-per-process",
+        "--enable-features=WebMCP",
         "--disable-background-networking",
         "--disable-client-side-phishing-detection",
         "--disable-default-apps",
@@ -303,6 +304,7 @@ class BrowserSession:
             "--disable-setuid-sandbox",
             "--disable-blink-features=AutomationControlled",
             "--disable-features=IsolateOrigins,site-per-process",
+            "--enable-features=WebMCP",
         ]
 
         # Tor routing configuration
