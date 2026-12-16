@@ -23,7 +23,8 @@ DELETE /browser/sessions/{id}
 ```
 
 MCP tools mirror it: `browser_session_open`, `browser_session_navigate`,
-`browser_session_snapshot`, `browser_session_act`, `browser_session_receipts`,
+`browser_session_snapshot`, `browser_session_act`, `browser_session_tabs`,
+`browser_session_profile`, `browser_session_receipts`,
 `browser_session_close`.
 
 ## Spending fewer tokens on perception
@@ -129,10 +130,33 @@ report is not a penetration test: it does not exploit a finding, guess
 credentials, or guarantee security. The full policy is in
 [`docs/EGRESS.md`](EGRESS.md).
 
+## Tabs, storage_state and named encrypted profiles
+
+- **Tabs/popups:** a session tracks its pages (`tab1`, `tab2`, …). Popups
+  opened by `target=_blank` / `window.open` are adopted via
+  `context.on("page")`; `new_tab` / `switch_tab` / `close_tab` are available
+  through `POST /browser/sessions/{id}/act`, REST tab routes
+  (`GET /tabs`, `POST /tabs/new|switch|close`), MCP `browser_session_act`
+  (`tab`/`url`) and `browser_session_tabs`. Snapshots include `tabs`
+  (`id/url/title/active/popup`). The last tab cannot be closed; switching
+  clears stale refs.
+- **storage_state in/out:** `GET/POST /browser/sessions/{id}/storage_state`
+  exports/imports cookies + localStorage filtered to the session allowlist.
+  Export is sensitive (cookie values are returned to the operator); receipts
+  record counts only.
+- **Named encrypted profiles:** save the current allowlisted state with
+  `POST /browser/sessions/{id}/profile/save {name}` and apply one with
+  `POST /browser/sessions/{id}/profile/load {name}` (MCP
+  `browser_session_profile`). Open a session seeded from a profile by passing
+  `profile` to `POST /browser/sessions` (or `browser_session_open`). Profiles
+  are encrypted at rest with the vault key in `JAMBU_PROFILE_DIR` (default
+  `~/.jambubrowser/profiles`), 0600 atomic files, strict slug names; list and
+  delete via `GET/DELETE /browser/profiles`.
+
 ## What is not done yet
 
-- **Persistent auth profiles.** Sessions are ephemeral by design; "log in
-  once, reuse later" is not implemented (vault + form-filler exist to build
-  it on).
+- **OAuth/SSO popup choreography and passkey/2FA flows.** Popups are adopted
+  and switchable, and cookies/localStorage profiles persist auth, but
+  multi-window OAuth choreography is not specifically modelled or benchmarked.
 - **Cost metering.** Sessions are not x402-priced yet; the paywall covers
   audits and mesh inference.

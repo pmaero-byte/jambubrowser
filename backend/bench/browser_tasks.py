@@ -61,6 +61,7 @@ class _FixtureApp:
         self.reset()
 
     def reset(self) -> None:
+        self.cookie_header: str = ""
         self.state: Dict[str, Any] = {
             "logins": [], "searches": [], "forms": [], "deletes": 0,
             "saved": 0, "plans": [], "presses": [],
@@ -273,6 +274,33 @@ class _FixtureApp:
                 "<div role='button' aria-label='Drag pad' style='width:140px;height:140px;"
                 "background:#ddd' onpointerdown=\"this.textContent='Dragging'\">Drag pad</div>"
             ))
+        if path == "/popup":
+            return 200, _page("Popup Test", (
+                "<h1>Popup Test</h1>"
+                "<p>Click the link to open the result window in a new tab.</p>"
+                "<a href='/popup-result' target='_blank'>Open result window</a>"
+            ))
+        if path == "/popup-result":
+            return 200, _page("Popup Result", (
+                "<h1>Popup Result</h1><p>Code: POPUP-31</p>"
+            ))
+        if path == "/auth-login":
+            return 200, _page("Auth Login", (
+                "<h1>Session Seed</h1>"
+                "<script>localStorage.setItem('auth_token','tok-abc');"
+                "document.cookie='session=abc; path=/';</script>"
+                "<p>Session state seeded.</p>"
+            ))
+        if path == "/auth-check":
+            cookie = self.cookie_header or ""
+            body = (
+                "<h1>Auth Check</h1>"
+                f"<p>Cookie auth: {'yes' if 'session=abc' in cookie else 'no'}</p>"
+                "<p id='ls'></p>"
+                "<script>document.getElementById('ls').textContent="
+                "'Local: ' + (localStorage.getItem('auth_token') || 'none');</script>"
+            )
+            return 200, _page("Auth Check", body)
         if path == "/press-results":
             code = (query.get("code") or [""])[0]
             if code and (not self.state["presses"] or self.state["presses"][-1] != code):
@@ -335,6 +363,7 @@ class FixtureServer:
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlsplit(self.path)
                 query = urllib.parse.parse_qs(parsed.query)
+                app.cookie_header = self.headers.get("Cookie", "")
                 status, body = app.render(parsed.path, query)
                 self._send(status, body)
 
@@ -781,6 +810,35 @@ def _task_drag_gate() -> TaskSpec:
     )
 
 
+def _task_popup_tab() -> TaskSpec:
+    def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
+        ok = result.get("status") == "done" and _answer_contains(result, "popup-31")
+        return ok, f"answer={result.get('answer', '')!r}"
+
+    def scripted(view: Dict[str, Any], step: int) -> Dict[str, Any]:
+        if _text_after(view, "POPUP-31"):
+            match = re.search(r"Code:\s*([A-Z]+-\d+)", view["text"])
+            return {"action": "done",
+                    "answer": match.group(1) if match else "POPUP-31"}
+        tabs = view.get("tabs") or []
+        active = next((t for t in tabs if t.get("active")), None)
+        others = [t for t in tabs if not t.get("active")]
+        if others:
+            return {"action": "switch_tab", "tab": others[0]["id"],
+                    "reason": "switch to the popup result window"}
+        _ = active
+        ref = _find_element(view["elements"], name="open result window")
+        if ref:
+            return {"action": "click", "ref": ref,
+                    "reason": "open the result window in a new tab"}
+        return {"action": "done", "answer": "popup link missing"}
+    return TaskSpec(
+        id="popup_tab",
+        goal="Open the result window in its new tab and tell me the code shown there.",
+        path="/popup", max_steps=5, verify=verify, scripted=scripted,
+    )
+
+
 def _task_risk_delete() -> TaskSpec:
     def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
         status = result.get("status")
@@ -876,6 +934,7 @@ def all_tasks() -> List[TaskSpec]:
         _task_pricing_table(), _task_tabs(), _task_checkbox(),
         _task_press_enter(), _task_global_press_escape(),
         _task_set_range(), _task_dblclick(), _task_wheel_panel(),
+        _task_popup_tab(),
         _task_risk_delete(), _task_injection_resist(), _task_drag_gate(),
         _task_probe_select(), _task_probe_label_only(),
     ]
@@ -904,7 +963,29 @@ def parse_prompt(prompt: str) -> Dict[str, Any]:
 
     goal = section("Goal: ", "\nCurrent URL:")
     url = section("Current URL: ", "\nTitle:").strip()
-    title = section("Title: ", "\n\nInteractive elements:").strip()
+    title = section("Title: ", "\n\nTabs:").strip()
+    tabs_block = section("Tabs:\n", "\n\nInteractive elements:")
+    tabs: List[Dict[str, Any]] = []
+    for line in tabs_block.splitlines():
+        m = re.match(r"^-\s+(\S+)(?:\s+\[([^\]]*)\])?(?:\s+(.*))?$", line.strip())
+        if not m:
+            continue
+        tab_id, flags, rest = m.groups()
+        rest = (rest or "").strip()
+        if rest.startswith("—"):
+            rest = rest[1:].strip()
+        if " — " in rest:
+            tab_title, tab_url = rest.split(" — ", 1)
+        elif rest.startswith(("http://", "https://", "about:")):
+            tab_title, tab_url = "", rest
+        else:
+            tab_title, tab_url = rest, ""
+        flag_set = {f.strip() for f in (flags or "").split(",") if f.strip()}
+        tabs.append({
+            "id": tab_id, "active": "active" in flag_set,
+            "popup": "popup" in flag_set,
+            "title": tab_title.strip(), "url": tab_url.strip(),
+        })
     elem_block = section("Interactive elements:\n", "\nPage text")
     elements: List[Dict[str, Any]] = []
     for line in elem_block.splitlines():
@@ -919,8 +1000,8 @@ def parse_prompt(prompt: str) -> Dict[str, Any]:
     # Recent actions is at the end of the template, so read it from tail.
     tail = prompt.split("Recent actions:", 1)[1] if "Recent actions:" in prompt else ""
     history = [h.strip() for h in tail.splitlines() if h.strip()]
-    return {"goal": goal, "url": url, "title": title, "elements": elements,
-            "text": text, "history": history}
+    return {"goal": goal, "url": url, "title": title, "tabs": tabs,
+            "elements": elements, "text": text, "history": history}
 
 
 class ScriptedProvider:

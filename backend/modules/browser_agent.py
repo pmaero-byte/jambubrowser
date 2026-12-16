@@ -92,6 +92,7 @@ DEFAULT_REOBSERVE_BUDGET = 3
 _ACT_ACTIONS = (
     "click", "type", "upload", "drag", "wheel", "dblclick", "set_range",
     "select", "press", "check", "uncheck", "hover",
+    "new_tab", "switch_tab", "close_tab",
 )
 
 # Steps whose failure is worth explaining in DOM terms. A refused ``evaluate``
@@ -677,6 +678,193 @@ class BrowserAgentSession:
         self._capture_step({"action": "navigate", "url": url})
         return {"url": self.last_url, "step": step.to_dict()}
 
+    # -- tabs / popups -------------------------------------------------------
+
+    async def tabs(self) -> list[dict]:
+        """List open tabs/popups for this session."""
+        fn = getattr(self.page, "tabs", None)
+        if not callable(fn):
+            return [{
+                "id": "tab1", "url": self.last_url, "title": "",
+                "active": True, "popup": False,
+            }]
+        try:
+            result = fn()
+            if inspect.isawaitable(result):
+                result = await result
+        except SessionRefused:
+            raise
+        except Exception as exc:  # adapter fakes may not implement tabs
+            raise SessionRefused("unsupported_action",
+                                 f"tabs unavailable: {type(exc).__name__}") from exc
+        return list(result or [])
+
+    async def new_tab(self, url: str = "") -> dict:
+        """Open a new tab (optionally navigating) and make it active."""
+        self.touch()
+        self._require_agent_control("new_tab")
+        target = (url or "").strip()
+        if target:
+            self._check_navigation(target)
+        try:
+            info = await self._call_optional("new_tab", target)
+        except SessionRefused:
+            raise
+        tab_id = str((info or {}).get("tab") or (info or {}).get("id") or "")
+        self.catalog = {}
+        try:
+            self.last_url = await self.page.current_url()
+        except Exception:
+            self.last_url = str((info or {}).get("url") or self.last_url)
+        if target and not self._url_allowed_after_nav(self.last_url):
+            try:
+                if tab_id:
+                    await self._call_optional("close_tab", tab_id)
+            except Exception:
+                log.debug("failed to close disallowed new tab", exc_info=True)
+            self._record("new_tab", "reverted", url=self.last_url,
+                         detail=f"new tab landed outside allowlist: {host_of(self.last_url)}")
+            raise SessionRefused(
+                "blocked_domain",
+                f"new tab navigated to {host_of(self.last_url)} (outside allowlist)",
+            )
+        step = self._record("new_tab", "ok", detail=f"opened {tab_id or 'tab'} {target[:120]}".strip())
+        self._capture_step({"action": "new_tab", "tab": tab_id,
+                            **({"url": target} if target else {})})
+        return {"outcome": "ok", "tab": tab_id, "url": self.last_url,
+                "step": step.to_dict()}
+
+    async def switch_tab(self, tab_id: str) -> dict:
+        """Switch the active page to *tab_id*; stale refs are cleared."""
+        self.touch()
+        self._require_agent_control("switch_tab")
+        target = (tab_id or "").strip()
+        if not target:
+            raise SessionRefused("invalid_step", "switch_tab requires a tab id")
+        info = await self._call_optional("switch_tab", target)
+        self.catalog = {}
+        try:
+            self.last_url = await self.page.current_url()
+        except Exception:
+            self.last_url = str((info or {}).get("url") or self.last_url)
+        step = self._record("switch_tab", "ok", detail=f"active tab {target}")
+        self._capture_step({"action": "switch_tab", "tab": target})
+        return {"outcome": "ok", "tab": target, "url": self.last_url,
+                "step": step.to_dict()}
+
+    async def close_tab(self, tab_id: str) -> dict:
+        """Close *tab_id*; refuses to close the last open tab."""
+        self.touch()
+        self._require_agent_control("close_tab")
+        target = (tab_id or "").strip()
+        if not target:
+            raise SessionRefused("invalid_step", "close_tab requires a tab id")
+        info = await self._call_optional("close_tab", target)
+        self.catalog = {}
+        try:
+            self.last_url = await self.page.current_url()
+        except Exception:
+            self.last_url = str((info or {}).get("url") or self.last_url)
+        active = str((info or {}).get("active") or "")
+        step = self._record("close_tab", "ok", detail=f"closed {target}")
+        self._capture_step({"action": "close_tab", "tab": target})
+        return {"outcome": "ok", "closed": target, "tab": active,
+                "url": self.last_url, "step": step.to_dict()}
+
+    # -- storage_state / named encrypted profiles ----------------------------
+
+    async def export_storage_state(self) -> dict:
+        """Return this session's allowlisted cookies/localStorage state."""
+        from backend.modules.browser_profiles import (
+            ProfileError,
+            filter_storage_state,
+            summarize_storage_state,
+            validate_storage_state,
+        )
+        try:
+            raw = await self._call_optional("export_storage_state")
+            clean = validate_storage_state(raw)
+        except ProfileError as exc:
+            raise SessionRefused("invalid_storage_state", str(exc)) from exc
+        filtered, dropped = filter_storage_state(clean, self.allow_domains)
+        summary = summarize_storage_state(filtered)
+        detail = f"exported {summary['cookies']} cookie(s), {summary['origins']} origin(s)"
+        if dropped:
+            detail += f" (dropped {dropped} outside allowlist)"
+        self._record("storage_state", "ok", detail=detail)
+        return filtered
+
+    async def import_storage_state(self, state: Any) -> dict:
+        """Apply allowlisted cookies/localStorage to the live context."""
+        from backend.modules.browser_profiles import (
+            ProfileError,
+            filter_storage_state,
+            summarize_storage_state,
+            validate_storage_state,
+        )
+        try:
+            clean = validate_storage_state(state)
+            filtered, dropped = filter_storage_state(clean, self.allow_domains)
+        except ProfileError as exc:
+            raise SessionRefused("invalid_storage_state", str(exc)) from exc
+        if (clean["cookies"] or clean["origins"]) and not (
+                filtered["cookies"] or filtered["origins"]):
+            raise SessionRefused(
+                "blocked_domain",
+                "storage_state has no cookies/origins inside the session allowlist",
+            )
+        info = await self._call_optional("import_storage_state", filtered) or {}
+        self.catalog = {}
+        summary = summarize_storage_state(filtered)
+        detail = f"imported {summary['cookies']} cookie(s), {summary['origins']} origin(s)"
+        if dropped:
+            detail += f" (dropped {dropped} outside allowlist)"
+        self._record("storage_state", "ok", detail=detail)
+        self._capture_step({"action": "storage_state", "op": "import",
+                            "cookies": summary["cookies"],
+                            "origins": summary["origins"]})
+        return {"cookies": int(info.get("cookies", summary["cookies"]) or 0),
+                "origins": int(info.get("origins", summary["origins"]) or 0),
+                "dropped": dropped}
+
+    async def save_profile(self, name: str) -> dict:
+        """Encrypt and persist this session's allowlisted storage_state."""
+        from backend.modules.browser_profiles import (
+            ProfileError,
+            get_profile_store,
+            summarize_storage_state,
+        )
+        state = await self.export_storage_state()
+        try:
+            info = get_profile_store().save(name, state)
+        except ProfileError as exc:
+            self._record("profile_save", "blocked", detail=str(exc)[:160])
+            raise SessionRefused("invalid_profile", str(exc)) from exc
+        summary = summarize_storage_state(state)
+        self._record("profile_save", "ok",
+                     detail=f"saved encrypted profile {info['name']} ({summary['cookies']} cookie(s), {summary['origins']} origin(s))")
+        self._capture_step({"action": "profile_save", "name": info["name"]})
+        return {"outcome": "ok", "name": info["name"], "encrypted": True,
+                "cookies": summary["cookies"], "origins": summary["origins"]}
+
+    async def load_profile(self, name: str) -> dict:
+        """Decrypt a named profile and import its allowlisted state."""
+        from backend.modules.browser_profiles import (
+            ProfileError,
+            ProfileNotFound,
+            get_profile_store,
+        )
+        try:
+            state = get_profile_store().load(name)
+        except ProfileNotFound as exc:
+            raise SessionRefused("profile_not_found", str(exc)) from exc
+        except ProfileError as exc:
+            raise SessionRefused("invalid_profile", str(exc)) from exc
+        summary = await self.import_storage_state(state)
+        self._record("profile_load", "ok", detail=f"loaded profile {name}")
+        self._capture_step({"action": "profile_load", "name": name})
+        return {"outcome": "ok", "name": name, **summary}
+
     async def _emit_event(self, event: str, data: dict) -> None:
         """Best-effort publish onto the Greenwich session event bus.
 
@@ -738,6 +926,8 @@ class BrowserAgentSession:
         }
         if raw.get("frames"):
             state["frames"] = raw["frames"]
+        if raw.get("tabs") is not None:
+            state["tabs"] = raw["tabs"]
         return state
 
     async def snapshot(self, *, compact: bool = False, delta: bool = False,
@@ -778,7 +968,8 @@ class BrowserAgentSession:
                   approve: bool = False, selector: str = "",
                   files: Optional[list] = None, dialog: Any = "",
                   timeout: Optional[int] = None, value: str = "",
-                  key: str = "", **extra) -> dict:
+                  key: str = "", tab: str = "", url: str = "",
+                  **extra) -> dict:
         """One primitive action, with the rails.
 
         ``dialog`` answers the native dialog this action raises (``"accept"`` /
@@ -815,6 +1006,12 @@ class BrowserAgentSession:
             return await self.act_selector(action, selector, text=text,
                                            approve=approve, timeout=wait_ms,
                                            value=value, key=key, **extra)
+        if action == "new_tab":
+            return await self.new_tab(url or text)
+        if action == "switch_tab":
+            return await self.switch_tab(tab or text or value)
+        if action == "close_tab":
+            return await self.close_tab(tab or text or value)
         if action == "press" and not ref:
             # Global key press (no catalog ref): Escape to dismiss a dialog,
             # Tab to move focus, or Enter to submit the focused control.

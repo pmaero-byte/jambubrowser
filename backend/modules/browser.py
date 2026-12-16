@@ -148,8 +148,13 @@ async def get_shared_browser():
 
 
 async def close_shared_browser():
-    """Close the shared Chromium instance (engine shutdown hook)."""
-    global _shared_browser
+    """Close the shared Chromium instance and stop the Playwright driver.
+
+    Safe to call from tests/shutdown between event loops: resetting the
+    Playwright handle and loop-owned locks lets a fresh loop start a new
+    driver instead of inheriting a closed browser or a different-loop lock.
+    """
+    global _shared_browser, _playwright, _playwright_lock, _shared_browser_lock
     browser = _shared_browser
     _shared_browser = None
     if browser is not None:
@@ -157,6 +162,15 @@ async def close_shared_browser():
             await browser.close()
         except Exception:
             log.debug("shared browser close failed", exc_info=True)
+    pw = _playwright
+    _playwright = None
+    if pw is not None:
+        try:
+            await pw.stop()
+        except Exception:
+            log.debug("playwright driver stop failed", exc_info=True)
+    _playwright_lock = None
+    _shared_browser_lock = None
 
 
 def shared_browser_info() -> dict:

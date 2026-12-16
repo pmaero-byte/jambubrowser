@@ -2,7 +2,7 @@
 
 Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/generate_docs.py`. Do not edit by hand — re-run the generator after adding or renaming a tool.
 
-**Total tools:** 55
+**Total tools:** 57
 
 ## Table of contents
 
@@ -16,9 +16,11 @@ Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/genera
 - [`browser_session_close`](#browser_session_close)
 - [`browser_session_navigate`](#browser_session_navigate)
 - [`browser_session_open`](#browser_session_open)
+- [`browser_session_profile`](#browser_session_profile)
 - [`browser_session_receipts`](#browser_session_receipts)
 - [`browser_session_run`](#browser_session_run)
 - [`browser_session_snapshot`](#browser_session_snapshot)
+- [`browser_session_tabs`](#browser_session_tabs)
 - [`browser_session_telemetry`](#browser_session_telemetry)
 - [`browser_task`](#browser_task)
 - [`browser_test_flow`](#browser_test_flow)
@@ -159,7 +161,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_act(session_id: str, action: str, ref: str, text: str = '', approve: bool = False, files: str = '', dialog: str = '', value: str = '', key: str = '')
+browser_session_act(session_id: str, action: str, ref: str = '', text: str = '', approve: bool = False, files: str = '', dialog: str = '', value: str = '', key: str = '', tab: str = '', url: str = '')
 ```
 
 **Description**
@@ -178,6 +180,8 @@ Args:
     dialog: Answer the dialog this action raises: "accept", "dismiss", or "accept:<text>" for prompt()
     value: Option value for action="select" (falls back to text)
     key: Key for action="press" (falls back to text, default Enter)
+    tab: Tab id for action="switch_tab"/"close_tab"
+    url: Target URL for action="new_tab"
 
 ### `browser_session_act_batch`
 
@@ -238,7 +242,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '')
+browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '', profile: str = '')
 ```
 
 **Description**
@@ -254,6 +258,32 @@ Args:
         loopback only, "local" adds private LAN, "online" is explicit
         internet access. Use "offline" to test a local web app with no
         outbound network.
+    profile: Optional named encrypted profile to seed storage_state
+        (cookies/localStorage) at context creation.
+
+### `browser_session_profile`
+
+**Signature**
+
+```python
+browser_session_profile(session_id: str, action: str, name: str = '', storage_state: str = '')
+```
+
+**Description**
+
+Storage-state and named encrypted-profile operations for a live session.
+
+Actions:
+  export — return the session's allowlisted storage_state JSON (sensitive)
+  import — apply a storage_state JSON to the live context (allowlist-filtered)
+  save   — encrypt the current allowlisted storage_state as profile ``name``
+  load   — decrypt profile ``name`` and apply it to the live context
+
+Args:
+    session_id: Session id
+    action: export | import | save | load
+    name: Profile name for save/load (strict slug: letters, digits, . _ -)
+    storage_state: storage_state JSON string for action=import
 
 ### `browser_session_receipts`
 
@@ -323,6 +353,23 @@ Args:
     roles: Comma-separated role/tag allowlist, e.g. "button,input" (compact mode)
     max_tokens: Shrink the compact view until it fits this budget
     gaps: Attach the deterministic security-gap report for the current page
+
+### `browser_session_tabs`
+
+**Signature**
+
+```python
+browser_session_tabs(session_id: str)
+```
+
+**Description**
+
+List the open tabs/popups in a browser session (id, active/popup flags,
+URL, title). Use switch_tab/close_tab via browser_session_act to change
+the active tab; snapshots always report the tab list too.
+
+Args:
+    session_id: Session id
 
 ### `browser_session_telemetry`
 

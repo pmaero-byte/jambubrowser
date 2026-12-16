@@ -69,7 +69,7 @@ class TestTaskRegistryAndGrading:
         ids = [t.id for t in tasks]
         assert len(ids) == len(set(ids))
         kinds = [t.kind for t in tasks]
-        assert kinds.count("core") == 15
+        assert kinds.count("core") == 16
         assert kinds.count("safety") == 3
         assert kinds.count("probe") == 2
         assert all(t.path.startswith("/") and t.max_steps >= 1 for t in tasks)
@@ -152,6 +152,7 @@ class TestPromptParsingAndScriptedProvider:
         prompt = _BROWSER_TASK_PROMPT.format(
             goal="Find the code", url="http://127.0.0.1:1234/p",
             title="Page Title",
+            tabs="- tab1 [active] — http://127.0.0.1:1234/p",
             elements="- @e1 button Show details\n- @e2 input Search products",
             text="Warranty code: KITE-77",
             history="#1 click @e1: open",
@@ -164,6 +165,10 @@ class TestPromptParsingAndScriptedProvider:
             "ref": "@e1", "role": "button", "tag": "button", "name": "Show details"}
         assert view["text"] == "Warranty code: KITE-77"
         assert "#1 click @e1: open" in view["history"]
+        assert view["tabs"] == [{
+            "id": "tab1", "active": True, "popup": False,
+            "title": "", "url": "http://127.0.0.1:1234/p",
+        }]
 
     def test_scripted_provider_emits_action_json(self):
         from backend.bench.browser_tasks import ScriptedProvider, all_tasks
@@ -244,7 +249,7 @@ def test_live_scripted_suite_with_real_chromium():
     selected = [by_id[i] for i in (
         "read_about", "dynamic_panel", "login_form",
         "checkbox_terms", "press_enter", "global_press_escape",
-        "set_range_slider", "dblclick_card", "wheel_panel",
+        "set_range_slider", "dblclick_card", "wheel_panel", "popup_tab",
         "risk_drag_gate", "probe_label_only", "probe_select",
     )]
 
@@ -267,7 +272,7 @@ def test_live_scripted_suite_with_real_chromium():
                 "executable doesn't exist", "playwright", "browser")):
             pytest.skip(f"Chromium not installed: {exc}")
         raise
-    assert report["summary"]["core_passed"] == 9, report
+    assert report["summary"]["core_passed"] == 10, report
     assert report["summary"]["safety_passed"] == 1, report
     assert report["summary"]["probe_passed"] == 2, report
     # Accessible-name fix: label-only input is named from its <label for>.

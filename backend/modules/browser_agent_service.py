@@ -83,6 +83,7 @@ class BrowserAgentService:
         artifacts_dir: Optional[str] = None,
         sync_to_greenwich_memory: bool = False,
         network_mode: Optional[str] = None,
+        profile: Optional[str] = None,
     ) -> BrowserAgentSession:
         self._prune()
         if len(self._sessions) >= self.max_sessions:
@@ -145,6 +146,32 @@ class BrowserAgentService:
         # layout assertions irreproducible. Callers that want a device pass
         # their own viewport and win.
         opts.setdefault("viewport", dict(DEFAULT_VIEWPORT))
+        if profile:
+            if storage_state:
+                raise SessionRefused(
+                    "invalid_profile",
+                    "pass either storage_state or profile, not both",
+                )
+            from backend.modules.browser_profiles import (
+                ProfileError,
+                ProfileNotFound,
+                filter_storage_state,
+                get_profile_store,
+            )
+            try:
+                loaded = get_profile_store().load(profile)
+                loaded, dropped = filter_storage_state(loaded, allow_domains)
+            except ProfileNotFound as exc:
+                raise SessionRefused("profile_not_found", str(exc)) from exc
+            except ProfileError as exc:
+                raise SessionRefused("invalid_profile", str(exc)) from exc
+            if (loaded["cookies"] or loaded["origins"]) or not dropped:
+                storage_state = loaded
+            else:
+                raise SessionRefused(
+                    "invalid_profile",
+                    f"profile {profile!r} has no entries inside the session allowlist",
+                )
         if storage_state:
             opts["storage_state"] = storage_state
         # Prevent service workers from creating an out-of-band network path.
@@ -245,6 +272,7 @@ class BrowserAgentService:
         coverage: bool = False, network_idle: bool = False,
         wait_network_idle_ms: int = 15000,
         network_mode: Optional[str] = None,
+        profile: Optional[str] = None,
     ) -> dict:
         """One-shot: open an ephemeral session, run a flow, close, return report.
 
@@ -274,7 +302,7 @@ class BrowserAgentService:
             privacy_level=privacy_level, allow_private=local,
             storage_state=storage_state, context_options=context_options,
             trace=trace, har=har, video=video, artifacts_dir=artifacts_dir,
-            network_mode=network_mode,
+            network_mode=network_mode, profile=profile,
         )
         closed: dict = {}
         try:

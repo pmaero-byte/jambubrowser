@@ -4,6 +4,33 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — tabs/popups, storage_state in/out, encrypted named profiles (2026-12-16)
+
+- **Tab/popup registry.** `PlaywrightPage` registers `tab1…` and adopts
+  popups via `context.on("page")`; snapshots include `tabs`; `new_tab`,
+  `switch_tab`, `close_tab` are catalog verbs through `act`/routes/MCP with
+  allowlist pre/post checks, stale-ref clearing, receipts and captured steps;
+  closing the last tab is refused. `browser_task` prompt/loop expose tabs and
+  `switch_tab`/`new_tab`/`close_tab` plus `save_profile`/`load_profile`.
+- **storage_state export/import.** Session methods and routes
+  `GET/POST /browser/sessions/{id}/storage_state` export/import validated
+  cookies+localStorage filtered to the session allowlist (counts-only receipts;
+  all-outside-allowlist import refused).
+- **Encrypted named profiles.** `backend/modules/browser_profiles.py` (Fernet
+  vault key, 0600 atomic files under `JAMBU_PROFILE_DIR`, strict names,
+  validation caps, tamper detection). `save_profile`/`load_profile` session
+  methods/routes, `profile` option on session open (service + REST + MCP), and
+  `GET/DELETE /browser/profiles` metadata listing. Files never contain
+  plaintext cookies/localStorage.
+- **MCP surface 57 tools.** Added `browser_session_tabs`,
+  `browser_session_profile` (export/import/save/load); `browser_session_open`
+  accepts `profile`; `browser_session_act` accepts `tab`/`url`. Counts/docs/
+  `server.json`/generated `docs/MCP_TOOLS.md` regenerated.
+- **Benchmark.** New `popup_tab` core task (target=_blank → `switch_tab` →
+  `POPUP-31`): scripted run **16/16 core, 3/3 safety, 2/2 probes**, 24 core
+  actions, p50/p95 125/336 ms, 3.53 s total. `tests/test_browser_tabs_profiles.py`
+  adds 12 tests incl. live Chromium profile/auth/tab lifecycle.
+
 ### Added — global press, pointer gestures, in-loop navigation, MCP navigate (2026-12-16)
 
 - **Global press.** `act("press", "", key=…)` presses a key on the focused page

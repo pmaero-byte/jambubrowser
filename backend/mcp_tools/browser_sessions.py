@@ -8,11 +8,13 @@ without an MCP server in the loop.
 """
 from __future__ import annotations
 
+import json
+
 from backend.mcp_tools import _shared
 
 
 async def browser_session_open(allow_domains: str, require_approval: bool = True,
-                               network_mode: str = "") -> str:
+                               network_mode: str = "", profile: str = "") -> str:
     """
     Open an isolated browser session for agent-driven work, restricted to a
     domain allowlist. Navigations outside it are refused; irreversible-looking
@@ -25,6 +27,8 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
             loopback only, "local" adds private LAN, "online" is explicit
             internet access. Use "offline" to test a local web app with no
             outbound network.
+        profile: Optional named encrypted profile to seed storage_state
+            (cookies/localStorage) at context creation.
     """
     domains = [d.strip() for d in (allow_domains or "").split(",") if d.strip()]
     if not domains:
@@ -34,6 +38,8 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
     }
     if network_mode:
         payload["network_mode"] = network_mode.strip().lower()
+    if profile:
+        payload["profile"] = profile.strip()
     result = await _shared.call_engine("POST", "/browser/sessions", payload, timeout=60.0)
     if "error" in result:
         return f"Session open failed: {result['error']}"
@@ -187,10 +193,11 @@ async def browser_session_snapshot(session_id: str, compact: bool = False,
     return _render_full(result)
 
 
-async def browser_session_act(session_id: str, action: str, ref: str,
+async def browser_session_act(session_id: str, action: str, ref: str = "",
                               text: str = "", approve: bool = False,
                               files: str = "", dialog: str = "",
-                              value: str = "", key: str = "") -> str:
+                              value: str = "", key: str = "",
+                              tab: str = "", url: str = "") -> str:
     """
     Deterministic dispatch by catalog ref. Refusals are explicit: blocked
     domains, unknown refs, and actions needing approval (risky elements such
@@ -206,14 +213,20 @@ async def browser_session_act(session_id: str, action: str, ref: str,
         dialog: Answer the dialog this action raises: "accept", "dismiss", or "accept:<text>" for prompt()
         value: Option value for action="select" (falls back to text)
         key: Key for action="press" (falls back to text, default Enter)
+        tab: Tab id for action="switch_tab"/"close_tab"
+        url: Target URL for action="new_tab"
     """
     payload: dict = {
-        "action": action, "ref": ref, "text": text, "approve": approve,
+        "action": action, "ref": ref or "", "text": text, "approve": approve,
     }
     if value:
         payload["value"] = value
     if key:
         payload["key"] = key
+    if tab:
+        payload["tab"] = tab
+    if url:
+        payload["url"] = url
     if files.strip():
         payload["files"] = [f.strip() for f in files.split(",") if f.strip()]
     if dialog.strip():
@@ -346,6 +359,108 @@ async def browser_session_receipts(session_id: str) -> str:
     return "\n".join(lines)
 
 
+async def browser_session_tabs(session_id: str) -> str:
+    """
+    List the open tabs/popups in a browser session (id, active/popup flags,
+    URL, title). Use switch_tab/close_tab via browser_session_act to change
+    the active tab; snapshots always report the tab list too.
+
+    Args:
+        session_id: Session id
+    """
+    result = await _shared.call_engine(
+        "GET", f"/browser/sessions/{session_id}/tabs", timeout=30.0,
+    )
+    if "error" in result:
+        return f"Tabs failed: {result['error']}"
+    tabs = result.get("tabs") or []
+    if not tabs:
+        return "No open tabs."
+    lines = [f"# Tabs — {len(tabs)} open (active: {result.get('active') or '?'})"]
+    for t in tabs:
+        flags = []
+        if t.get("active"):
+            flags.append("active")
+        if t.get("popup"):
+            flags.append("popup")
+        flag = f" [{', '.join(flags)}]" if flags else ""
+        lines.append(
+            f"- {t.get('id')}{flag} {str(t.get('title') or '')[:50]} — {t.get('url') or ''}"
+        )
+    return "\n".join(lines)
+
+
+async def browser_session_profile(session_id: str, action: str,
+                                  name: str = "", storage_state: str = "") -> str:
+    """
+    Storage-state and named encrypted-profile operations for a live session.
+
+    Actions:
+      export — return the session's allowlisted storage_state JSON (sensitive)
+      import — apply a storage_state JSON to the live context (allowlist-filtered)
+      save   — encrypt the current allowlisted storage_state as profile ``name``
+      load   — decrypt profile ``name`` and apply it to the live context
+
+    Args:
+        session_id: Session id
+        action: export | import | save | load
+        name: Profile name for save/load (strict slug: letters, digits, . _ -)
+        storage_state: storage_state JSON string for action=import
+    """
+    act = (action or "").strip().lower()
+    if act == "export":
+        result = await _shared.call_engine(
+            "GET", f"/browser/sessions/{session_id}/storage_state", timeout=30.0,
+        )
+        if "error" in result:
+            return f"Storage state export failed: {result['error']}"
+        state = result.get("storage_state") or {}
+        summary = result.get("summary") or {}
+        return (
+            f"Storage state (sensitive): {summary.get('cookies', 0)} cookie(s), "
+            f"{summary.get('origins', 0)} origin(s), "
+            f"{summary.get('local_storage_items', 0)} localStorage item(s)\n"
+            + json.dumps(state, separators=(",", ":"))
+        )
+    if act == "import":
+        if not (storage_state or "").strip():
+            return "storage_state JSON is required for action=import."
+        try:
+            state = json.loads(storage_state)
+        except json.JSONDecodeError as exc:
+            return f"storage_state is not valid JSON: {exc}"
+        result = await _shared.call_engine(
+            "POST", f"/browser/sessions/{session_id}/storage_state",
+            {"storage_state": state}, timeout=30.0,
+        )
+        if "error" in result:
+            return f"Storage state import failed: {result['error']}"
+        return (
+            f"Imported {result.get('cookies', 0)} cookie(s) and "
+            f"{result.get('origins', 0)} origin(s); dropped {result.get('dropped', 0)} "
+            "outside the allowlist."
+        )
+    if act in ("save", "load"):
+        if not (name or "").strip():
+            return f"name is required for action={act}."
+        result = await _shared.call_engine(
+            "POST", f"/browser/sessions/{session_id}/profile/{act}",
+            {"name": name.strip()}, timeout=30.0,
+        )
+        if "error" in result:
+            return f"Profile {act} failed: {result['error']}"
+        if act == "save":
+            return (
+                f"Saved encrypted profile {result.get('name')} "
+                f"({result.get('cookies', 0)} cookie(s), {result.get('origins', 0)} origin(s))."
+            )
+        return (
+            f"Loaded profile {result.get('name')} "
+            f"({result.get('cookies', 0)} cookie(s), {result.get('origins', 0)} origin(s))."
+        )
+    return "action must be one of: export, import, save, load."
+
+
 async def browser_session_navigate(session_id: str, url: str) -> str:
     """
     Navigate an open hardened browser session to a URL. The allowlist and
@@ -385,11 +500,13 @@ async def browser_session_close(session_id: str) -> str:
 
 
 def register(mcp) -> None:
-    """Register all 9 browser_sessions tools with the server."""
+    """Register all 11 browser_sessions tools with the server."""
     mcp.tool()(browser_session_open)
     mcp.tool()(browser_session_snapshot)
     mcp.tool()(browser_session_act)
     mcp.tool()(browser_session_act_batch)
+    mcp.tool()(browser_session_tabs)
+    mcp.tool()(browser_session_profile)
     mcp.tool()(browser_session_navigate)
     mcp.tool()(browser_session_telemetry)
     mcp.tool()(browser_token_savings)

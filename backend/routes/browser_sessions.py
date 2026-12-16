@@ -23,6 +23,7 @@ from backend.modules.browser_agent import (
 log = logging.getLogger("jambu.browser_sessions")
 
 router = APIRouter(prefix="/browser/sessions", tags=["browser-sessions"])
+profiles_router = APIRouter(prefix="/browser/profiles", tags=["browser-profiles"])
 
 
 def _refusal_to_http(refusal: SessionRefused) -> HTTPException:
@@ -90,6 +91,7 @@ class OpenRequest(ViewportOptions):
     # Greenwich (Improvement 5): auto-ingest scrapes into Memory Bridge.
     sync_to_greenwich_memory: bool = False
     storage_state: Optional[dict] = None
+    profile: Optional[str] = None
     context_options: Optional[dict] = None
 
     @validator("allow_domains")
@@ -149,10 +151,28 @@ class ActRequest(BaseModel):
     button: Optional[str] = None
     modifiers: Optional[list[str]] = None
     press: Optional[bool] = None
+    tab: str = ""         # switch_tab / close_tab target
+    url: str = ""         # new_tab target
     # Per-step wait budget in ms. Previously read and then ignored by every
     # action except wait/api/download, so a "this must not be here" assertion
     # always cost the full default.
     timeout: Optional[int] = None
+
+
+class NewTabRequest(BaseModel):
+    url: str = ""
+
+
+class TabRequest(BaseModel):
+    tab: str
+
+
+class ProfileRequest(BaseModel):
+    name: str
+
+
+class StorageStateRequest(BaseModel):
+    storage_state: dict
 
 
 class ActBatchRequest(BaseModel):
@@ -216,6 +236,7 @@ class TestFlowRequest(ViewportOptions):
     # str, "localStorage": [{"name": str, "value": str}]}]}. Use it to skip an
     # onboarding modal or reuse an authenticated session.
     storage_state: Optional[dict] = None
+    profile: Optional[str] = None
     context_options: Optional[dict] = None
     trace: bool = False
     har: bool = False
@@ -321,6 +342,7 @@ async def open_session(req: OpenRequest):
             allow_private=req.allow_private,
             network_mode=req.network_mode,
             storage_state=req.storage_state,
+            profile=req.profile,
             context_options=context_options,
             sync_to_greenwich_memory=req.sync_to_greenwich_memory,
         )
@@ -436,7 +458,8 @@ async def act(session_id: str, req: ActRequest):
         return await session.act(
             req.action, req.ref, text=req.text, approve=req.approve,
             selector=req.selector, files=req.files, dialog=req.dialog,
-            timeout=req.timeout, value=req.value, key=req.key, **gesture,
+            timeout=req.timeout, value=req.value, key=req.key,
+            tab=req.tab, url=req.url, **gesture,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
@@ -603,6 +626,7 @@ async def test_flow(req: TestFlowRequest):
             resolve_sources=req.resolve_sources,
             freeze_animations=req.freeze_animations,
             storage_state=req.storage_state,
+            profile=req.profile,
             context_options=context_options,
             trace=req.trace,
             har=req.har,
@@ -863,3 +887,116 @@ def _get(session_id: str):
         return get_browser_agent_service().get(session_id)
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
+
+
+# ---------------------------------------------------------------------------
+# Tabs / popups
+# ---------------------------------------------------------------------------
+
+@router.get("/{session_id}/tabs")
+async def list_tabs(session_id: str):
+    session = _get(session_id)
+    try:
+        tabs = await session.tabs()
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+    active = next((t["id"] for t in tabs if t.get("active")), "")
+    return {"tabs": tabs, "count": len(tabs), "active": active}
+
+
+@router.post("/{session_id}/tabs/new")
+async def new_tab(session_id: str, req: NewTabRequest):
+    session = _get(session_id)
+    try:
+        return await session.new_tab(req.url)
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+
+
+@router.post("/{session_id}/tabs/switch")
+async def switch_tab(session_id: str, req: TabRequest):
+    session = _get(session_id)
+    try:
+        return await session.switch_tab(req.tab)
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+
+
+@router.post("/{session_id}/tabs/close")
+async def close_tab(session_id: str, req: TabRequest):
+    session = _get(session_id)
+    try:
+        return await session.close_tab(req.tab)
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+
+
+# ---------------------------------------------------------------------------
+# storage_state export/import
+# ---------------------------------------------------------------------------
+
+@router.get("/{session_id}/storage_state")
+async def export_storage_state(session_id: str):
+    """Export the session's allowlisted cookies/localStorage (sensitive)."""
+    from backend.modules.browser_profiles import summarize_storage_state
+
+    session = _get(session_id)
+    try:
+        state = await session.export_storage_state()
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+    return {"storage_state": state, "summary": summarize_storage_state(state)}
+
+
+@router.post("/{session_id}/storage_state")
+async def import_storage_state(session_id: str, req: StorageStateRequest):
+    session = _get(session_id)
+    try:
+        info = await session.import_storage_state(req.storage_state)
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+    return {"success": True, **info}
+
+
+# ---------------------------------------------------------------------------
+# Named encrypted profiles
+# ---------------------------------------------------------------------------
+
+@router.post("/{session_id}/profile/save")
+async def save_profile(session_id: str, req: ProfileRequest):
+    session = _get(session_id)
+    try:
+        return await session.save_profile(req.name)
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+
+
+@router.post("/{session_id}/profile/load")
+async def load_profile(session_id: str, req: ProfileRequest):
+    session = _get(session_id)
+    try:
+        return await session.load_profile(req.name)
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+
+
+@profiles_router.get("")
+async def list_profiles():
+    """List named encrypted profiles (names + metadata only, no secrets)."""
+    from backend.modules.browser_profiles import get_profile_store
+
+    profiles = get_profile_store().list()
+    return {"profiles": profiles, "count": len(profiles)}
+
+
+@profiles_router.delete("/{name}")
+async def delete_profile(name: str):
+    from backend.modules.browser_profiles import ProfileError, get_profile_store
+
+    try:
+        removed = get_profile_store().delete(name)
+    except ProfileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"no profile named {name!r}")
+    return {"success": True, "deleted": name}

@@ -24,7 +24,7 @@ import re
 import tempfile
 import time
 from typing import Any, Optional, Protocol
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from backend.modules.browser_agent_errors import SessionRefused
 from backend.modules.browser_debug import (
@@ -348,6 +348,15 @@ class PlaywrightPage:
         # BrowserContext is needed for CDP (throttling) and coverage; kept
         # explicitly rather than reaching through page.context every call.
         self._context = getattr(page, "context", None)
+        # Tab / popup registry. The first page is tab1; context "page" events
+        # adopt popups opened by target=_blank/JS window.open, and explicit
+        # new_tab creates additional pages. Switching tabs simply changes
+        # which page the adapter methods operate on (and resets ref frames).
+        self._tabs: list[dict] = [{"id": "tab1", "page": page, "popup": False}]
+        self._tab_pages: dict = {"tab1": page}
+        self._tab_counter = 1
+        self._current_tab_id = "tab1"
+        self._creating_tab = False
         self.requests: list[dict] = []
         # Request bodies/status/timings, captured only when a flow asks.
         self.captured_requests: list[dict] = []
@@ -382,6 +391,202 @@ class PlaywrightPage:
         except Exception:  # adapters/fakes without dialog events
                 log.debug("dialog events unavailable on this adapter",
                           exc_info=True)
+        if self._context is not None and hasattr(self._context, "on"):
+            try:
+                self._context.on("page", self._on_new_page)
+            except Exception:
+                log.debug("context page listener unavailable", exc_info=True)
+
+    # -- tabs / popups -------------------------------------------------------
+
+    def _on_new_page(self, new_page) -> None:
+        """Adopt a popup/new page created by the context."""
+        popup = not self._creating_tab
+        self._adopt_page(new_page, popup=popup)
+
+    def _adopt_page(self, page, *, popup: bool) -> str:
+        for tab in self._tabs:
+            if tab["page"] is page:
+                if popup:
+                    tab["popup"] = True
+                return str(tab["id"])
+        self._tab_counter += 1
+        tab_id = f"tab{self._tab_counter}"
+        self._tabs.append({"id": tab_id, "page": page, "popup": bool(popup)})
+        self._tab_pages[tab_id] = page
+        self._wire_new_page(page)
+        return tab_id
+
+    def _wire_new_page(self, page) -> None:
+        """Attach telemetry/dialog listeners to a newly opened tab."""
+        try:
+            page.on("console", self._on_console)
+            page.on("pageerror", self._on_page_error)
+            page.on("worker", self._on_worker)
+            page.on("requestfailed", lambda req: self.telemetry.add_failed_request(
+                req.method, req.url,
+                (req.failure or "") if isinstance(req.failure, str)
+                else str(req.failure or ""),
+            ))
+            page.on("response", lambda resp: self.telemetry.add_response(
+                resp.request.method, resp.url, resp.status,
+            ) if resp.status >= 400 else None)
+            page.on("request", lambda req: self._track_request(req.method, req.url))
+            page.on("dialog", self._on_dialog)
+        except Exception:
+            log.debug("new page listeners unavailable", exc_info=True)
+
+    @staticmethod
+    def _page_closed(page) -> bool:
+        try:
+            return bool(page.is_closed())
+        except Exception:
+            return False
+
+    def active_tab_id(self) -> str:
+        return self._current_tab_id
+
+    def _set_active_tab(self, tab_id: str) -> None:
+        page = self._tab_pages.get(tab_id)
+        if page is None:
+            raise SessionRefused("unknown_tab", f"unknown tab {tab_id!r}")
+        if self._page_closed(page):
+            raise SessionRefused("closed_tab", f"tab {tab_id!r} is closed")
+        self._current_tab_id = tab_id
+        self._page = page
+        self._ref_frames = {}
+        self._dialog_policy = None
+
+    @staticmethod
+    async def _wait_ready(page) -> None:
+        waiter = getattr(page, "wait_for_load_state", None)
+        if callable(waiter):
+            try:
+                await waiter("domcontentloaded", timeout=3000)
+            except Exception:
+                log.debug("tab load-state wait timed out", exc_info=True)
+
+    async def tabs(self) -> list[dict]:
+        """Active tabs/popups in this context (ordered by tab id)."""
+        out: list[dict] = []
+        for tab in self._tabs:
+            page = tab["page"]
+            if self._page_closed(page):
+                continue
+            title = ""
+            getter = getattr(page, "title", None)
+            if callable(getter):
+                try:
+                    title = str(await getter())[:120]
+                except Exception:
+                    title = ""
+            out.append({
+                "id": tab["id"],
+                "url": str(getattr(page, "url", "") or ""),
+                "title": title,
+                "active": tab["id"] == self._current_tab_id,
+                "popup": bool(tab.get("popup")),
+            })
+        return out
+
+    async def new_tab(self, url: str = "") -> dict:
+        context = self._context or getattr(self._page, "context", None)
+        if context is None:
+            raise SessionRefused("unsupported_action", "adapter has no browser context for tabs")
+        self._creating_tab = True
+        try:
+            page = await context.new_page()
+        finally:
+            self._creating_tab = False
+        tab_id = self._adopt_page(page, popup=False)
+        self._set_active_tab(tab_id)
+        if url:
+            await page.goto(url)
+        await self._wait_ready(page)
+        return {"tab": tab_id, "id": tab_id,
+                "url": str(getattr(page, "url", "") or "")}
+
+    async def switch_tab(self, tab_id: str) -> dict:
+        self._set_active_tab(tab_id)
+        await self._wait_ready(self._page)
+        return {"tab": tab_id, "url": str(getattr(self._page, "url", "") or ""),
+                "title": await self._page.title() if hasattr(self._page, "title") else ""}
+
+    async def close_tab(self, tab_id: str) -> dict:
+        page = self._tab_pages.get(tab_id)
+        if page is None:
+            raise SessionRefused("unknown_tab", f"unknown tab {tab_id!r}")
+        live = [t for t in self._tabs if not self._page_closed(t["page"])]
+        if len(live) <= 1:
+            raise SessionRefused("invalid_tab", "cannot close the last open tab")
+        try:
+            await page.close()
+        except Exception:
+            log.debug("tab close failed", exc_info=True)
+        self._tabs = [t for t in self._tabs if t["id"] != tab_id]
+        self._tab_pages.pop(tab_id, None)
+        if tab_id == self._current_tab_id:
+            remaining = [t for t in self._tabs if not self._page_closed(t["page"])]
+            if remaining:
+                self._set_active_tab(str(remaining[0]["id"]))
+        return {"closed": tab_id, "active": self._current_tab_id,
+                "url": str(getattr(self._page, "url", "") or "")}
+
+    async def export_storage_state(self) -> dict:
+        context = self._context or getattr(self._page, "context", None)
+        if context is None or not hasattr(context, "storage_state"):
+            raise SessionRefused("unsupported_action",
+                                 "adapter cannot export storage_state")
+        return await context.storage_state()
+
+    async def import_storage_state(self, state: dict) -> dict:
+        """Apply cookies + localStorage from a validated storage_state."""
+        context = self._context or getattr(self._page, "context", None)
+        if context is None:
+            raise SessionRefused("unsupported_action",
+                                 "adapter cannot import storage_state")
+        cookies = list((state or {}).get("cookies") or [])
+        origins = list((state or {}).get("origins") or [])
+        try:
+            if hasattr(context, "clear_cookies"):
+                await context.clear_cookies()
+        except Exception:
+            log.debug("clear_cookies failed", exc_info=True)
+        if cookies and hasattr(context, "add_cookies"):
+            await context.add_cookies(cookies)
+        applied_origins = 0
+        for entry in origins:
+            origin = entry.get("origin")
+            items = entry.get("localStorage") or []
+            if not origin:
+                continue
+            applied_origins += 1
+            if items:
+                script = (
+                    "(() => { if (location.origin === " + json.dumps(origin) + ") {"
+                    " const items = " + json.dumps(items) + ";"
+                    " for (const it of items) { try { localStorage.setItem(it.name, it.value); } catch (e) {} }"
+                    " } })();"
+                )
+                try:
+                    await context.add_init_script(script)
+                except Exception:
+                    log.debug("add_init_script for storage_state failed", exc_info=True)
+                for tab in self._tabs:
+                    page = tab["page"]
+                    if self._page_closed(page):
+                        continue
+                    try:
+                        parts = urlsplit(str(getattr(page, "url", "") or ""))
+                        current_origin = f"{parts.scheme}://{parts.netloc}"
+                        if current_origin == origin:
+                            await page.evaluate(
+                                "(items) => { for (const it of items) { try { localStorage.setItem(it.name, it.value); } catch (e) {} } }",
+                                items,
+                            )
+                    except Exception:
+                        log.debug("current-tab localStorage import failed", exc_info=True)
+        return {"cookies": len(cookies), "origins": applied_origins}
 
     async def _on_dialog(self, dialog) -> None:
         """Record every native dialog and apply the armed policy (else dismiss).
@@ -1094,9 +1299,14 @@ class PlaywrightPage:
     async def snapshot(self) -> dict:
         frames = list(getattr(self._page, "frames", None) or [])
         if len(frames) > 1:
-            return await self._snapshot_frames(frames[:MAX_FRAMES])
-        self._ref_frames = {}
-        return await self._page.evaluate(SNAPSHOT_JS, [0])
+            raw = await self._snapshot_frames(frames[:MAX_FRAMES])
+        else:
+            self._ref_frames = {}
+            raw = await self._page.evaluate(SNAPSHOT_JS, [0])
+        if isinstance(raw, dict):
+            raw = dict(raw)
+            raw["tabs"] = await self.tabs()
+        return raw
 
     async def _snapshot_frames(self, frames: list) -> dict:
         """Collect one catalog across same-process frames with continuing refs.
