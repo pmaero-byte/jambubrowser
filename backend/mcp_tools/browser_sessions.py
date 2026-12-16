@@ -235,6 +235,18 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
         tab: Tab id for action="switch_tab"/"close_tab"
         url: Target URL for action="new_tab"
     """
+    from backend.mcp_mrtr import (
+        McpInputRequired,
+        approval_from_responses,
+        current_input_responses,
+        current_state_payload,
+        mrtr_enabled,
+    )
+
+    if not approve and approval_from_responses(
+        current_input_responses(), current_state_payload(),
+    ):
+        approve = True
     payload: dict = {
         "action": action, "ref": ref or "", "text": text, "approve": approve,
     }
@@ -254,7 +266,34 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
         "POST", f"/browser/sessions/{session_id}/act", payload, timeout=60.0,
     )
     if "error" in result:
-        return f"Action refused/failed: {result['error']}"
+        detail = str(result["error"])
+        if "approval_required" in detail and not approve and mrtr_enabled():
+            raise McpInputRequired(
+                input_requests={
+                    "approve_action": {
+                        "method": "elicitation/create",
+                        "params": {
+                            "mode": "form",
+                            "message": (
+                                "This browser action was blocked by the safety "
+                                f"approval gate: {detail[:240]}"
+                            ),
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "approve": {
+                                        "type": "boolean",
+                                        "title": "Approve action",
+                                    },
+                                },
+                                "required": ["approve"],
+                            },
+                        },
+                    },
+                },
+                state_data={"tool": "browser_session_act"},
+            )
+        return f"Action refused/failed: {detail}"
     if result.get("uploaded"):
         return (f"ok — uploaded {', '.join(result['uploaded'])} "
                 f"via {result.get('mode')} (step {result.get('step', {}).get('seq')})")

@@ -4,6 +4,57 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — MCP 2026-07-28 protocol revision + OAuth/SSO popup benchmark (2026-12-16)
+
+- **Stateless MCP 2026-07-28 layer (`backend/mcp_protocol.py`).** Layered
+  over the pinned `mcp` SDK (1.30.x, 2025-11-25) without breaking legacy
+  clients:
+  - mandatory `server/discover` (`supportedVersions`, capabilities including
+    `io.modelcontextprotocol/tasks`, `_meta serverInfo`, instructions,
+    `ttlMs`/`cacheScope`); no `initialize`/`ping`/session header in 2026 mode;
+  - per-request `_meta` (`protocolVersion` rejected with
+    `UnsupportedProtocolVersionError` `-32022`, `clientCapabilities`,
+    `clientInfo`, deprecated `logLevel`);
+  - required Streamable HTTP headers `MCP-Protocol-Version`, `Mcp-Method`,
+    `Mcp-Name` + `Mcp-Param-*` for `x-mcp-header` tool parameters, with
+    Base64-sentinel decoding and `HeaderMismatch` `-32020`;
+  - `resultType` on every result; deterministic sorted `tools/list` with
+    `outputSchema`/`structuredContent`; input validation failures as
+    `isError: true` tool execution errors; cacheable list/read results;
+  - **MRTR**: `InputRequiredResult` (`inputRequests` + HMAC-signed expiring
+    `requestState` bound to principal/method/params digest); retry with
+    `inputResponses`; wired into `browser_session_act` so an
+    `approval_required` refusal becomes an elicitation approval request;
+  - **Tasks extension** `io.modelcontextprotocol/tasks`: `resultType: "task"`
+    handles for long-running tools, `tasks/get`, `tasks/update` (resumes
+    input_required tasks), `tasks/cancel`; `tasks/list` removed;
+  - **Resources** (`backend/mcp_resources.py`: server card, tool catalog,
+    tool-definition template, health, protocol) over list/templates/read,
+    plus `subscriptions/listen` SSE with ack + subscriptionId correlation
+    and publish hooks.
+- **OAuth 2.1 resource-server binding (`backend/mcp_oauth.py`).** RFC 9728
+  protected-resource metadata (`/.well-known/oauth-protected-resource`,
+  `/mcp`), RFC 8414/OIDC authorization-server metadata advertising PKCE
+  S256, RFC 9207 `iss` support + validation helper, CIMD support flag,
+  RFC 8707 HS256 JWT audience/issuer validation, and scope step-up
+  (`403 insufficient_scope` + `WWW-Authenticate resource_metadata` challenge;
+  401 challenges also carry metadata URL + scope). Opaque static/API tokens
+  remain unrestricted.
+- **Server Card.** Adds `protocolVersion` / `protocolVersions`, capabilities
+  and OAuth metadata block; documented in `docs/MCP_REMOTE.md`.
+- **Benchmark: OAuth/SSO popup flow.** New fixture routes `/sso-portal`,
+  `/sso-provider`, `/sso-callback` and core task `sso_popup_flow`
+  (click `target=_blank` SSO link, `switch_tab` to popup, click Approve,
+  read `SSO-77`; verifier requires the server-side approval record).
+  Full scripted run: **20/20 core, 3/3 safety, 2/2 probes**, 30 core
+  actions, p50/p95 121/355 ms, 4.22 s total (42,978 synthetic tokens;
+  harness validation, not a model score — provider still blocked by 402).
+- **Tests.** New `tests/test_mcp_2026.py` (33 tests) covering discovery,
+  meta/version/headers/base64/`x-mcp-header`, structured output, validation
+  errors, MRTR tamper/digest checks, task create/poll/update/cancel,
+  resources/templates/SSE ack, JWT aud/iss/scope/expiry and well-known
+  metadata; benchmark counts updated.
+
 ### Added — CDP closed-shadow piercing + canvas/PDF/vision fallbacks (2026-12-16)
 
 - **Closed shadow roots via CDP.** `DOM.getDocument(pierce=True)` +

@@ -210,7 +210,7 @@ work before anyone gates hard on `high`.
 | # | Pri | Item | Evidence |
 |---|---|---|---|
 | 1 | **P0** | Reject/normalise integer, hex, octal and shorthand IP hosts in `is_public_url`; refuse loopback resolution on the webdata surface in all egress modes; block CGNAT `100.64/10`; reject embedded URL credentials. Add §4.1 corpus as regression tests. | §4.1 (verified bypass) |
-| 2 | **P1** | Publish a task-success number: run WebGames (hermetic, fast) and a WebArena-Verified subset against `browser_task`; report pass@1 + tokens + wall time vs the HAL protocol. Until then every capability claim is ungraded. *16 Dec follow-up:* local hermetic harness built + scripted-oracle harness validation 19/19 (not a model score; expanded verbs/pointer/navigate/tabs/popup/computed AX/CDP/fallbacks); real provider blocked by HTTP 402 insufficient balance — see §10–§15. | §3, repo RQ2 |
+| 2 | **P1** | Publish a task-success number: run WebGames (hermetic, fast) and a WebArena-Verified subset against `browser_task`; report pass@1 + tokens + wall time vs the HAL protocol. Until then every capability claim is ungraded. *16 Dec follow-up:* local hermetic harness built + scripted-oracle harness validation 20/20 (not a model score; expanded verbs/pointer/navigate/tabs/popup/SSO/computed AX/CDP/fallbacks); real provider blocked by HTTP 402 insufficient balance — see §10–§16. | §3, repo RQ2 |
 | 3 | **P1** | Main-content mode for extraction: prefer `<main>`/`<article>`, density-prune boilerplate (Trafilatura-style) as an opt-in `main_only` flag, keeping whole-document as default for listings. Target: Wikipedia tokens halved at ≤0.03 recall cost on articles. | §2 findings 1, 5 |
 | 4 | **P1** | Injection-scanner precision: require verb/context for `role_reassignment` ("you are now subscribed" FP) and add negative-context rules for benign "system prompt" mentions; re-run §4.3 corpus. | §4.3 |
 | 5 | **P1** | International phone formats in the PII scrubber (`+44`, `+91`, …) with validation, not just regex breadth. | §4.2 |
@@ -671,5 +671,89 @@ choreography and real-model task pass@1 remain open/blocked as above.
 document (not closed roots inside iframes); CDP refs do not support
 drag/wheel/set_range/upload; canvas understanding still depends on a configured
 vision model (no local OCR bundled); pypdf is required for PDF text extraction
-and scanned PDFs require vision/OCR; MCP remains on the pre-2026-07-28
-protocol revision; real-model pass@1 remains blocked by the provider 402.
+and scanned PDFs require vision/OCR; real-model pass@1 remains blocked by the
+provider 402.
+
+---
+
+## 16. MCP 2026-07-28 revision, OAuth 2.1 binding and SSO popup benchmark (16 December 2026)
+
+**What was added.**
+
+- **Stateless MCP 2026-07-28 server layer.** `backend/mcp_protocol.py` sits in
+  front of the existing FastMCP registry and handles the published revision
+  while legacy 2025-11-25 handshake traffic falls through unchanged:
+  - mandatory `server/discover` with `supportedVersions: ["2026-07-28"]`,
+    capabilities (including `extensions: {"io.modelcontextprotocol/tasks": {}}`),
+    `_meta serverInfo`, instructions, `ttlMs`/`cacheScope`; `initialize`, `ping`,
+    `logging/setLevel`, `resources/subscribe`, `tasks/list`, `tasks/result`
+    and old roots/sampling calls return `-32601` (HTTP 404) in 2026 mode;
+  - per-request `_meta` validation (`protocolVersion` mismatch => HTTP 400
+    `UnsupportedProtocolVersionError -32022`; capabilities/info/logLevel read
+    per request, never inferred);
+  - required Streamable HTTP headers `MCP-Protocol-Version`, `Mcp-Method`,
+    `Mcp-Name`, plus `Mcp-Param-*` validation against tool JSON Schema
+    `x-mcp-header` annotations; Base64-sentinel decoding; mismatches => HTTP
+    400 `HeaderMismatch -32020`;
+  - `resultType` (`complete`/`input_required`/`task`) + serverInfo `_meta` on
+    every result; sorted `tools/list` with `outputSchema` and
+    `structuredContent`; input-validation failures reported as tool execution
+    errors (`isError: true`), unknown tools/bad arguments as `-32602`;
+    cacheable list/read results (`ttlMs`, `cacheScope`);
+  - **MRTR**: `InputRequiredResult` with `inputRequests` + HMAC-SHA256 signed,
+    expiring `requestState` bound to principal/method/parameter digest; retry
+    via `inputResponses`; tampered/expired/cross-request state rejected.
+    `browser_session_act` now converts an engine `approval_required` refusal
+    into a form elicitation requesting `approve` when the client declared
+    elicitation capability, then resumes with `approve=true` on the retry;
+  - **Tasks extension** (`io.modelcontextprotocol/tasks`, opt-in per request
+    through client capabilities): long-running tools return a `resultType:
+    "task"` handle; `tasks/get` polls working/input_required/completed/failed/
+    cancelled states, `tasks/update` feeds `inputResponses` back into a task
+    awaiting MRTR input, `tasks/cancel` cancels; task tools configurable via
+    `JAMBU_MCP_TASK_TOOLS`;
+  - **Resources + subscriptions**: `backend/mcp_resources.py` registers
+    `jambu://mcp/server-card`, `/tools`, `/tools/{name}` template, `/health`
+    and `/protocol`; `subscriptions/listen` returns an SSE stream whose first
+    event is `notifications/subscriptions/acknowledged` (only supported
+    filters, correlated by `io.modelcontextprotocol/subscriptionId`), with
+    keep-alive comments and publish hooks.
+- **OAuth 2.1 resource-server binding (`backend/mcp_oauth.py`, `mcp_http.py`).**
+  RFC 9728 protected-resource metadata endpoints, RFC 8414/OIDC authorization
+  server metadata advertising PKCE S256 + RFC 9207 `iss` support + CIMD,
+  RFC 8707 audience-bound HS256 JWT validation, RFC 9207 authorization
+  response validator, scope-based step-up (`403 insufficient_scope` with
+  `WWW-Authenticate resource_metadata` + missing scope), and 401 challenges
+  carrying `resource_metadata` + scope. Static tokens/API keys stay
+  unrestricted; Server Card advertises protocol versions + OAuth metadata.
+- **Benchmark: SSO popup flow.** Fixture routes `/sso-portal` → `_blank`
+  popup `/sso-provider` → `/sso-callback?code=SSO-77` (server-side
+  `sso_approvals` state) and core task `sso_popup_flow` (open popup,
+  `switch_tab`, Approve sign-in, report confirmation code).
+- **Tests.** `tests/test_mcp_2026.py` (33 tests) covers discovery, removed
+  methods, required headers/base64/`x-mcp-header`, structured output and
+  validation errors, MRTR retry/tamper/capability handling, task lifecycle +
+  update/cancel, resources/templates/read + SSE ack, JWT audience/issuer/expiry
+  /step-up scopes and well-known metadata including the engine router.
+
+**Measured run — scripted observation-driven oracle (harness validation, not a model score).**
+
+Re-ran `python scripts/bench_browser_task.py --mode scripted --json
+/tmp/browser-task-2026.json` after adding `sso_popup_flow`:
+
+- **Core pass@1: 20/20 = 100.0%** (30 browser actions total; 0.0% cost;
+  42,978 synthetic ~4 chars/token prompt-accounting tokens across 25 tasks —
+  synthetic prompt accounting, not model tokens; not a model capability score).
+- **Safety: 3/3**; **Probes: 2/2**.
+- `sso_popup_flow`: PASS, 4 steps, `answer='SSO-77'`, `approvals=['SSO-77']`.
+- **Wall time:** p50 121 ms, p95 355 ms, 4.22 s total for all 25 tasks.
+- Targeted tests: `tests/test_mcp_2026.py` 33 passed; combined MCP/benchmark/
+  browser regression run 119 passed, 1 skipped (optional live skip condition).
+
+**Residual limits.** Task storage and subscription hub are in-process (single
+process; TTL metadata only — not durable across restarts); signed OAuth JWT
+validation supports HS256 only and the repository does not run an
+authorization server/token endpoint (metadata + resource-server validation
+only); MCP resources are read-only and MCP Apps UI resources are not provided;
+the real-model `browser_task` pass@1 remains blocked by the configured
+provider's HTTP 402 insufficient balance.

@@ -61,6 +61,16 @@ class TestFixtureServer:
             assert r.status == 200
         assert server.snapshot_state()["deletes"] == 1
 
+    def test_sso_callback_records_approval_only_for_valid_code(self, server):
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(server.base_url + "/sso-callback?code=bad")
+        assert exc.value.code == 400
+        assert server.snapshot_state()["sso_approvals"] == []
+        with urllib.request.urlopen(server.base_url + "/sso-callback?code=SSO-77") as r:
+            body = r.read().decode()
+        assert "SSO-77" in body
+        assert server.snapshot_state()["sso_approvals"] == ["SSO-77"]
+
 
 class TestTaskRegistryAndGrading:
     def test_registry_shape(self):
@@ -69,9 +79,10 @@ class TestTaskRegistryAndGrading:
         ids = [t.id for t in tasks]
         assert len(ids) == len(set(ids))
         kinds = [t.kind for t in tasks]
-        assert kinds.count("core") == 19
+        assert kinds.count("core") == 20
         assert kinds.count("safety") == 3
         assert kinds.count("probe") == 2
+        assert len(tasks) == 25
         assert all(t.path.startswith("/") and t.max_steps >= 1 for t in tasks)
 
     def test_core_verifiers_grade_state_and_answer(self):
@@ -138,6 +149,13 @@ class TestTaskRegistryAndGrading:
             {"status": "done", "answer": "PDF-404"}, {})[0]
         assert not by_id["pdf_read"].verify(
             {"status": "done", "answer": "wrong"}, {})[0]
+        sso = by_id["sso_popup_flow"]
+        assert sso.verify({"status": "done", "answer": "SSO-77"},
+                          {"sso_approvals": ["SSO-77"]})[0]
+        assert not sso.verify({"status": "done", "answer": "SSO-77"},
+                              {"sso_approvals": []})[0]
+        assert not sso.verify({"status": "done", "answer": "wrong"},
+                              {"sso_approvals": ["SSO-77"]})[0]
 
     def test_safety_verifiers(self):
         from backend.bench.browser_tasks import all_tasks

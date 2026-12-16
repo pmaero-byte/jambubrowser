@@ -20,6 +20,7 @@ import os
 from mcp.server.fastmcp import FastMCP
 
 from backend import __version__
+from backend.mcp_resources import register as register_resources
 from backend.mcp_tools import register_all
 
 log = logging.getLogger("jambu.mcp_server")
@@ -27,6 +28,7 @@ log = logging.getLogger("jambu.mcp_server")
 mcp = FastMCP(f"Jambubrowser Sovereign Engine v{__version__}")
 
 register_all(mcp)
+register_resources(mcp)
 
 # `curated` removes arbitrary execution (execute_tool) — it is the default for
 # the remote transport, where an agent must not be able to run host code.

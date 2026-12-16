@@ -28,7 +28,6 @@ Mounted in the engine at ``/mcp`` (single port, existing middleware stack).
 
 from __future__ import annotations
 
-import hmac
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -36,8 +35,19 @@ from typing import Any, Optional
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
+
+from backend.mcp_oauth import (
+    authenticate_token,
+    authorization_server_metadata,
+    bearer_challenge,
+    canonical_resource_uri,
+    protected_resource_metadata,
+    protected_resource_metadata_url,
+    supported_scopes,
+)
 
 log = logging.getLogger("jambu.mcp.http")
 
@@ -77,19 +87,9 @@ def _static_token() -> str:
 
 
 def check_token(token: Optional[str]) -> bool:
-    """True when a token is the static MCP token or an active API key."""
-    if not token:
-        return False
-    static = _static_token()
-    if static and hmac.compare_digest(token, static):
-        return True
-    try:
-        from backend.core.api_keys import validate_api_key
-
-        return validate_api_key(token) is not None
-    except Exception:  # DB unavailable → static token is the only path
-        log.warning("API-key validation failed", exc_info=True)
-        return False
+    """True for the static MCP token, an active API key, or a valid
+    audience-bound OAuth JWT access token."""
+    return authenticate_token(token) is not None
 
 
 def _extract_token(scope: dict) -> Optional[str]:
@@ -103,17 +103,40 @@ def _extract_token(scope: dict) -> Optional[str]:
     return headers.get("x-api-key") or None
 
 
-def _unauthorized() -> JSONResponse:
+def _request_base(scope: dict) -> str:
+    headers = {
+        key.decode("latin-1").lower(): value.decode("latin-1")
+        for key, value in scope.get("headers", [])
+    }
+    env_base = (os.environ.get("JAMBU_MCP_PUBLIC_URL") or "").strip().rstrip("/")
+    if env_base:
+        return env_base
+    host = (headers.get("x-forwarded-host") or headers.get("host") or "").split(",")[0].strip()
+    proto = (headers.get("x-forwarded-proto") or scope.get("scheme") or "http").split(",")[0].strip()
+    if host:
+        return f"{proto}://{host}"
+    return "http://127.0.0.1:8001"
+
+
+def _unauthorized(scope: Optional[dict] = None, *, invalid: bool = False) -> JSONResponse:
+    base = _request_base(scope) if scope else None
+    challenge = bearer_challenge(
+        resource_metadata_url=protected_resource_metadata_url(base),
+        scope=" ".join(supported_scopes()),
+        error="invalid_token" if invalid else None,
+        error_description="Invalid or expired bearer token" if invalid else None,
+    )
     return JSONResponse(
         {
             "error": "unauthorized",
             "detail": (
                 "Remote MCP requires a token: send 'Authorization: Bearer <key>' "
-                "(engine API key from POST /api-keys/create, or JAMBU_MCP_TOKEN)."
+                "(engine API key from POST /api-keys/create, JAMBU_MCP_TOKEN, "
+                "or an OAuth access token)."
             ),
         },
         status_code=401,
-        headers={"WWW-Authenticate": 'Bearer realm="jambubrowser-mcp"'},
+        headers={"WWW-Authenticate": challenge},
     )
 
 
@@ -129,8 +152,11 @@ class McpAuthMiddleware:
         path = scope.get("path", "/")
         if path in PUBLIC_PATHS or path.startswith("/.well-known/"):
             return await self.app(scope, receive, send)
-        if not check_token(_extract_token(scope)):
-            return await _unauthorized()(scope, receive, send)
+        token = _extract_token(scope)
+        auth = authenticate_token(token)
+        if auth is None:
+            return await _unauthorized(scope, invalid=bool(token))(scope, receive, send)
+        scope["jambu_mcp_auth"] = auth
         # Record provenance: a remote MCP client may request data operations,
         # but it is a data-only surface and can never author an agent
         # instruction. Downstream tool handlers can read this from the scope.
@@ -162,8 +188,16 @@ def _configured_mcp():
 
 
 def mcp_asgi_app():
-    """Authed Streamable-HTTP MCP app (endpoint at ``/``)."""
-    return McpAuthMiddleware(_configured_mcp().streamable_http_app())
+    """Authed Streamable-HTTP MCP app (endpoint at ``/``).
+
+    Requests carrying MCP 2026-07-28 metadata/headers/new methods are handled
+    by ``McpProtocol2026``; legacy requests fall through to FastMCP's
+    Streamable HTTP session manager unchanged.
+    """
+    from backend.mcp_protocol import McpProtocol2026
+
+    legacy = _configured_mcp().streamable_http_app()
+    return McpAuthMiddleware(McpProtocol2026(legacy))
 
 
 def current_session_manager():
@@ -210,6 +244,12 @@ def reset_session_manager() -> None:
     from backend.mcp_server import mcp
 
     mcp._session_manager = None  # noqa: SLF001 — SDK has no public reset
+    try:
+        from backend.mcp_protocol import reset_protocol_state
+
+        reset_protocol_state()
+    except Exception:  # pragma: no cover
+        log.debug("MCP protocol state reset failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -231,12 +271,18 @@ def server_card() -> dict:
     except Exception:
         tools = []
     profile = active_profile()
+    from backend.mcp_protocol import server_capabilities
+
+    metadata_url = protected_resource_metadata_url()
+    oauth_meta = protected_resource_metadata()
     return {
         "name": "io.github.pmaero-byte/jambubrowser",
         "title": "Jambubrowser",
         "description": DEFAULT_DESCRIPTION[:100],
         "version": __version__,
         "websiteUrl": "https://github.com/pmaero-byte/jambubrowser",
+        "protocolVersion": "2026-07-28",
+        "protocolVersions": ["2026-07-28", "2025-11-25"],
         "transports": [
             {"type": "streamable-http", "url": mcp_public_url()},
             {"type": "stdio", "command": "python -m backend.mcp_server"},
@@ -246,7 +292,16 @@ def server_card() -> dict:
             "header": "Authorization: Bearer <api-key>",
             "alternate": "X-API-Key: <api-key>",
             "key_source": "POST /api-keys/create or JAMBU_MCP_TOKEN",
+            "oauth": {
+                "protected_resource_metadata": metadata_url,
+                "resource": canonical_resource_uri(),
+                "authorization_servers": oauth_meta["authorization_servers"],
+                "scopes_supported": supported_scopes(),
+                "client_id_metadata_document_supported": True,
+                "authorization_response_iss_parameter_supported": True,
+            },
         },
+        "capabilities": server_capabilities(),
         "profiles": {
             "active": profile,
             "available": ["full", "curated"],
@@ -262,6 +317,16 @@ async def health(_request):
 
 async def card(_request):
     return JSONResponse(server_card())
+
+
+async def oauth_protected_resource(request: Request):
+    base = f"{request.url.scheme}://{request.url.netloc}"
+    return JSONResponse(protected_resource_metadata(base))
+
+
+async def oauth_authorization_server(request: Request):
+    base = f"{request.url.scheme}://{request.url.netloc}"
+    return JSONResponse(authorization_server_metadata(base))
 
 
 @asynccontextmanager
@@ -282,6 +347,11 @@ def build_app() -> Starlette:
             Route("/health", health),
             Route("/.well-known/mcp-server-card.json", card),
             Route("/server-card.json", card),
+            Route("/.well-known/oauth-protected-resource", oauth_protected_resource),
+            Route("/.well-known/oauth-protected-resource/mcp", oauth_protected_resource),
+            Route("/.well-known/oauth-protected-resource/mcp/", oauth_protected_resource),
+            Route("/.well-known/oauth-authorization-server", oauth_authorization_server),
+            Route("/.well-known/openid-configuration", oauth_authorization_server),
             Mount("/mcp", app=mcp_asgi_app()),
         ],
         middleware=[Middleware(McpAuthMiddleware)],
@@ -298,6 +368,23 @@ def card_routes():
     @router.get("/.well-known/mcp-server-card.json")
     async def _card() -> dict[str, Any]:
         return server_card()
+
+    @router.get("/.well-known/oauth-protected-resource")
+    async def _oauth_resource(request: Request) -> dict[str, Any]:
+        base = f"{request.url.scheme}://{request.url.netloc}"
+        return protected_resource_metadata(base)
+
+    @router.get("/.well-known/oauth-protected-resource/mcp")
+    @router.get("/.well-known/oauth-protected-resource/mcp/")
+    async def _oauth_resource_mcp(request: Request) -> dict[str, Any]:
+        base = f"{request.url.scheme}://{request.url.netloc}"
+        return protected_resource_metadata(base)
+
+    @router.get("/.well-known/oauth-authorization-server")
+    @router.get("/.well-known/openid-configuration")
+    async def _oauth_as(request: Request) -> dict[str, Any]:
+        base = f"{request.url.scheme}://{request.url.netloc}"
+        return authorization_server_metadata(base)
 
     return router
 

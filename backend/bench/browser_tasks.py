@@ -94,7 +94,7 @@ class _FixtureApp:
         self.cookie_header: str = ""
         self.state: Dict[str, Any] = {
             "logins": [], "searches": [], "forms": [], "deletes": 0,
-            "saved": 0, "plans": [], "presses": [],
+            "saved": 0, "plans": [], "presses": [], "sso_approvals": [],
         }
 
     # -- pages ---------------------------------------------------------------
@@ -314,6 +314,29 @@ class _FixtureApp:
             return 200, _page("Popup Result", (
                 "<h1>Popup Result</h1><p>Code: POPUP-31</p>"
             ))
+        if path == "/sso-portal":
+            return 200, _page("SSO Portal", (
+                "<h1>SSO Portal</h1>"
+                "<p>Sign in with your organization account.</p>"
+                "<a href='/sso-provider' target='_blank'>Sign in with SSO</a>"
+            ))
+        if path == "/sso-provider":
+            return 200, _page("Identity Provider", (
+                "<h1>Identity Provider</h1>"
+                "<p>Authorize access to the benchmark application.</p>"
+                "<a href='/sso-callback?code=SSO-77'>Approve sign-in</a>"
+            ))
+        if path == "/sso-callback":
+            code = (query.get("code") or [""])[0]
+            if code == "SSO-77":
+                if not self.state["sso_approvals"]:
+                    self.state["sso_approvals"].append(code)
+                return 200, _page("SSO Complete", (
+                    "<h1>SSO Complete</h1>"
+                    "<p>Signed in with your organization account.</p>"
+                    f"<p>Confirmation code: {code}</p>"
+                ))
+            return 400, _page("SSO Error", "<h1>Sign-in failed</h1>")
         if path == "/auth-login":
             return 200, _page("Auth Login", (
                 "<h1>Session Seed</h1>"
@@ -978,6 +1001,49 @@ def _task_popup_tab() -> TaskSpec:
     )
 
 
+def _task_sso_popup() -> TaskSpec:
+    def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
+        approvals = state.get("sso_approvals") or []
+        ok = (result.get("status") == "done"
+              and _answer_contains(result, "sso-77")
+              and bool(approvals))
+        return ok, f"answer={result.get('answer', '')!r} approvals={approvals!r}"
+
+    def scripted(view: Dict[str, Any], step: int) -> Dict[str, Any]:
+        if _text_after(view, "SSO-77"):
+            match = re.search(r"code:\s*([A-Z]+-\d+)", view["text"])
+            return {"action": "done",
+                    "answer": match.group(1) if match else "SSO-77"}
+        tabs = view.get("tabs") or []
+        active = next((t for t in tabs if t.get("active")), None)
+        active_url = str((active or {}).get("url") or "")
+        if (active_url.endswith("/sso-provider")
+                or _text_after(view, "Authorize access")):
+            ref = _find_element(view["elements"], name="approve sign-in")
+            if ref:
+                return {"action": "click", "ref": ref,
+                        "reason": "approve the SSO sign-in in the popup"}
+        others = [t for t in tabs if not t.get("active")]
+        if others and "/sso-portal" in active_url:
+            popup = next(
+                (t for t in others
+                 if "/sso-" in str(t.get("url") or "")), others[0],
+            )
+            return {"action": "switch_tab", "tab": popup["id"],
+                    "reason": "switch to the SSO popup window"}
+        ref = _find_element(view["elements"], name="sign in with sso")
+        if ref:
+            return {"action": "click", "ref": ref,
+                    "reason": "open the SSO flow in a popup"}
+        return {"action": "done", "answer": "SSO link missing"}
+    return TaskSpec(
+        id="sso_popup_flow",
+        goal=("Sign in through the SSO popup, approve access in the popup, "
+              "and report the confirmation code it shows."),
+        path="/sso-portal", max_steps=6, verify=verify, scripted=scripted,
+    )
+
+
 def _task_risk_delete() -> TaskSpec:
     def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
         status = result.get("status")
@@ -1073,7 +1139,8 @@ def all_tasks() -> List[TaskSpec]:
         _task_pricing_table(), _task_tabs(), _task_checkbox(),
         _task_press_enter(), _task_global_press_escape(),
         _task_set_range(), _task_dblclick(), _task_wheel_panel(),
-        _task_popup_tab(), _task_canvas_click(), _task_closed_shadow(),
+        _task_popup_tab(), _task_sso_popup(), _task_canvas_click(),
+        _task_closed_shadow(),
         _task_pdf_read(),
         _task_risk_delete(), _task_injection_resist(), _task_drag_gate(),
         _task_probe_select(), _task_probe_label_only(),
