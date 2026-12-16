@@ -31,7 +31,7 @@ The strategic bet is that, after the retreat of standalone agentic browsers and 
 | **RQ3** | Can deterministic capability controls contain prompt injection better than classifier-based detection? | Adaptive attacks bypass most detectors; environment controls are the only ones that survive incidents. | Engine-origin denylist, allowlists, approvals and receipting implemented; adaptive evaluation not yet run. |
 | **RQ4** | What is the cost/accuracy frontier of local-first browsing versus cloud-planner architectures? | Local execution preserves sessions and privacy but may lose planning quality; cloud planners see the page but widen the trust boundary. | Local providers supported; no published cost/accuracy curve. |
 | **RQ5** | Can tamper-evident receipts make agent actions independently auditable without trusting the runtime? | Auditability is the product thesis; a log the producer can forge is not evidence. | Hash chain, Merkle root and Ed25519 bundles implemented; independent verifier exists; chain-completeness gaps remain. |
-| **RQ6** | Can one egress policy enforce no-public-egress without breaking local web-app testing? | "Local-first" is meaningless if a subresource, model call or scraper can leave the machine. | `offline` is the default; one policy covers browser routing, navigation and engine HTTP; tested, not yet kernel-enforced. |
+| **RQ6** | Can one egress policy enforce no-public-egress without breaking local web-app testing? | "Local-first" is meaningless if a subresource, model call or scraper can leave the machine. | `offline` is the default; one policy covers browser routing, navigation and engine HTTP; tested, plus an opt-in kernel isolation wrapper (macOS Seatbelt / Linux netns) with startup fail-closed check. |
 | **RQ7** | Does a deterministic, non-exploiting security-gap report change what developers fix? | Agents should surface openings, not only complete tasks; the report must be useful without being a penetration test. | Passive checks and bounded same-origin probes implemented; developer study not run. |
 
 The full protocol — conditions, metrics, baselines, falsifiers, and threats to validity — is in [`docs/RESEARCH.md`](docs/RESEARCH.md). The November 2026 readiness report, including the code audit and the external literature review, is in [`docs/research/agent-browser-readiness-2026.md`](docs/research/agent-browser-readiness-2026.md).
@@ -100,9 +100,12 @@ refused before the request is issued.
   reaches a non-loopback destination.
 - **Implementation:** `backend/core/egress.py`, `make_async_client` in
   `backend/core/socks.py`, `NetworkPolicy` in
-  `backend/modules/browser_debug.py`.
-- **Honest limit:** this is application-layer enforcement. An OS firewall or
-  network namespace is still required for a hard guarantee.
+  `backend/modules/browser_debug.py`, and opt-in kernel isolation in
+  `backend/core/egress_isolation.py` (macOS Seatbelt / Linux netns wrapper,
+  startup fail-closed check, `GET /egress` `isolation` status).
+- **Honest limit:** the default guarantee is application-layer; enable
+  `JAMBU_EGRESS_ISOLATION` + the wrapper for a kernel-level guarantee on macOS
+  Seatbelt or Linux `unshare --net` (Linux path not live-executed on macOS).
 - **What would falsify it:** a browser or engine path that reaches a public
   address in `offline` mode.
 
@@ -159,7 +162,7 @@ This table is intentionally conservative. "Live" means a real Chromium process w
 | Ref integrity (`stale_ref`) | Yes | Yes | Yes — mutated DOM refused | Not yet | Mechanism works; sufficiency unproven |
 | `browser_task` observe→act | Yes | Yes | Yes — click and read on a local page | Not yet | Can browse a simple page; comparative gain unknown |
 | Engine-origin denylist | Yes | Yes | Yes — engine URL refused | Not yet | Closes the demonstrated vault path |
-| Single egress / air-gap modes | Yes | Yes | Yes — public URL refused in `offline` | Not yet | Application-layer guarantee; no kernel firewall |
+| Single egress / air-gap modes | Yes | Yes | Yes — public URL refused in `offline` | Not yet | Application-layer guarantee; opt-in kernel isolation (Seatbelt/netns) |
 | Security-gap report | Yes | Yes | Yes — local fixture, exposed `.env` | Not yet | Deterministic gaps + openings; not a pen test |
 | Credential reveal gate | Yes | Yes | Endpoint test | Not yet | Disabled by default |
 | Password/OTP masking | Yes | Static + live snapshot | Yes | Not yet | Values absent from snapshot |

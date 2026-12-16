@@ -191,7 +191,9 @@ class TestStartup:
         for var in ("JAMBU_SIM_QUEUE", "JAMBU_ENABLE_DECENTRALIZED"):
             monkeypatch.delenv(var, raising=False)
         handles = await engine.start_subsystems()
-        assert set(handles) == {"tasks", "sim_worker", "mcp_session_stack"}
+        assert set(handles) == {
+            "tasks", "sim_worker", "mcp_session_stack", "egress_isolation",
+        }
         assert isinstance(handles["tasks"], list)
 
     @pytest.mark.asyncio

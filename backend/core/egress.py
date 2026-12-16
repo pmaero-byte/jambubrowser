@@ -29,6 +29,7 @@ Python. Both policies call :func:`get_egress` so there is one definition of
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import socket
 from dataclasses import dataclass
@@ -37,6 +38,8 @@ from typing import Optional, Union
 from urllib.parse import urlparse
 
 import httpx
+
+log = logging.getLogger("jambu.egress")
 
 MODE_ENV = "JAMBU_EGRESS_MODE"
 ALLOW_INTERNET_ENV = "JAMBU_ALLOW_INTERNET"
@@ -276,6 +279,13 @@ def check_url(url: str) -> EgressDecision:
 
 def status() -> dict:
     mode = current_mode()
+    try:
+        from backend.core.egress_isolation import isolation_status
+
+        isolation = isolation_status()
+    except Exception:  # noqa: BLE001 - status must remain available
+        log.debug("egress isolation status unavailable", exc_info=True)
+        isolation = None
     return {
         "mode": mode.value,
         "default_mode": _env_mode().value,
@@ -283,6 +293,7 @@ def status() -> dict:
         "allow_internet": mode is EgressMode.ONLINE,
         "env": {MODE_ENV: os.environ.get(MODE_ENV, ""),
                 ALLOW_INTERNET_ENV: os.environ.get(ALLOW_INTERNET_ENV, "")},
+        "isolation": isolation,
     }
 
 

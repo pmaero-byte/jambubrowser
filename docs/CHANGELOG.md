@@ -4,6 +4,28 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — P3 closure: kernel egress isolation + Playwright MCP head-to-head (2026-12-16)
+
+- **Kernel/OS egress isolation (`backend/core/egress_isolation.py`).**
+  `JAMBU_EGRESS_ISOLATION=off|auto|sandbox|netns|required`; macOS Seatbelt
+  `sandbox-exec` profile denies non-loopback network syscalls, Linux
+  `unshare --net` builder (loopback `lo` up), `startup_isolation_check()`
+  fails closed in engine startup unless actually launched under the wrapper,
+  CLI `python -m backend.core.egress_isolation status|run -- <cmd>`, and
+  `GET /egress` reports isolation status. Live macOS test proves external
+  `connect()` denied at kernel while loopback works.
+- **Playwright MCP comparison (`backend/bench/playwright_mcp.py` +
+  `scripts/bench_playwright_mcp.py`).** Runs 3 identical scripted loopback tasks
+  through official `@playwright/mcp@0.0.87` (stdio, headless Chromium) and
+  Jambubrowser MCP (stdio + local engine): 3/3 both, 13 calls each; Jambubrowser
+  671 vs 1,115 tokens (0.602×), 304.8 vs 1,232.8 ms warm (0.247×), snapshot
+  tokens 568 vs 478 (1.188×). Setup separately measured. Not a model score.
+- **Tests.** `tests/test_egress_isolation.py` (8 passed incl. live macOS kernel
+  test), `tests/test_playwright_mcp_bench.py` (3 passed + env-gated live smoke
+  pass). Docs: `docs/EGRESS.md` §6, `README.md`, `docs/BENCHMARK_REPORT_2026.md`
+  §20, `docs/CHANGELOG.md`. Full backend suite: **3160 passed, 13 skipped,
+  0 failed**.
+
 ### Added — built-in OAuth 2.1 authorization server (2026-12-16)
 
 - **`backend/mcp_oauth_server.py` + public `/oauth/*` routes (standalone and

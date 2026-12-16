@@ -11,11 +11,12 @@ checks behind it. The claim is deliberately narrow enough to be testable:
 > destination other than loopback. In `local` mode, private-LAN destinations are
 > added. Public internet requires an explicit `online` opt-in.**
 
-A clean report is not proof that a machine is air-gapped. The policy is
-enforced at the application layer, in the last hop the runtime controls; an
-operator who needs an OS-level guarantee should also use a firewall, a network
-namespace, or a VM with no route. The two layers are complementary, not
-substitutes.
+A clean report is not proof that a machine is air-gapped. The default policy
+is enforced at the application layer, in the last hop the runtime controls. An
+opt-in **kernel/OS isolation** wrapper (`backend/core/egress_isolation.py`,
+macOS Seatbelt `sandbox-exec` or Linux `unshare --net`) adds a second layer
+that denies non-loopback network syscalls/packets even for subprocesses and a
+compromised renderer; see §6 below.
 
 ---
 
@@ -125,18 +126,62 @@ the long-term goal is a lint rule that fails the build.
 
 ### What is not covered
 
-- **OS-level traffic**: Chromium crash reporting, DNS, and any subprocess that
-  opens its own socket. Background networking is disabled in the launch
-  profile, but the application policy is not a kernel firewall.
+- **OS-level traffic** (only when kernel isolation is off, the default):
+  Chromium crash reporting, DNS, and any subprocess that opens its own socket.
+  Background networking is disabled in the launch profile, but the application
+  policy alone is not a kernel firewall. See §6 for the opt-in kernel wrapper.
 - **A compromised renderer** that bypasses Playwright routing. The browser is
   launched with extensions disabled and site isolation disabled for automation
-  compatibility; a hostile renderer is outside this threat model.
+  compatibility; a hostile renderer is outside this threat model (unless kernel
+  isolation is enabled).
 - **The desktop shell's own updater** (if enabled) and any third-party binary
   the operator runs outside the engine.
 
-For a hard guarantee, run the engine and browser inside a network namespace or
-VM with no default route, and use `offline` mode as the application-level
-second lock.
+For a hard guarantee, launch the engine through the kernel isolation wrapper
+(§6) or a VM with no default route, and use `offline` mode as the
+application-level second lock.
+
+---
+
+## 6. Kernel/OS-level egress isolation (opt-in)
+
+`backend/core/egress_isolation.py` adds a kernel-enforced layer for operators
+who want a guarantee beyond the application policy:
+
+- **macOS Seatbelt (`sandbox-exec`)** — child launched with a profile that
+  denies `network*` except loopback bind/inbound/outbound (`localhost`).
+  External `connect()` returns `EPERM` at the kernel.
+- **Linux network namespace (`unshare --net`)** — child runs in a fresh netns
+  (uses `--map-root-user` when non-root) and brings `lo` up for local-app tests.
+- **Fail closed on request** — set `JAMBU_EGRESS_ISOLATION` to `off` (default),
+  `auto`, `sandbox`, `netns` or `required`. When a non-`off` mode is set, engine
+  startup calls `startup_isolation_check()` and refuses to boot unless the
+  process is actually inside the isolation wrapper (`JAMBU_SANDBOX_ACTIVE=1`
+  on macOS, or a non-init `/proc/self/ns/net` on Linux). Unsupported platforms
+  fail with an actionable error, never silently downgrade.
+
+```bash
+# Print platform/mechanism availability (also included in GET /egress)
+python -m backend.core.egress_isolation status
+
+# Wrap the engine (and therefore its browser/LLM/search subprocesses)
+python -m backend.core.egress_isolation run -- \
+  python -m uvicorn backend.engine:app --host 127.0.0.1 --port 8001
+# -> child env gets JAMBU_EGRESS_ISOLATION=sandbox|netns and the active marker;
+#    loopback stays reachable for local web apps. Use --no-loopback to deny it.
+```
+
+`GET /egress` now includes an `isolation` block (mode, platform, mechanism,
+available, active, loopback_allowed, detail).
+
+**Verification and limits.** `tests/test_egress_isolation.py` (8 tests) covers
+profile/command construction for both mechanisms, platform fail-closed errors,
+startup-wrapper refusal/acceptance, Linux netns inode detection, CLI status,
+and a live macOS test proving loopback works while external `connect()` is
+denied by the kernel. The Linux `unshare --net` path is command-shape tested
+here but not live-executed on this macOS host; it needs `unshare` (and `ip` to
+bring loopback up) on the Linux target. `sandbox-exec` is the platform tool
+present on macOS. Default `off` keeps existing behavior unchanged.
 
 ---
 

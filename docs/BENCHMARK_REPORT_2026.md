@@ -219,8 +219,8 @@ work before anyone gates hard on `high`.
 | 6 | P2 | Benchmark `render=auto` extraction on SPA/JS-shell pages vs Crawl4AI-class latency/quality; consider making it MCP-default for shell-looking pages. *Done §18: Playwright fallback + default `auto`; static ~3.9 ms HTTP, SPA shell `auto` ~554 ms recovers marker.* | §6.2, §18 |
 | 7 | P2 | Link-token diet: reference-style links or URL dedup on link-dense pages. *Done §9.* | §2 finding 5, §9 |
 | 8 | P2 | Investigate `<template>` content loss (MDN) — render template text when it is the visible content, skip when inert. *Done §9 + §18: inert templates skipped; declarative shadow-DOM templates rendered/extracted.* | §2 finding 4, §18 |
-| 9 | P3 | Kernel/network-namespace egress enforcement option (current policy is application-layer only, documented honest limit). | README M6 |
-| 10 | P3 | Cost/latency comparison vs Playwright MCP on identical local tasks (session overhead, snapshot tokens). | §3 gaps |
+| 9 | P3 | Kernel/network-namespace egress enforcement option (current policy is application-layer only, documented honest limit). *Done §20: opt-in wrapper (macOS Seatbelt / Linux netns), startup fail-closed check, live macOS kernel test.* | README M6, §20 |
+| 10 | P3 | Cost/latency comparison vs Playwright MCP on identical local tasks (session overhead, snapshot tokens). *Done §20: 3-task head-to-head vs official `@playwright/mcp` (Jambu 671 vs 1115 tokens, 305 vs 1233 ms, both 3/3).* | §3 gaps, §20 |
 
 ## 8. Limitations of this report
 
@@ -898,8 +898,8 @@ balance.
 blocked by the configured provider's HTTP 402 insufficient balance;
 subscription filters remain request-scoped by spec; the built-in authorization
 server is single-operator/local (external issuer still supported via
-`JAMBU_MCP_ISSUER`); P3 items (kernel/netns egress enforcement, Playwright MCP
-local cost/latency comparison) remain open (§19 adds the built-in OAuth AS).
+`JAMBU_MCP_ISSUER`); P3 items are closed in §20 (kernel isolation wrapper and
+Playwright-MCP comparison).
 
 ---
 
@@ -955,5 +955,73 @@ but unimplemented authorization-server endpoints:
 multi-user login UI/account store); multi-user deployments should use
 `JAMBU_MCP_ISSUER`. The ephemeral RS256 signing key rotates on restart unless
 `JAMBU_MCP_OAUTH_SIGNING_KEY` is configured. Real-model `browser_task` pass@1
-is still blocked by provider HTTP 402; P3 items (kernel/netns egress option and
-Playwright MCP local cost/latency comparison) remain open.
+is still blocked by provider HTTP 402; P3 items are closed in §20.
+
+---
+
+## 20. P3 closure: kernel egress isolation + Playwright MCP head-to-head (16 December 2026)
+
+**Kernel/OS-level egress isolation (`backend/core/egress_isolation.py`).**
+
+- Explicit opt-in via `JAMBU_EGRESS_ISOLATION` = `off` (default), `auto`,
+  `sandbox`, `netns`, `required`.
+- **macOS:** builds a Seatbelt `sandbox-exec` profile denying all `network*`
+  operations except loopback bind/inbound/outbound; live test proves external
+  `connect()` fails at the kernel (`PermissionError`) while loopback works.
+- **Linux:** builds an `unshare --net` command (`--map-root-user` when non-root,
+  brings `lo` up via `ip` when loopback allowed); command shape unit-tested,
+  not live-executed on this macOS host (documented).
+- `startup_isolation_check()` runs in engine `start_subsystems()` and fails
+  closed with an actionable wrapper command when a non-`off` mode is requested
+  but the process is not actually inside isolation; `python -m
+  backend.core.egress_isolation status|run -- <cmd>` provides status + wrapper;
+  `GET /egress` includes the isolation block. Default off preserves behavior.
+
+**Playwright MCP local head-to-head (`backend/bench/playwright_mcp.py` +
+`scripts/bench_playwright_mcp.py`).**
+
+Three identical scripted tasks on the loopback `FixtureServer` — `read_about`
+(2 calls), `login_form` (6 calls), `survey_team` (5 calls) — run through
+official `@playwright/mcp@0.0.87` over stdio (headless Chromium) and through
+Jambubrowser's MCP stdio server backed by a local engine, with a warm browser
+and identical navigate→snapshot→ref-action policy. Tokens are returned tool
+content chars / 4 (request arguments/model reasoning excluded).
+
+| Task | System | Calls | Tokens | Snapshot tok | Wall ms | Pass |
+|---|---|---|---|---|---|---|
+| read_about | playwright_mcp | 2 | 193 | 118 | 22.9 | ✓ |
+| read_about | jambubrowser | 2 | 184 | 171 | 32.1 | ✓ |
+| login_form | playwright_mcp | 6 | 392 | 182 | 626.0 | ✓ |
+| login_form | jambubrowser | 6 | 237 | 187 | 167.0 | ✓ |
+| survey_team | playwright_mcp | 5 | 530 | 178 | 583.9 | ✓ |
+| survey_team | jambubrowser | 5 | 250 | 210 | 105.8 | ✓ |
+
+- **Totals:** Playwright MCP 3/3, 13 calls, 1,115 tokens (478 snapshot),
+  1,232.8 ms (p50 583.9 ms); Jambubrowser 3/3, 13 calls, 671 tokens (568
+  snapshot), 304.8 ms (p50 105.8 ms).
+- **Jambubrowser / Playwright MCP ratios:** total tokens **0.602×** (40%
+  fewer), snapshot tokens **1.188×** (higher — Playwright's YAML snapshot is
+  slightly leaner), calls **1.0×**, wall time **0.247×** (4× faster warm).
+- **Setup (separate):** engine start 686 ms; Playwright MCP initialize 727 ms;
+  Jambubrowser MCP initialize 282 ms; Jambubrowser session-open+warmup 159
+  tokens.
+- Interpretation: Jambubrowser's lower total tokens come from concise action
+  receipts/catalog vs Playwright MCP's per-action "Ran Playwright code" output;
+  raw snapshot payloads are slightly larger on Jambubrowser in these small
+  fixtures. This is a local scripted-harness comparison (one run; not a model
+  capability score).
+
+**Tests.** `tests/test_egress_isolation.py` (8 passed), new
+`tests/test_playwright_mcp_bench.py` (3 passed + 1 env-gated live smoke test,
+also passed with `JAMBU_PLAYWRIGHT_MCP_BENCH=1`). Full backend suite re-run
+after this tranche: **3160 passed, 13 skipped, 0 failed** (the extra skip is the
+env-gated external Playwright MCP live smoke; the live test was run separately
+with `JAMBU_PLAYWRIGHT_MCP_BENCH=1` and passed). `tests/test_egress.py`
+single-client guard invariant remains green (the benchmark uses
+`make_async_client`).
+
+**Remaining limits.** Real-model `browser_task` pass@1 remains blocked on the
+provider's HTTP 402 insufficient balance. Kernel isolation on Linux needs a
+Linux host test (command builder + inode detection tested here); macOS
+`sandbox-exec` is the platform-provided mechanism. The Playwright MCP
+comparison uses three local tasks and a scripted policy, not an LLM planner.

@@ -79,6 +79,15 @@ async def start_subsystems() -> dict:
     from backend.core.database import init_db
     init_db()
     _warn_missing_runtime_deps()
+    from backend.core.egress_isolation import startup_isolation_check
+
+    isolation = startup_isolation_check()
+    if isolation["mode"] != "off":
+        log.info(
+            "Kernel egress isolation active: mechanism=%s mode=%s loopback=%s",
+            isolation["mechanism"], isolation["mode"],
+            isolation["loopback_allowed"],
+        )
     log.info("Jambubrowser Engine v%s started on port 8001", __version__)
 
     from backend.engine_runtime import safe_task, manager
@@ -176,7 +185,8 @@ async def start_subsystems() -> dict:
         log.warning("MCP session manager failed to start", exc_info=True)
 
     return {"tasks": tasks, "sim_worker": sim_worker,
-            "mcp_session_stack": mcp_session_stack}
+            "mcp_session_stack": mcp_session_stack,
+            "egress_isolation": isolation}
 
 
 async def stop_subsystems(handles: dict) -> None:
