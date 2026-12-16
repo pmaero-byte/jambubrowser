@@ -35,14 +35,14 @@ Two protocol eras are served on the same endpoint:
 | `GET/POST /oauth/resend` | public (when signup enabled) | Resend signup verification email (generic, per-IP throttled) |
 | `GET/POST /oauth/change-email` | session required | Request email change (confirmation sent to new address) |
 | `GET /oauth/change-email/verify` | public (token) | Confirm email-change token and update account email |
-| `GET /oauth/passkey` | public | Passkey sign-in page (WebAuthn browser JS, preserves OAuth params) |
+| `GET /oauth/passkey` | public | Passkey sign-in page (WebAuthn JS: username, discoverable button, conditional autofill; preserves OAuth params) |
 | `GET /oauth/passkeys` | session required | Authenticated passkey enrollment/management page |
-| `POST /oauth/webauthn/register/begin` | session required | Starts passkey registration ceremony (creation options) |
-| `POST /oauth/webauthn/register/finish` | session required | Verifies attestation/authData and stores passkey |
+| `POST /oauth/webauthn/register/begin` | session required | Starts passkey registration ceremony (creation options, attestation conveyance by policy) |
+| `POST /oauth/webauthn/register/finish` | session required | Verifies attestation/authData/trust policy and stores passkey |
 | `GET /oauth/webauthn/credentials` | session required | Lists current user's passkeys (metadata only) |
 | `DELETE /oauth/webauthn/credentials/{credential_id}` | session required | Removes a passkey from the current user |
-| `POST /oauth/webauthn/login/begin` | public | Starts passkey login (username + options; non-enumerating) |
-| `POST /oauth/webauthn/login/finish` | public | Verifies assertion, sets session cookie and OAuth redirect |
+| `POST /oauth/webauthn/login/begin` | public | Starts passkey login (username optional; omit for discoverable/conditional flow; non-enumerating) |
+| `POST /oauth/webauthn/login/finish` | public | Verifies assertion (including discoverable `userHandle` binding), sets session cookie and OAuth redirect |
 | `GET /oauth/oidc/start` | public (PKCE/consent) | Starts upstream OIDC federation login (redirects to the provider) |
 | `GET /oauth/oidc/callback` | public | Upstream OIDC callback: validates state/code/ID token, sets session, resumes consent |
 | `POST /oauth/token` | public (client auth) | Authorization code + PKCE, refresh rotation, client credentials |
@@ -406,19 +406,48 @@ optional upstream OIDC federation):
   existing `cryptography` only — no new runtime dependency). Tables:
   `oauth_webauthn_credentials` (credential id, username, base64url CBOR COSE
   public key, algorithm, sign counter, AAGUID, transports, name, timestamps,
-  backup flags) and `oauth_webauthn_challenges` (hashed single-use challenge,
-  username, purpose, bound OAuth params, TTL `JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL`
-  default 300 s). Registration requires a signed-in local (non-federated)
-  session: `POST /oauth/webauthn/register/begin` returns creation options
-  (ES256/ES384/ES512/RS256/RS384/RS512/EdDSA, `excludeCredentials`), and
+  backup flags, attestation format and whether the attestation certificate
+  chain was trusted) and `oauth_webauthn_challenges` (hashed single-use
+  challenge, username, purpose, bound OAuth params, TTL
+  `JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL` default 300 s). Registration requires a
+  signed-in local (non-federated) session:
+  `POST /oauth/webauthn/register/begin` returns creation options
+  (ES256/ES384/ES512/RS256/RS384/RS512/EdDSA, `excludeCredentials`, and
+  `attestation` set to `none` or `direct` from the configured policy), and
   `finish` verifies `webauthn.create` clientData (challenge/origin/crossOrigin),
   rpIdHash, UP/UV flags, attested credential data, credential id equality and
-  `none`/`packed` (self or x5c leaf signature) attestation; other attestation
-  formats are accepted only after full authData/credential validation without
-  evaluating attestation trust (conveyance effectively `none`). Login is
-  username-first: `POST /oauth/webauthn/login/begin` returns assertion options
-  (unknown/disabled users get an empty `allowCredentials` with no stored
-  challenge; no enumeration at begin) and `finish` verifies `webauthn.get`
+  attestation. Attestation trust policy is controlled by
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY`:
+  - `none` (default): validates `none` and `packed` (self or x5c leaf)
+    statements; packed x5c chains are trust-checked opportunistically only when
+    roots are configured; other formats are accepted after full
+    authData/credential validation without attestation-statement verification.
+  - `if-present`: validates any x5c chain that is presented (including packed
+    full attestation and other formats carrying x5c) against the configured
+    roots; `none` and packed self-attestation remain allowed.
+  - `required`: only certificate-chain attestation that chains to a configured
+    root is accepted; `none`, packed self-attestation and formats without
+    format-specific attestation-statement verification are rejected. Requires
+    `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE`.
+  Trusted roots come from a PEM bundle of one or more certificates in
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE`; chains are verified for
+  current validity, issuer/subject name linkage, signatures (RSA/ECDSA/EdDSA),
+  CA BasicConstraints, path-length limits and KeyUsage `keyCertSign` when
+  present. Optional comma-separated allowlists restrict accepted attestation
+  formats (`..._ATTESTATION_FORMATS`) and AAGUID hex values
+  (`..._ATTESTATION_AAGUIDS`). Misconfigured policy/root files fail closed on
+  begin/finish and appear as `webauthn_attestation.error` in `status`; `status`
+  also reports `policy`, `roots_configured`, `allowed_formats` and
+  `allowed_aaguids`. Login supports both username-first and discoverable
+  (username-less) ceremonies: `POST /oauth/webauthn/login/begin` with a
+  username returns that user's `allowCredentials` (unknown/disabled users get
+  an empty list with no stored challenge; no enumeration), while omitting the
+  username (or passing `{}`) returns `discoverable: true` and an empty
+  `allowCredentials` list. In the discoverable flow `finish` resolves the
+  account from the returned credential id, requires a `userHandle` matching
+  the registration user id (`base64url(username)`), rejects disabled or
+  federated accounts and locked accounts, and records verification failures
+  against the resolved account's lockout. `finish` verifies `webauthn.get`
   clientData, rpIdHash, UP (and UV unless
   `JAMBU_OAUTH_WEBAUTHN_REQUIRE_UV=0`), assertion signature over
   authenticatorData + SHA-256(clientDataJSON), and monotonic sign counter
@@ -428,10 +457,15 @@ optional upstream OIDC federation):
   with a valid assertion; success updates sign counter/last_used, `last_login`,
   clears lockout, sets the signed session cookie and returns a redirect to
   `/oauth/authorize?...` with the original OAuth params for consent/token
-  issuance. Passkeys satisfy login fully (password+TOTP not also required);
-  TOTP/password remain available. Browser pages: `/oauth/passkeys`
-  (authenticated enroll/list JS) and `/oauth/passkey` (login page JS; login
-  form shows a passkey link once credentials exist). Metadata APIs:
+  issuance (plus `discoverable: true` for username-less logins). Passkeys
+  satisfy login fully (password+TOTP not also required); TOTP/password remain
+  available. Browser pages: `/oauth/passkeys` (authenticated enroll/list JS)
+  and `/oauth/passkey` (login page JS with username form, explicit
+  "no username" discoverable button, and conditional-UI autofill via
+  `PublicKeyCredential.isConditionalMediationAvailable()` /
+  `mediation: "conditional"` + `autocomplete="username webauthn"`; manual
+  attempts abort the pending conditional request; login form shows a passkey
+  link once credentials exist). Metadata APIs:
   `GET/DELETE /oauth/webauthn/credentials…`; CLI `user passkey list|remove`;
   `status` reports `passkey_credentials`. Disabling a user clears pending
   WebAuthn challenges; deleting a user removes passkeys/challenges. RP ID,
@@ -520,13 +554,18 @@ optional upstream OIDC federation):
   per-IP signup/reset/change-email throttling are built in; still no CAPTCHA or
   distributed/edge rate limiter (SQLite per-IP only; forwarded headers trusted
   only when explicitly enabled), and master-key rotation is an explicit CLI
-  step rather than automatic background re-encryption. Passkey login is
-  username-first (not discoverable-credential-only conditional UI), attestation
-  trust is not evaluated for formats other than `none`/`packed`, and local
-  SQLite remains the metadata store. Deployments should keep signup/reset
-  disabled unless email delivery and public URL are configured. Multi-tenant
-  deployments can still delegate wholly to an external issuer with
-  `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation active.
+  step rather than automatic background re-encryption. Passkeys support
+  username-first, discoverable/username-less and conditional-UI login;
+  attestation trust (`none`/`if-present`/`required`) is enforced for packed
+  x5c chains with CA constraints and format/AAGUID allowlists against a static
+  PEM root file, but there is no CRL/OCSP revocation checking, FIDO metadata
+  service lookup, or format-specific attestation-statement verification for
+  formats other than packed (`required` rejects those formats); conditional UI
+  depends on browser support. Local SQLite remains the metadata store.
+  Deployments should keep signup/reset disabled unless email delivery and
+  public URL are configured. Multi-tenant deployments can still delegate
+  wholly to an external issuer with `JAMBU_MCP_ISSUER` while keeping
+  resource-server JWT validation active.
 
 ## Environment variables
 
@@ -586,6 +625,10 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_WEBAUTHN_RP_ID` | Passkey relying-party ID (default hostname of request/link origin) |
 | `JAMBU_OAUTH_WEBAUTHN_ORIGIN` | Expected WebAuthn origin (default request/link origin) |
 | `JAMBU_OAUTH_WEBAUTHN_RP_NAME` | Relying-party display name (default `Jambubrowser`) |
+| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY` | `none` (default), `if-present`, or `required` attestation trust policy; controls x5c chain validation and creation conveyance (`none` vs `direct`) |
+| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE` | PEM certificate bundle of trusted attestation roots (required for `required`; read/validated when set) |
+| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS` | Comma-separated allowed attestation format allowlist (e.g. `packed`) |
+| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS` | Comma-separated allowed authenticator AAGUID hex allowlist (dashes ignored) |
 | `JAMBU_OAUTH_KEY_PROVIDER` | `local` (default), `command`, or `module:attr` key/secret provider |
 | `JAMBU_OAUTH_KEY_PROVIDER_COMMAND` | Command argv for `command` provider (JSON stdin/stdout KMS/HSM adapter) |
 | `JAMBU_OAUTH_KEY_PROVIDER_NAME` | Stable provider tag stored with keys/envelopes (default `command`) |
@@ -746,15 +789,27 @@ the tool names.
   reset token validation/replay/expiry, password update + session-epoch
   invalidation, MFA recovery-code/throttle clearing on reset, CLI set-email
   validation/redaction and status flags. `tests/test_mcp_oauth_webauthn.py`
-  (6 tests) covers CBOR/COSE/ES256 verification vectors, `none`/`packed`/other
+  (10 tests) covers CBOR/COSE/ES256 verification vectors, `none`/`packed`/other
   attestation handling, UP/UV/rpId/origin/challenge checks, sign-counter
-  regression and zero-counter handling, registration begin/finish + passkey
+  regression and zero-counter handling, `userHandle` binding and discovery
+  requirements, registration begin/finish + passkey
   metadata/list/duplicate 409, passkey login assertion → OAuth redirect →
-  consent → PKCE token → MCP use, passkey login page/links and authenticated
-  management page JS hooks, session enforcement/federated rejection/tampered
-  attestation, challenge expiry/replay, failed-assertion lockout blocking valid
-  assertions, unlock, disabled user, credential DELETE and CLI list/remove +
-  status count. `tests/test_mcp_oauth_key_provider.py` (6 tests) covers local
+  consent → PKCE token → MCP use, discoverable/username-less login begin/finish
+  resolving credentials + userHandle mismatch/unknown-credential/lockout
+  behavior, passkey login page/links (username, discoverable button,
+  conditional-UI JS) and authenticated management page JS hooks, session
+  enforcement/federated rejection/tampered attestation, challenge
+  expiry/replay, failed-assertion lockout blocking valid assertions, unlock,
+  disabled user, credential DELETE and CLI list/remove + status count.
+  Attestation tests cover PEM root parsing, packed x5c trust (`if-present` /
+  `required`), untrusted roots, missing roots, self/`none` rejection under
+  `required` and acceptance under `if-present`, unsupported-format rejection,
+  certificate expiry, CA BasicConstraints/path-length/keyCertSign and
+  issuer/subject enforcement, AAGUID/format allowlists, and end-to-end
+  `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_*` env policy (direct conveyance, trusted
+  storage metadata, untrusted/none/allowlist failures, `if-present` `none`
+  success, misconfigured policy/root errors in responses and `status`).
+  `tests/test_mcp_oauth_key_provider.py` (6 tests) covers local
   AES-256-GCM encrypt/decrypt + context/wrong-key/validation failures, local
   RSA key create/sign/verify, master-key at-rest encryption of signing keys/
   TOTP/passkey material + passkey login/token issuance/CLI status, legacy

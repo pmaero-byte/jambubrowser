@@ -9,11 +9,14 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from cryptography.hazmat.primitives import hashes
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 RESOURCE = "http://testserver/mcp"
 ISSUER = "http://testserver/oauth"
@@ -44,6 +47,10 @@ def oauth_env(monkeypatch, tmp_path):
         "JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL",
         "JAMBU_OAUTH_WEBAUTHN_REQUIRE_UV", "JAMBU_OAUTH_WEBAUTHN_RP_ID",
         "JAMBU_OAUTH_WEBAUTHN_ORIGIN", "JAMBU_OAUTH_WEBAUTHN_RP_NAME",
+        "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY",
+        "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE",
+        "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS",
+        "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS",
     ):
         monkeypatch.delenv(key, raising=False)
     db = tmp_path / "webauthn.db"
@@ -161,12 +168,53 @@ def _register_passkey(
     return verifier, params, finish
 
 
+def _make_cert(
+    common_name: str, *, issuer_key=None, issuer_name=None,
+    is_ca: bool = False, not_before: datetime | None = None,
+    not_after: datetime | None = None, key=None,
+    path_length: int | None = None, key_cert_sign: bool | None = None,
+):
+    private_key = key or ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    now = datetime.now(timezone.utc)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer_name or subject)
+        .public_key(private_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(not_before or (now - timedelta(minutes=5)))
+        .not_valid_after(not_after or (now + timedelta(days=30)))
+        .add_extension(
+            x509.BasicConstraints(ca=is_ca, path_length=path_length),
+            critical=True,
+        )
+    )
+    if key_cert_sign is not None:
+        builder = builder.add_extension(
+            x509.KeyUsage(
+                digital_signature=False, content_commitment=False,
+                key_encipherment=False, data_encipherment=False,
+                key_agreement=False, key_cert_sign=key_cert_sign,
+                crl_sign=False, encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
+    cert = builder.sign(issuer_key or private_key, hashes.SHA256())
+    return (
+        private_key, cert,
+        cert.public_bytes(serialization.Encoding.DER),
+        cert.public_bytes(serialization.Encoding.PEM),
+    )
+
+
 class SoftwareAuthenticator:
     """Minimal ES256 passkey authenticator used by tests."""
 
     def __init__(
         self, *, origin: str = "http://testserver",
         rp_id: str = "testserver", uv: bool = True,
+        aaguid: bytes | None = None,
     ):
         self.private_key = ec.generate_private_key(ec.SECP256R1())
         self.credential_id = os.urandom(16)
@@ -174,6 +222,7 @@ class SoftwareAuthenticator:
         self.rp_id = rp_id
         self.uv = uv
         self.sign_count = 0
+        self.aaguid = aaguid if aaguid is not None else b"\x00" * 16
 
     @property
     def credential_id_b64(self) -> str:
@@ -192,6 +241,7 @@ class SoftwareAuthenticator:
         uv: bool | None = None, origin: str | None = None,
         rp_id: str | None = None, flags: int | None = None,
         sign_count: int = 0, bad_attestation_sig: bool = False,
+        attestation_key=None, x5c_chain: list[bytes] | None = None,
     ) -> dict:
         use_uv = self.uv if uv is None else uv
         client_data = {
@@ -210,7 +260,7 @@ class SoftwareAuthenticator:
             0x40 | 0x01 | (0x04 if use_uv else 0)
         )
         attested = (
-            b"\x00" * 16
+            self.aaguid
             + len(self.credential_id).to_bytes(2, "big")
             + self.credential_id
             + _cbor_encode(self._cose_key())
@@ -222,13 +272,16 @@ class SoftwareAuthenticator:
         if fmt == "none":
             att_stmt = {}
         elif fmt == "packed":
-            signature = self.private_key.sign(
+            signing_key = attestation_key or self.private_key
+            signature = signing_key.sign(
                 auth_data + hashlib.sha256(client_raw).digest(),
                 ec.ECDSA(hashes.SHA256()),
             )
             if bad_attestation_sig:
                 signature = signature[:-1] + bytes([signature[-1] ^ 1])
             att_stmt = {"alg": -7, "sig": signature}
+            if x5c_chain:
+                att_stmt["x5c"] = list(x5c_chain)
         else:
             att_stmt = {"custom": b"unverified-attestation"}
         attestation = _cbor_encode({
@@ -252,6 +305,7 @@ class SoftwareAuthenticator:
         rp_id: str | None = None, flags: int | None = None,
         key=None, credential_id_value: bytes | None = None,
         bad_signature: bool = False,
+        user_handle: bytes | None = b"alice",
     ) -> dict:
         if counter is None:
             self.sign_count += 1
@@ -295,7 +349,7 @@ class SoftwareAuthenticator:
                 "clientDataJSON": _b64url(client_raw),
                 "authenticatorData": _b64url(auth_data),
                 "signature": _b64url(signature),
-                "userHandle": _b64url(b"alice"),
+                "userHandle": _b64url(user_handle) if user_handle is not None else None,
             },
             "clientExtensionResults": {},
         }
@@ -452,6 +506,294 @@ class TestWebAuthnVerification:
         for malformed in (b"\xff", b"\x01\x02", b"\x18"):
             with pytest.raises(WebAuthnError):
                 cbor_decode(malformed)
+
+
+    def test_assertion_user_handle_binding(self):
+        from backend.mcp_webauthn import (
+            WebAuthnError,
+            verify_authentication,
+            verify_registration,
+        )
+
+        auth = SoftwareAuthenticator()
+        reg = auth.registration_credential("ch-uh")
+        result = verify_registration(
+            reg, expected_challenge="ch-uh",
+            expected_origin="http://testserver", rp_id="testserver",
+        )
+        assertion = auth.assertion_credential(
+            "ch-uh", counter=1, user_handle=b"alice",
+        )
+        verified = verify_authentication(
+            assertion, stored_public_key=result["public_key_cbor"],
+            expected_challenge="ch-uh", expected_origin="http://testserver",
+            rp_id="testserver", expected_user_handle=_b64url(b"alice"),
+            require_user_handle=True,
+        )
+        assert verified["sign_count"] == 1
+        with pytest.raises(WebAuthnError, match="userHandle mismatch"):
+            verify_authentication(
+                auth.assertion_credential(
+                    "ch-uh", counter=1, user_handle=b"bob",
+                ),
+                stored_public_key=result["public_key_cbor"],
+                expected_challenge="ch-uh",
+                expected_origin="http://testserver", rp_id="testserver",
+                expected_user_handle=_b64url(b"alice"),
+                require_user_handle=True,
+            )
+        with pytest.raises(WebAuthnError, match="userHandle is required"):
+            verify_authentication(
+                auth.assertion_credential(
+                    "ch-uh", counter=1, user_handle=None,
+                ),
+                stored_public_key=result["public_key_cbor"],
+                expected_challenge="ch-uh",
+                expected_origin="http://testserver", rp_id="testserver",
+                expected_user_handle=_b64url(b"alice"),
+                require_user_handle=True,
+            )
+
+    def test_attestation_trust_chain_policy_and_allowlists(self):
+        from backend.mcp_webauthn import (
+            WebAuthnError,
+            parse_pem_certificates,
+            verify_registration,
+        )
+
+        root_key, root_cert, root_der, root_pem = _make_cert(
+            "Test Root", is_ca=True,
+        )
+        _, _, other_der, _ = _make_cert("Other Root", is_ca=True)
+        inter_key, inter_cert, inter_der, _ = _make_cert(
+            "Intermediate", issuer_key=root_key,
+            issuer_name=root_cert.subject, is_ca=True,
+        )
+        leaf_key, _leaf_cert, leaf_der, _ = _make_cert(
+            "Leaf", issuer_key=inter_key, issuer_name=inter_cert.subject,
+        )
+        assert parse_pem_certificates(root_pem) == [root_der]
+        assert parse_pem_certificates(b"no certs") == []
+        with pytest.raises(WebAuthnError, match="invalid PEM"):
+            parse_pem_certificates(
+                b"-----BEGIN CERTIFICATE-----\nnotbase64\n"
+                b"-----END CERTIFICATE-----"
+            )
+        auth = SoftwareAuthenticator()
+        cred = auth.registration_credential(
+            "c-trust", fmt="packed", x5c_chain=[leaf_der, inter_der],
+            attestation_key=leaf_key,
+        )
+        base = {
+            "expected_challenge": "c-trust",
+            "expected_origin": "http://testserver", "rp_id": "testserver",
+        }
+        checked = verify_registration(
+            cred, attestation_policy="if-present",
+            attestation_roots=[root_pem], **base,
+        )
+        assert checked["attestation_verified"] is True
+        assert checked["attestation_chain_trusted"] is True
+        assert checked["attestation_policy"] == "if-present"
+        required = verify_registration(
+            cred, attestation_policy="required",
+            attestation_roots=[root_der], **base,
+        )
+        assert required["attestation_chain_trusted"] is True
+        with pytest.raises(WebAuthnError, match="not trusted"):
+            verify_registration(
+                cred, attestation_policy="if-present",
+                attestation_roots=[other_der], **base,
+            )
+        with pytest.raises(WebAuthnError, match="no trusted attestation roots"):
+            verify_registration(
+                cred, attestation_policy="if-present",
+                attestation_roots=[], **base,
+            )
+        with pytest.raises(WebAuthnError, match="not trusted"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[other_der], **base,
+            )
+        with pytest.raises(WebAuthnError, match="invalid attestation policy"):
+            verify_registration(cred, attestation_policy="bogus", **base)
+
+        none_cred = auth.registration_credential("c-none", fmt="none")
+        with pytest.raises(WebAuthnError, match="trusted attestation required"):
+            verify_registration(
+                none_cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                expected_challenge="c-none",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+        none_ok = verify_registration(
+            none_cred, attestation_policy="if-present",
+            attestation_roots=[root_der],
+            expected_challenge="c-none",
+            expected_origin="http://testserver", rp_id="testserver",
+        )
+        assert none_ok["attestation_chain_trusted"] is False
+        self_packed = auth.registration_credential("c-self", fmt="packed")
+        with pytest.raises(WebAuthnError, match="self-attestation"):
+            verify_registration(
+                self_packed, attestation_policy="required",
+                attestation_roots=[root_der],
+                expected_challenge="c-self",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+        assert verify_registration(
+            self_packed, attestation_policy="if-present",
+            attestation_roots=[root_der],
+            expected_challenge="c-self",
+            expected_origin="http://testserver", rp_id="testserver",
+        )["attestation_chain_trusted"] is False
+        other_fmt = auth.registration_credential("c-apple", fmt="apple")
+        with pytest.raises(
+            WebAuthnError, match="not supported for trust",
+        ):
+            verify_registration(
+                other_fmt, attestation_policy="required",
+                attestation_roots=[root_der],
+                expected_challenge="c-apple",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+
+        now = datetime.now(timezone.utc)
+        expired_key, _, expired_der, _ = _make_cert(
+            "Expired Leaf", issuer_key=inter_key,
+            issuer_name=inter_cert.subject,
+            not_before=now - timedelta(days=3),
+            not_after=now - timedelta(days=1),
+        )
+        expired = auth.registration_credential(
+            "c-exp", fmt="packed", x5c_chain=[expired_der, inter_der],
+            attestation_key=expired_key,
+        )
+        with pytest.raises(WebAuthnError, match="expired"):
+            verify_registration(
+                expired, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                expected_challenge="c-exp",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+        missing_chain = auth.registration_credential(
+            "c-missing", fmt="packed", x5c_chain=[leaf_der],
+            attestation_key=leaf_key,
+        )
+        with pytest.raises(WebAuthnError, match="not trusted"):
+            verify_registration(
+                missing_chain, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                expected_challenge="c-missing",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+        assert verify_registration(
+            missing_chain, attestation_policy="if-present",
+            attestation_roots=[inter_der],
+            expected_challenge="c-missing",
+            expected_origin="http://testserver", rp_id="testserver",
+        )["attestation_chain_trusted"] is True
+
+        aaguid = bytes(range(16))
+        aaguid_auth = SoftwareAuthenticator(aaguid=aaguid)
+        aaguid_cred = aaguid_auth.registration_credential("c-aaguid")
+        aaguid_base = {
+            "expected_challenge": "c-aaguid",
+            "expected_origin": "http://testserver", "rp_id": "testserver",
+        }
+        checked_aaguid = verify_registration(
+            aaguid_cred, allowed_aaguids=[aaguid.hex()], **aaguid_base,
+        )
+        assert checked_aaguid["aaguid"] == aaguid.hex()
+        with pytest.raises(WebAuthnError, match="AAGUID not allowed"):
+            verify_registration(
+                aaguid_cred, allowed_aaguids=["ff" * 16], **aaguid_base,
+            )
+        with pytest.raises(WebAuthnError, match="format not allowed"):
+            verify_registration(
+                aaguid_cred, allowed_formats=["packed"], **aaguid_base,
+            )
+        assert verify_registration(
+            aaguid_cred, allowed_formats=["none"], **aaguid_base,
+        )["attestation_format"] == "none"
+
+        # CA basic constraints, keyCertSign, path length and issuer names.
+        non_ca_key, non_ca_cert, non_ca_der, _ = _make_cert(
+            "Non-CA", issuer_key=root_key, issuer_name=root_cert.subject,
+            is_ca=False,
+        )
+        non_ca_leaf_key, _, non_ca_leaf_der, _ = _make_cert(
+            "NonCA Leaf", issuer_key=non_ca_key,
+            issuer_name=non_ca_cert.subject,
+        )
+        non_ca_cred = auth.registration_credential(
+            "c-nonca", fmt="packed", x5c_chain=[non_ca_leaf_der, non_ca_der],
+            attestation_key=non_ca_leaf_key,
+        )
+        with pytest.raises(WebAuthnError, match="not a CA"):
+            verify_registration(
+                non_ca_cred, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                expected_challenge="c-nonca",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+        mid_key, mid_cert, mid_der, _ = _make_cert(
+            "Pathlen0", issuer_key=root_key, issuer_name=root_cert.subject,
+            is_ca=True, path_length=0,
+        )
+        sub_key, sub_cert, sub_der, _ = _make_cert(
+            "Sub CA", issuer_key=mid_key, issuer_name=mid_cert.subject,
+            is_ca=True,
+        )
+        pl_leaf_key, _, pl_leaf_der, _ = _make_cert(
+            "Path Leaf", issuer_key=sub_key, issuer_name=sub_cert.subject,
+        )
+        pl_cred = auth.registration_credential(
+            "c-pathlen", fmt="packed",
+            x5c_chain=[pl_leaf_der, sub_der, mid_der],
+            attestation_key=pl_leaf_key,
+        )
+        with pytest.raises(WebAuthnError, match="path length"):
+            verify_registration(
+                pl_cred, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                expected_challenge="c-pathlen",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+        noks_key, noks_cert, noks_der, _ = _make_cert(
+            "No KeyCertSign", issuer_key=root_key,
+            issuer_name=root_cert.subject, is_ca=True, key_cert_sign=False,
+        )
+        noks_leaf_key, _, noks_leaf_der, _ = _make_cert(
+            "NoKS Leaf", issuer_key=noks_key, issuer_name=noks_cert.subject,
+        )
+        noks_cred = auth.registration_credential(
+            "c-noks", fmt="packed", x5c_chain=[noks_leaf_der, noks_der],
+            attestation_key=noks_leaf_key,
+        )
+        with pytest.raises(WebAuthnError, match="keyCertSign"):
+            verify_registration(
+                noks_cred, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                expected_challenge="c-noks",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
+        wrong_issuer_key, _, wrong_issuer_der, _ = _make_cert(
+            "Wrong Issuer", issuer_key=inter_key,
+            issuer_name=root_cert.subject,
+        )
+        wrong_issuer = auth.registration_credential(
+            "c-issuer", fmt="packed",
+            x5c_chain=[wrong_issuer_der, inter_der],
+            attestation_key=wrong_issuer_key,
+        )
+        with pytest.raises(WebAuthnError, match="issuer/subject"):
+            verify_registration(
+                wrong_issuer, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                expected_challenge="c-issuer",
+                expected_origin="http://testserver", rp_id="testserver",
+            )
 
 
 class TestPasskeyOAuthFlow:
@@ -640,6 +982,287 @@ class TestPasskeyOAuthFlow:
         assert second_finish.status_code == 200
         assert second_finish.json()["sign_count"] == 2
         assert second_finish.json()["redirect"] is None
+
+    def test_discoverable_passkey_login_user_handle_binding(
+        self, client, oauth_env,
+    ):
+        from backend.mcp_oauth_server import login_lockout_remaining
+
+        auth = SoftwareAuthenticator()
+        _verifier, params, finish = _register_passkey(
+            client, "alice", "alice-password-1", auth,
+        )
+        assert finish.status_code == 200
+        client.cookies.clear()
+
+        begin = client.post("/oauth/webauthn/login/begin", json={})
+        assert begin.status_code == 200, begin.text
+        options = begin.json()
+        assert options["discoverable"] is True
+        assert options["allowCredentials"] == []
+        assert options["userVerification"] == "required"
+
+        # Missing userHandle is rejected for discoverable assertions.
+        missing_uh = client.post("/oauth/webauthn/login/finish", json={
+            "credential": auth.assertion_credential(
+                options["challenge"], counter=1, user_handle=None,
+            ),
+        })
+        assert missing_uh.status_code == 401
+        assert "Invalid passkey credentials" in missing_uh.json()[
+            "error_description"
+        ]
+        assert "jambu_oauth_session=" not in missing_uh.headers.get(
+            "set-cookie", "",
+        )
+
+        # Mismatched userHandle fails and counts toward lockout.
+        begin_wrong = client.post(
+            "/oauth/webauthn/login/begin", json=dict(params),
+        ).json()
+        assert begin_wrong["discoverable"] is True
+        wrong_handle = client.post("/oauth/webauthn/login/finish", json={
+            "credential": auth.assertion_credential(
+                begin_wrong["challenge"], counter=1, user_handle=b"bob",
+            ),
+        })
+        assert wrong_handle.status_code == 401
+        assert "Invalid passkey credentials" in wrong_handle.json()[
+            "error_description"
+        ]
+        with sqlite3.connect(oauth_env) as conn:
+            failed = conn.execute(
+                "SELECT failed_count FROM oauth_login_throttle "
+                "WHERE username = 'alice'",
+            ).fetchone()
+        assert failed[0] == 2
+
+        # Unknown credential id in a discoverable challenge fails generically.
+        unknown_auth = SoftwareAuthenticator()
+        begin_unknown = client.post(
+            "/oauth/webauthn/login/begin", json={},
+        ).json()
+        unknown = client.post("/oauth/webauthn/login/finish", json={
+            "credential": unknown_auth.assertion_credential(
+                begin_unknown["challenge"], counter=1,
+            ),
+        })
+        assert unknown.status_code == 401
+        assert "Invalid passkey credentials" in unknown.json()[
+            "error_description"
+        ]
+
+        # Valid discoverable login resolves the user and resumes OAuth params.
+        begin_ok = client.post(
+            "/oauth/webauthn/login/begin", json=dict(params),
+        ).json()
+        assert begin_ok["discoverable"] is True
+        assert begin_ok["allowCredentials"] == []
+        ok_finish = client.post("/oauth/webauthn/login/finish", json={
+            "credential": auth.assertion_credential(
+                begin_ok["challenge"], counter=1,
+            ),
+        })
+        assert ok_finish.status_code == 200, ok_finish.text
+        body = ok_finish.json()
+        assert body["verified"] is True
+        assert body["username"] == "alice"
+        assert body["discoverable"] is True
+        assert body["sign_count"] == 1
+        assert body["redirect"].startswith("/oauth/authorize?")
+        resumed = parse_qs(urlsplit(body["redirect"]).query)
+        assert resumed["client_id"] == ["local-agent"]
+        assert resumed["state"] == ["state-1"]
+        assert "jambu_oauth_session=" in ok_finish.headers.get(
+            "set-cookie", "",
+        )
+        assert login_lockout_remaining("alice") == 0
+
+    def test_attestation_policy_env_enforcement(
+        self, client, oauth_env, monkeypatch, tmp_path,
+    ):
+        from backend.mcp_oauth_server import (
+            auth_server_status,
+            create_user,
+            list_passkey_credentials,
+        )
+
+        root_key, root_cert, root_der, root_pem = _make_cert(
+            "Root CA", is_ca=True,
+        )
+        inter_key, inter_cert, inter_der, _ = _make_cert(
+            "Inter CA", issuer_key=root_key,
+            issuer_name=root_cert.subject, is_ca=True,
+        )
+        leaf_key, _, leaf_der, _ = _make_cert(
+            "Leaf", issuer_key=inter_key, issuer_name=inter_cert.subject,
+        )
+        other_key, other_cert, other_der, _ = _make_cert(
+            "Other Root", is_ca=True,
+        )
+        other_leaf_key, _, other_leaf_der, _ = _make_cert(
+            "Other Leaf", issuer_key=other_key,
+            issuer_name=other_cert.subject,
+        )
+        roots_file = tmp_path / "roots.pem"
+        roots_file.write_bytes(root_pem)
+        create_user("alice", "alice-password-1")
+        _, params = _params()
+        assert _password_login(
+            client, params, "alice", "alice-password-1",
+        ).status_code == 200
+
+        aaguid = bytes(range(16))
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "required",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE", str(roots_file),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", "packed",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS", aaguid.hex(),
+        )
+        status = auth_server_status()["webauthn_attestation"]
+        assert status == {
+            "policy": "required", "roots_configured": 1,
+            "allowed_formats": ["packed"],
+            "allowed_aaguids": [aaguid.hex()],
+        }
+
+        auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin = client.post("/oauth/webauthn/register/begin", json={})
+        assert begin.status_code == 200, begin.text
+        options = begin.json()
+        assert options["attestation"] == "direct"
+        good = client.post("/oauth/webauthn/register/finish", json={
+            "credential": auth.registration_credential(
+                options["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der],
+                attestation_key=leaf_key,
+            ),
+            "name": "Attested key",
+        })
+        assert good.status_code == 200, good.text
+        good_body = good.json()
+        assert good_body["attestation_format"] == "packed"
+        assert good_body["attestation_chain_trusted"] is True
+        stored = list_passkey_credentials("alice")
+        assert stored[0]["attestation_format"] == "packed"
+        assert stored[0]["attestation_chain_trusted"] is True
+
+        # Required policy rejects untrusted chains, none attestation and
+        # allowlist mismatches; each attempt consumes its challenge.
+        untrusted_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_untrusted = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        untrusted = client.post("/oauth/webauthn/register/finish", json={
+            "credential": untrusted_auth.registration_credential(
+                begin_untrusted["challenge"], fmt="packed",
+                x5c_chain=[other_leaf_der, other_der],
+                attestation_key=other_leaf_key,
+            ),
+        })
+        assert untrusted.status_code == 400
+        assert "not trusted" in untrusted.json()["error_description"]
+
+        monkeypatch.delenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", raising=False,
+        )
+        none_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_none = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        none_finish = client.post("/oauth/webauthn/register/finish", json={
+            "credential": none_auth.registration_credential(
+                begin_none["challenge"], fmt="none",
+            ),
+        })
+        assert none_finish.status_code == 400
+        assert "trusted attestation required" in none_finish.json()[
+            "error_description"
+        ]
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", "packed",
+        )
+
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", "apple",
+        )
+        fmt_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_fmt = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        bad_fmt = client.post("/oauth/webauthn/register/finish", json={
+            "credential": fmt_auth.registration_credential(
+                begin_fmt["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+        })
+        assert bad_fmt.status_code == 400
+        assert "format not allowed" in bad_fmt.json()["error_description"]
+
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", "packed",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS", "ff" * 16,
+        )
+        aaguid_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_aaguid = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        bad_aaguid = client.post("/oauth/webauthn/register/finish", json={
+            "credential": aaguid_auth.registration_credential(
+                begin_aaguid["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+        })
+        assert bad_aaguid.status_code == 400
+        assert "AAGUID not allowed" in bad_aaguid.json()["error_description"]
+
+        # if-present allows none/self attestation but validates x5c when sent.
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "if-present",
+        )
+        monkeypatch.delenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", raising=False,
+        )
+        monkeypatch.delenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS", raising=False,
+        )
+        ip_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_ip = client.post("/oauth/webauthn/register/begin", json={})
+        assert begin_ip.json()["attestation"] == "direct"
+        ip_none = client.post("/oauth/webauthn/register/finish", json={
+            "credential": ip_auth.registration_credential(
+                begin_ip.json()["challenge"], fmt="none",
+            ),
+        })
+        assert ip_none.status_code == 200, ip_none.text
+        assert ip_none.json()["attestation_chain_trusted"] is False
+
+        # Misconfigured policy/roots fail closed on begin and in status.
+        monkeypatch.delenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "required",
+        )
+        assert "error" in auth_server_status()["webauthn_attestation"]
+        no_roots = client.post("/oauth/webauthn/register/begin", json={})
+        assert no_roots.status_code == 400
+        assert "requires" in no_roots.json()["error_description"]
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "bogus",
+        )
+        assert "error" in auth_server_status()["webauthn_attestation"]
+        bad_policy = client.post("/oauth/webauthn/register/begin", json={})
+        assert bad_policy.status_code == 400
+        assert "must be" in bad_policy.json()["error_description"]
 
     def test_registration_requires_session_and_enrollment_errors(
         self, client, monkeypatch,

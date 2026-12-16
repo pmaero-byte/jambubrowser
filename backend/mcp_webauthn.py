@@ -15,16 +15,182 @@ import hashlib
 import hmac
 import json
 import re
-from typing import Any, Mapping, Optional
+from datetime import datetime, timezone
+from typing import Any, Mapping, Optional, Sequence
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import (
+    ec,
+    ed448,
+    ed25519,
+    padding,
+    rsa,
+)
 
 
 class WebAuthnError(ValueError):
     """Raised for malformed or invalid WebAuthn registration/assertion data."""
+
+
+def parse_pem_certificates(data: bytes) -> list[bytes]:
+    """Parse one or more PEM certificates and return DER bytes."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise WebAuthnError("PEM certificate data must be bytes")
+    certs: list[bytes] = []
+    blocks = re.findall(
+        rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
+        bytes(data), re.DOTALL,
+    )
+    for block in blocks:
+        try:
+            cert = x509.load_pem_x509_certificate(block)
+            certs.append(
+                cert.public_bytes(serialization.Encoding.DER)
+            )
+        except Exception as exc:  # noqa: BLE001 - malformed root bundle
+            raise WebAuthnError(
+                "invalid PEM certificate in attestation roots"
+            ) from exc
+    return certs
+
+
+def _normalize_attestation_roots(
+    roots: Optional[Sequence[Any]],
+) -> list[bytes]:
+    normalized: list[bytes] = []
+    for item in roots or []:
+        raw = item.encode("utf-8") if isinstance(item, str) else bytes(item)
+        if b"BEGIN CERTIFICATE" in raw:
+            normalized.extend(parse_pem_certificates(raw))
+        else:
+            normalized.append(raw)
+    return normalized
+
+
+def _certificate_validity(cert: x509.Certificate) -> tuple[datetime, datetime]:
+    not_before = getattr(cert, "not_valid_before_utc", None)
+    not_after = getattr(cert, "not_valid_after_utc", None)
+    if not_before is None or not_after is None:
+        not_before = cert.not_valid_before  # type: ignore[assignment]
+        not_after = cert.not_valid_after  # type: ignore[assignment]
+        if not_before.tzinfo is None:
+            not_before = not_before.replace(tzinfo=timezone.utc)
+        if not_after.tzinfo is None:
+            not_after = not_after.replace(tzinfo=timezone.utc)
+    return not_before, not_after
+
+
+def _verify_certificate_validity(cert: x509.Certificate) -> None:
+    not_before, not_after = _certificate_validity(cert)
+    now = datetime.now(timezone.utc)
+    if now < not_before or now > not_after:
+        raise WebAuthnError("attestation certificate is expired or not yet valid")
+
+
+def _verify_certificate_signed_by(
+    child: x509.Certificate, issuer: x509.Certificate,
+) -> None:
+    if child.issuer != issuer.subject:
+        raise WebAuthnError(
+            "attestation certificate issuer/subject mismatch"
+        )
+    public_key = issuer.public_key()
+    data = child.tbs_certificate_bytes
+    signature = child.signature
+    hash_alg = child.signature_hash_algorithm
+    try:
+        if isinstance(public_key, rsa.RSAPublicKey):
+            public_key.verify(
+                signature, data, padding.PKCS1v15(), hash_alg,
+            )
+        elif isinstance(public_key, ec.EllipticCurvePublicKey):
+            public_key.verify(signature, data, ec.ECDSA(hash_alg))
+        elif isinstance(
+            public_key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey),
+        ):
+            public_key.verify(signature, data)
+        else:
+            raise WebAuthnError("unsupported attestation issuer key type")
+    except WebAuthnError:
+        raise
+    except InvalidSignature as exc:
+        raise WebAuthnError(
+            "attestation certificate chain signature verification failed"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 - malformed certificate signature
+        raise WebAuthnError(
+            "attestation certificate chain verification failed"
+        ) from exc
+
+
+def _verify_ca_constraints(
+    cert: x509.Certificate, *, ca_below: int,
+) -> None:
+    try:
+        basic = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+    except x509.ExtensionNotFound as exc:
+        raise WebAuthnError(
+            "attestation CA certificate missing basic constraints"
+        ) from exc
+    if not basic.ca:
+        raise WebAuthnError(
+            "attestation CA certificate is not a CA"
+        )
+    if basic.path_length is not None and ca_below > basic.path_length:
+        raise WebAuthnError(
+            "attestation CA path length constraint exceeded"
+        )
+    try:
+        usage = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    except x509.ExtensionNotFound:
+        return
+    if not usage.key_cert_sign:
+        raise WebAuthnError(
+            "attestation CA certificate lacks keyCertSign"
+        )
+
+
+def verify_attestation_chain(
+    x5c_chain: Sequence[bytes], roots: Sequence[bytes],
+) -> list[bytes]:
+    """Verify an x5c DER certificate chain against trusted root DER certs."""
+    if not x5c_chain:
+        raise WebAuthnError("attestation x5c chain is empty")
+    certs: list[x509.Certificate] = []
+    for raw in x5c_chain:
+        try:
+            certs.append(x509.load_der_x509_certificate(bytes(raw)))
+        except Exception as exc:  # noqa: BLE001 - malformed certificate
+            raise WebAuthnError("invalid attestation x5c certificate") from exc
+    for cert in certs:
+        _verify_certificate_validity(cert)
+    for index in range(len(certs) - 1):
+        _verify_certificate_signed_by(certs[index], certs[index + 1])
+    for index in range(1, len(certs)):
+        _verify_ca_constraints(certs[index], ca_below=index - 1)
+    normalized_roots = _normalize_attestation_roots(roots)
+    if not normalized_roots:
+        raise WebAuthnError("no trusted attestation roots configured")
+    root_certs: list[x509.Certificate] = []
+    for raw in normalized_roots:
+        try:
+            root_certs.append(x509.load_der_x509_certificate(raw))
+        except Exception as exc:  # noqa: BLE001 - malformed root
+            raise WebAuthnError("invalid trusted attestation root") from exc
+    last = certs[-1]
+    last_der = last.public_bytes(serialization.Encoding.DER)
+    for root in root_certs:
+        if last_der == root.public_bytes(serialization.Encoding.DER):
+            return [c.public_bytes(serialization.Encoding.DER) for c in certs]
+        try:
+            _verify_certificate_signed_by(last, root)
+        except WebAuthnError:
+            continue
+        _verify_ca_constraints(root, ca_below=len(certs) - 1)
+        return [c.public_bytes(serialization.Encoding.DER) for c in certs]
+    raise WebAuthnError("attestation certificate chain is not trusted")
 
 
 def b64url_encode(data: bytes) -> str:
@@ -376,15 +542,16 @@ def _verify_signature(
 def _verify_packed_attestation(
     att_stmt: Mapping[str, Any], auth_data: bytes, client_data_hash: bytes,
     *, cose_alg: int, credential_public_key: Any,
-) -> bool:
+) -> tuple[bool, list[bytes]]:
     signed = auth_data + client_data_hash
     sig = att_stmt.get("sig")
     if not isinstance(sig, bytes):
         raise WebAuthnError("packed attestation missing sig")
     if "x5c" in att_stmt:
         chain = att_stmt.get("x5c")
-        if not isinstance(chain, list) or not chain or not isinstance(
-            chain[0], bytes,
+        if (
+            not isinstance(chain, list) or not chain
+            or not all(isinstance(item, bytes) for item in chain)
         ):
             raise WebAuthnError("packed attestation x5c is invalid")
         try:
@@ -395,20 +562,34 @@ def _verify_packed_attestation(
         if not isinstance(alg, int):
             raise WebAuthnError("packed attestation alg is missing")
         _verify_signature(cert.public_key(), alg, sig, signed)
-        return True
+        return True, list(chain)
     alg = att_stmt.get("alg")
     if not isinstance(alg, int) or alg != cose_alg:
         raise WebAuthnError("packed self-attestation alg mismatch")
     _verify_signature(credential_public_key, cose_alg, sig, signed)
-    return True
+    return True, []
 
 
 def verify_registration(
     credential: Mapping[str, Any], *, expected_challenge: str,
     expected_origin: str, rp_id: str, require_user_verification: bool = True,
     require_user_presence: bool = True,
+    attestation_policy: str = "none",
+    attestation_roots: Optional[Sequence[Any]] = None,
+    allowed_formats: Optional[Sequence[str]] = None,
+    allowed_aaguids: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
-    """Verify navigator.credentials.create() output and return credential data."""
+    """Verify navigator.credentials.create() output and return credential data.
+
+    ``attestation_policy``: ``none`` (accept all formats; verify packed
+    statements when present), ``if-present`` (validate x5c chains against
+    ``attestation_roots`` whenever present) or ``required`` (require a
+    supported certificate-chain attestation trusted by the configured roots).
+    """
+    policy = str(attestation_policy or "none").strip().lower()
+    if policy not in ("none", "if-present", "required"):
+        raise WebAuthnError(f"invalid attestation policy: {attestation_policy!r}")
+    roots_input = list(attestation_roots or [])
     cid = credential_id(credential)
     client_data, client_data_raw = parse_client_data(
         credential, expected_type="webauthn.create",
@@ -442,20 +623,65 @@ def verify_registration(
     embedded_id = b64url_encode(parsed["credential_id"])
     if embedded_id != cid:
         raise WebAuthnError("credentialId in authData does not match rawId")
+    format_set = {
+        str(item).strip().lower() for item in (allowed_formats or [])
+        if str(item).strip()
+    }
+    if format_set and fmt.strip().lower() not in format_set:
+        raise WebAuthnError(f"attestation format not allowed: {fmt}")
+    aaguid_set = {
+        str(item).strip().lower().replace("-", "")
+        for item in (allowed_aaguids or [])
+        if str(item).strip()
+    }
+    if aaguid_set and str(parsed["aaguid"] or "").lower() not in aaguid_set:
+        raise WebAuthnError("attestation AAGUID not allowed")
     cose_key = parsed["credential_public_key"]
     public_key, alg = cose_key_to_public_key(cose_key)
     client_data_hash = hashlib.sha256(client_data_raw).digest()
     attestation_verified = False
+    chain_trusted = False
     if fmt == "none":
         if att_stmt:
             raise WebAuthnError("none attestation must have empty attStmt")
+        if policy == "required":
+            raise WebAuthnError(
+                "trusted attestation required; none attestation has no chain"
+            )
     elif fmt == "packed":
-        attestation_verified = _verify_packed_attestation(
+        attestation_verified, x5c_chain = _verify_packed_attestation(
             att_stmt, bytes(auth_data), client_data_hash,
             cose_alg=alg, credential_public_key=public_key,
         )
-    # Other attestation formats are parsed for authData/credential integrity;
-    # attestation trust is not required for passkey authentication.
+        if x5c_chain:
+            if policy in ("if-present", "required"):
+                verify_attestation_chain(x5c_chain, roots_input)
+                chain_trusted = True
+            elif roots_input:
+                try:
+                    verify_attestation_chain(x5c_chain, roots_input)
+                    chain_trusted = True
+                except WebAuthnError:
+                    chain_trusted = False
+        elif policy == "required":
+            raise WebAuthnError(
+                "trusted attestation required; packed self-attestation is not trusted"
+            )
+    else:
+        raw_chain = att_stmt.get("x5c")
+        x5c_chain = []
+        if isinstance(raw_chain, list) and raw_chain:
+            if not all(isinstance(item, bytes) for item in raw_chain):
+                raise WebAuthnError("attestation x5c is invalid")
+            x5c_chain = list(raw_chain)
+        if policy == "required":
+            raise WebAuthnError(
+                "trusted attestation required; format "
+                f"{fmt!r} is not supported for trust verification"
+            )
+        if policy == "if-present" and x5c_chain:
+            verify_attestation_chain(x5c_chain, roots_input)
+            chain_trusted = True
     return {
         "credential_id": cid,
         "public_key": cose_key,
@@ -470,6 +696,8 @@ def verify_registration(
         "backup_state": parsed["bs"],
         "attestation_format": fmt,
         "attestation_verified": attestation_verified,
+        "attestation_chain_trusted": chain_trusted,
+        "attestation_policy": policy,
         "client_data": client_data,
     }
 
@@ -479,6 +707,8 @@ def verify_authentication(
     expected_challenge: str, expected_origin: str, rp_id: str,
     stored_sign_count: int = 0, require_user_verification: bool = True,
     require_user_presence: bool = True,
+    expected_user_handle: Optional[str] = None,
+    require_user_handle: bool = False,
 ) -> dict[str, Any]:
     """Verify navigator.credentials.get() output against a stored passkey."""
     cid = credential_id(credential)
@@ -493,6 +723,23 @@ def verify_authentication(
     sig_encoded = response.get("signature")
     if not isinstance(auth_encoded, str) or not isinstance(sig_encoded, str):
         raise WebAuthnError("authenticatorData/signature are missing")
+    encoded_handle = response.get("userHandle")
+    if require_user_handle and (
+        not isinstance(encoded_handle, str) or not encoded_handle
+    ):
+        raise WebAuthnError(
+            "userHandle is required for discoverable credentials"
+        )
+    if expected_user_handle is not None and encoded_handle is not None:
+        if not isinstance(encoded_handle, str) or not encoded_handle:
+            raise WebAuthnError("invalid userHandle")
+        try:
+            actual_handle = b64url_decode(encoded_handle)
+            expected_handle = b64url_decode(expected_user_handle)
+        except WebAuthnError as exc:
+            raise WebAuthnError("invalid userHandle") from exc
+        if not hmac.compare_digest(actual_handle, expected_handle):
+            raise WebAuthnError("userHandle mismatch")
     auth_data = b64url_decode(auth_encoded)
     signature = b64url_decode(sig_encoded)
     parsed = parse_auth_data(auth_data, rp_id=rp_id)
