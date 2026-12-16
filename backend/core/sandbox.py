@@ -247,8 +247,11 @@ class DockerSandbox:
                 "exit_code": -1,
             }
 
-        code = code.replace("\x00", "")
-        code_hash = hashlib.md5(code.encode()).hexdigest()[:12]
+        user_code = code.replace("\x00", "")
+        wrapped_code = (
+            SANDBOX_PREAMBLE.format(blocklist=IMPORT_BLOCKLIST) + "\n" + user_code
+        )
+        code_hash = hashlib.md5(user_code.encode()).hexdigest()[:12]
         container_name = f"jambu_sandbox_{code_hash}"
 
         # Write code to temp file
@@ -260,7 +263,7 @@ class DockerSandbox:
 
         try:
             with open(code_file, "w") as f:
-                f.write(code)
+                f.write(wrapped_code)
             os.chmod(code_file, 0o644)
 
             start_time = time.time()
