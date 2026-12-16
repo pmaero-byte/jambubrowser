@@ -21,8 +21,128 @@ PUBLIC_RESOURCE_URIS = {
     "jambu://mcp/tools",
     "jambu://mcp/health",
     "jambu://mcp/protocol",
+    "ui://jambubrowser/tool-view",
 }
-PUBLIC_RESOURCE_PREFIXES = ("jambu://mcp/tools/",)
+PUBLIC_RESOURCE_PREFIXES = ("jambu://mcp/tools/", "ui://jambubrowser/")
+UI_RESOURCE_URI = "ui://jambubrowser/tool-view"
+UI_MIME_TYPE = "text/html;profile=mcp-app"
+UI_TOOL_NAMES = (
+    "browser_session_act",
+    "browser_session_act_batch",
+    "browser_session_snapshot",
+    "browser_task",
+)
+
+# Self-contained MCP Apps HTML view (no external resources, restrictive CSP).
+# Implements the MCP Apps postMessage JSON-RPC lifecycle and renders tool
+# input/result notifications using textContent only (no HTML injection).
+_TOOL_VIEW_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jambubrowser Tool View</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 12px; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  h1 { font-size: 14px; margin: 0 0 8px; font-family: system-ui, sans-serif; }
+  #status { opacity: .75; margin: 0 0 8px; }
+  section { margin: 0 0 10px; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; opacity: .65; margin: 0 0 4px; }
+  pre { margin: 0; padding: 8px; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: 6px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+</style>
+</head>
+<body>
+<h1>Jambubrowser live tool view</h1>
+<p id="status">Connecting to host…</p>
+<section><h2>Tool input</h2><pre id="input">(waiting for tool input)</pre></section>
+<section><h2>Tool result</h2><pre id="result">(waiting for tool result)</pre></section>
+<script>
+(function () {
+  "use strict";
+  var nextId = 1;
+  var pending = {};
+  var statusEl = document.getElementById("status");
+  var inputEl = document.getElementById("input");
+  var resultEl = document.getElementById("result");
+
+  function send(message) {
+    window.parent.postMessage(message, "*");
+  }
+  function request(method, params) {
+    var id = nextId++;
+    return new Promise(function (resolve, reject) {
+      pending[id] = { resolve: resolve, reject: reject };
+      send({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+  function notify(method, params) {
+    send({ jsonrpc: "2.0", method: method, params: params || {} });
+  }
+  function render(el, value) {
+    if (value === undefined) { return; }
+    try { el.textContent = JSON.stringify(value, null, 2); }
+    catch (e) { el.textContent = String(value); }
+  }
+
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.jsonrpc !== "2.0") { return; }
+    if (Object.prototype.hasOwnProperty.call(data, "id") && pending[data.id]) {
+      var p = pending[data.id];
+      delete pending[data.id];
+      if (data.error) { p.reject(data.error); } else { p.resolve(data.result); }
+      return;
+    }
+    if (data.method === "ping") {
+      if (data.id !== undefined) {
+        send({ jsonrpc: "2.0", id: data.id, result: {} });
+      }
+      return;
+    }
+    if (data.method === "ui/notifications/tool-input") {
+      var params = data.params || {};
+      render(inputEl, params.arguments !== undefined ? params.arguments : params);
+      statusEl.textContent = "Tool input received";
+      return;
+    }
+    if (data.method === "ui/notifications/tool-result") {
+      var result = data.params || {};
+      render(resultEl, result.structuredContent !== undefined ? result.structuredContent : result);
+      statusEl.textContent = result.isError ? "Tool reported an error" : "Tool result received";
+      return;
+    }
+    if (data.method === "ui/notifications/host-context-changed") {
+      var ctx = data.params || {};
+      if (ctx.displayMode) { statusEl.textContent = "Connected (" + ctx.displayMode + ")"; }
+    }
+  });
+
+  request("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+    appInfo: { name: "Jambubrowser Tool View", version: "1.0.0" }
+  }).then(function () {
+    notify("ui/notifications/initialized", {});
+    statusEl.textContent = "Connected to host";
+  }).catch(function () {
+    statusEl.textContent = "Host did not answer ui/initialize";
+  });
+
+  if (typeof ResizeObserver !== "undefined") {
+    var observer = new ResizeObserver(function () {
+      notify("ui/notifications/size-changed", {
+        width: document.documentElement.scrollWidth,
+        height: document.documentElement.scrollHeight
+      });
+    });
+    observer.observe(document.body);
+  }
+})();
+</script>
+</body>
+</html>
+"""
 
 
 def resource_cache_meta(uri: str) -> tuple[int, str]:
@@ -30,6 +150,20 @@ def resource_cache_meta(uri: str) -> tuple[int, str]:
     if uri in PUBLIC_RESOURCE_URIS or uri.startswith(PUBLIC_RESOURCE_PREFIXES):
         return 60_000, "public"
     return 15_000, "private"
+
+
+def attach_tool_ui(mcp: Any) -> None:
+    """Associate interactive tools with the MCP Apps UI resource."""
+    for name in UI_TOOL_NAMES:
+        tool = mcp._tool_manager.get_tool(name)
+        if tool is None:
+            continue
+        meta = dict(tool.meta or {})
+        ui = dict(meta.get("ui") or {}) if isinstance(meta.get("ui"), dict) else {}
+        ui.setdefault("resourceUri", UI_RESOURCE_URI)
+        ui.setdefault("visibility", ["model", "app"])
+        meta["ui"] = ui
+        tool.meta = meta
 
 
 def _tool_definition(tool: Any) -> dict[str, Any]:
@@ -98,8 +232,12 @@ def _protocol_json() -> str:
             "tools": {"listChanged": False},
             "resources": {"subscribe": True, "listChanged": False},
             "prompts": {"listChanged": False},
-            "extensions": {"io.modelcontextprotocol/tasks": {}},
+            "extensions": {
+                "io.modelcontextprotocol/tasks": {},
+                "io.modelcontextprotocol/ui": {},
+            },
         },
+        "uiResource": "ui://jambubrowser/tool-view",
         "discovery": "server/discover",
         "mrtr": True,
         "tasksExtension": "io.modelcontextprotocol/tasks",
@@ -167,3 +305,30 @@ def register(mcp: Any) -> None:
     )
     def resource_protocol() -> str:
         return _protocol_json()
+
+    @mcp.resource(
+        UI_RESOURCE_URI,
+        name="tool-view",
+        title="Live Tool View (MCP App)",
+        description=(
+            "Interactive MCP Apps HTML view rendering tool input, result and "
+            "approval state via sandboxed postMessage JSON-RPC."
+        ),
+        mime_type=UI_MIME_TYPE,
+        meta={
+            "ui": {
+                "csp": {
+                    "connectDomains": [],
+                    "resourceDomains": [],
+                    "frameDomains": [],
+                    "baseUriDomains": [],
+                },
+                "permissions": {},
+                "prefersBorder": True,
+            },
+        },
+    )
+    def resource_tool_view() -> str:
+        return _TOOL_VIEW_HTML
+
+    attach_tool_ui(mcp)

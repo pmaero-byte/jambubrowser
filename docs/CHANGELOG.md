@@ -4,6 +4,44 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — durable MCP tasks/events, JWKS OAuth and MCP Apps UI (2026-12-16)
+
+- **Durable MCP task store (`backend/mcp_protocol.py`).** `mcp_tasks` SQLite
+  table (`JAMBU_MCP_TASK_DB` or engine DB path): records commit before
+  `CreateTaskResult` returns; terminal results/errors survive restarts;
+  orphaned `working` tasks fail on startup (`Task interrupted by server
+  restart`); `input_required` tasks stay resumable with `tasks/update` using
+  persisted args/auth scopes/MRTR state; TTL expiry fails active tasks.
+- **Durable/cross-worker notification log.** `publish_resource_updated` and
+  `publish_tools_list_changed` append to `mcp_events` (recent 2000 retained);
+  `subscriptions/listen` streams poll it so events from another process reach
+  matching filters. Subscription filters remain request-scoped per spec.
+- **OAuth JWKS/asymmetric tokens (`backend/mcp_oauth.py`).** Added RS256/384/
+  512, PS256/384/512, ES256/384/512 and EdDSA validation using
+  `JAMBU_MCP_OAUTH_JWKS` inline JSON, `_FILE` or `_URI` (5-minute cache),
+  `kid`/`kty`/`alg`/`use` key selection, ambiguous-key/unsigned-token
+  rejection, and AS metadata `jwks_uri`; HS256 behavior unchanged.
+- **MCP Apps UI resource (`backend/mcp_resources.py`).** Advertises
+  `io.modelcontextprotocol/ui`; registers `ui://jambubrowser/tool-view`
+  (`text/html;profile=mcp-app`, restrictive `_meta.ui.csp`/permissions/
+  `prefersBorder`) with a self-contained postMessage JSON-RPC bridge
+  (`ui/initialize`, initialized/tool-input/tool-result/size-changed) and
+  attaches `_meta.ui.resourceUri` to `browser_session_act`,
+  `browser_session_act_batch`, `browser_session_snapshot` and `browser_task`.
+  `resources/read` now propagates resource `_meta` into `contents[0]._meta`.
+- **Code health + tests.** Removed 7 remaining silent `except: pass` handlers
+  (`backend/bench/suites.py`, `browser.py`, `browser_agent_service.py`,
+  `browser_ax.py`, `security_gaps.py`, `swarm_orchestrator.py`,
+  `scripts/bench_browser_task.py`). `tests/test_mcp_2026.py` now has 39 tests
+  (durable restart/resume/recovery/event-log, RS256/ES256/JWKS, MCP Apps UI).
+  Installed environment test deps (`pytest-asyncio`, `pillow`, `solders`,
+  `pip`); `tests/test_engine_lifespan.py` 12 passed; full backend suite
+  (excluding live e2e/real-LLM/search/socks) **3122 passed, 12 skipped, 3
+  pre-existing environment/security-test failures** (`test_bench` assumes
+  sentence-transformers absent; `test_desktop_endpoints` targets the engine's
+  own URL which the security rail correctly blocks; `test_vpn` expects the
+  pre-egress-guard raw transport).
+
 ### Added — MCP 2026-07-28 protocol revision + OAuth/SSO popup benchmark (2026-12-16)
 
 - **Stateless MCP 2026-07-28 layer (`backend/mcp_protocol.py`).** Layered

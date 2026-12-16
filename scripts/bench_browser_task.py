@@ -31,7 +31,7 @@ if str(ROOT) not in sys.path:
 try:
     from dotenv import load_dotenv
     load_dotenv(ROOT / ".env", override=False)
-except Exception:  # pragma: no cover — dotenv is optional for scripted mode
+except ImportError:  # pragma: no cover — dotenv is optional for scripted mode
     pass
 
 

@@ -196,7 +196,7 @@ class BrowserAgentService:
                 if p:
                     opts["proxy"] = p
             except Exception:
-                pass
+                log.debug("proxy rotation lookup skipped", exc_info=True)
         if effective_mode in ("offline", "local"):
             # A caller-supplied proxy is an outbound path too; offline/local
             # sessions go direct so the "stays on this machine" claim holds.

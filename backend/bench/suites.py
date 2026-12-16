@@ -38,7 +38,7 @@ import os
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence
 
 log = logging.getLogger("jambu.bench.suites")
 
@@ -85,7 +85,7 @@ def decrypt_row(row: Dict[str, Any], canary: str = BCP_CANARY) -> Dict[str, Any]
             try:
                 out[key] = decrypt_value(value, canary)
             except Exception:  # noqa: BLE001 — a field that is not encrypted is fine
-                pass
+                log.debug("row field %s left as-is (not encrypted)", key, exc_info=True)
         elif isinstance(value, list):
             items = []
             for item in value:

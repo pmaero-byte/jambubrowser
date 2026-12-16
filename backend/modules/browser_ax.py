@@ -14,8 +14,11 @@ are whatever the browser's computed accessibility tree reports.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Callable, Dict, Iterable, List, Optional
+
+log = logging.getLogger("jambu.browser_ax")
 
 __all__ = [
     "INTERACTIVE_AX_ROLES", "normalize_aria_snapshot", "build_catalog_ax",
@@ -249,5 +252,5 @@ def scrub_ax(ax: Optional[dict], scrub: Callable[[str], str]) -> Optional[dict]:
             text = text[:12000].rsplit("\n", 1)[0] + "\n… [ax tree truncated]"
         out["text"] = scrub(text)
     except Exception:
-        pass
+        log.debug("AX tree text re-render failed after scrub", exc_info=True)
     return out

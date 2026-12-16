@@ -37,7 +37,11 @@ def fresh_protocol_state(monkeypatch):
     monkeypatch.delenv("JAMBU_MCP_ISSUER", raising=False)
     monkeypatch.delenv("JAMBU_MCP_AUTH_SERVER", raising=False)
     monkeypatch.delenv("JAMBU_MCP_OAUTH_SECRET", raising=False)
+    monkeypatch.delenv("JAMBU_MCP_OAUTH_JWKS", raising=False)
+    monkeypatch.delenv("JAMBU_MCP_OAUTH_JWKS_FILE", raising=False)
+    monkeypatch.delenv("JAMBU_MCP_OAUTH_JWKS_URI", raising=False)
     monkeypatch.delenv("JAMBU_MCP_TASK_TOOLS", raising=False)
+    monkeypatch.delenv("JAMBU_MCP_TASK_DB", raising=False)
     from backend.mcp_http import reset_session_manager
 
     reset_session_manager()
@@ -115,6 +119,7 @@ class TestDiscoveryAndStateless:
         caps = result["capabilities"]
         assert "tools" in caps and "resources" in caps
         assert caps["extensions"]["io.modelcontextprotocol/tasks"] == {}
+        assert caps["extensions"]["io.modelcontextprotocol/ui"] == {}
         assert caps["resources"]["subscribe"] is True
         # Deprecated surfaces are not advertised as new capabilities.
         for deprecated in ("logging", "roots", "sampling"):
@@ -332,6 +337,10 @@ class TestTools2026:
         assert all("inputSchema" in t for t in result["tools"])
         health = next(t for t in result["tools"] if t["name"] == "check_engine_health")
         assert health["outputSchema"]["type"] == "object"
+        act = next(t for t in result["tools"] if t["name"] == "browser_session_act")
+        ui_meta = act["_meta"]["ui"]
+        assert ui_meta["resourceUri"] == "ui://jambubrowser/tool-view"
+        assert ui_meta["visibility"] == ["model", "app"]
 
     def test_structured_content_on_call(self):
         with _client() as c:
@@ -635,6 +644,155 @@ class TestTasksExtension:
             after = _rpc(c, "tasks/get", params={"taskId": slow_id}).json()["result"]
             assert after["status"] == "cancelled"
 
+    def test_completed_task_survives_restart(self, tmp_path, monkeypatch):
+        db = tmp_path / "tasks.db"
+        monkeypatch.setenv("JAMBU_MCP_TASK_DB", str(db))
+        monkeypatch.setenv("JAMBU_MCP_TASK_TOOLS", "check_engine_health")
+        from backend import mcp_protocol as mp
+        from backend.mcp_tools import _shared
+
+        async def fake_call_engine(method, path, json_data=None, timeout=60.0):
+            await asyncio.sleep(0.02)
+            return {"status": "ok", "message": "durable"}
+
+        monkeypatch.setattr(_shared, "call_engine", fake_call_engine)
+        with _client() as c:
+            created = _rpc(c, "tools/call", params={
+                "name": "check_engine_health", "arguments": {},
+            }, caps=self.TASK_CAPS)
+            task_id = created.json()["result"]["taskId"]
+            done = None
+            for i in range(60):
+                payload = _rpc(c, "tasks/get", params={"taskId": task_id},
+                               req_id=300 + i).json()["result"]
+                if payload["status"] == "completed":
+                    done = payload
+                    break
+                time.sleep(0.02)
+            assert done is not None
+            assert "durable" in done["result"]["content"][0]["text"]
+
+            # Simulate a process restart: fresh TaskStore reading the same DB,
+            # empty in-memory map. tasks/get must resolve from persistence.
+            restarted = mp.TaskStore(str(db))
+            assert restarted._tasks == {}  # noqa: SLF001
+            monkeypatch.setattr(mp, "TASKS", restarted)
+            got = _rpc(c, "tasks/get", params={"taskId": task_id}).json()["result"]
+            assert got["status"] == "completed"
+            assert got["result"]["resultType"] == "complete"
+            assert "durable" in got["result"]["content"][0]["text"]
+
+    def test_input_required_task_resumes_after_restart(
+        self, tmp_path, monkeypatch,
+    ):
+        db = tmp_path / "tasks.db"
+        monkeypatch.setenv("JAMBU_MCP_TASK_DB", str(db))
+        monkeypatch.setenv("JAMBU_MCP_TASK_TOOLS", "browser_session_act")
+        from backend import mcp_protocol as mp
+        from backend.mcp_tools import _shared
+
+        calls = []
+
+        async def fake_call_engine(method, path, json_data=None, timeout=60.0):
+            calls.append(dict(json_data or {}))
+            if not (json_data or {}).get("approve"):
+                return {
+                    "error": (
+                        "Engine HTTP 403: {'reason': 'approval_required', "
+                        "'message': 'element looks irreversible'}"
+                    ),
+                }
+            return {"outcome": "clicked", "url": "http://x/", "step": {"seq": 1}}
+
+        monkeypatch.setattr(_shared, "call_engine", fake_call_engine)
+        params = {
+            "name": "browser_session_act",
+            "arguments": {"session_id": "s1", "action": "click", "ref": "@e1"},
+        }
+        with _client() as c:
+            created = _rpc(c, "tools/call", params=params, caps=self.TASK_CAPS)
+            task_id = created.json()["result"]["taskId"]
+            waiting = None
+            for i in range(60):
+                payload = _rpc(c, "tasks/get", params={"taskId": task_id},
+                               req_id=400 + i).json()["result"]
+                if payload["status"] == "input_required":
+                    waiting = payload
+                    break
+                time.sleep(0.02)
+            assert waiting is not None
+            assert "approve_action" in waiting["inputRequests"]
+
+            # Restart store (same DB), then resume with tasks/update.
+            restarted = mp.TaskStore(str(db))
+            monkeypatch.setattr(mp, "TASKS", restarted)
+            loaded = _rpc(c, "tasks/get", params={"taskId": task_id}).json()["result"]
+            assert loaded["status"] == "input_required"
+            assert "approve_action" in loaded["inputRequests"]
+            ack = _rpc(c, "tasks/update", params={
+                "taskId": task_id,
+                "inputResponses": {
+                    "approve_action": {"action": "accept",
+                                       "content": {"approve": True}},
+                },
+            })
+            assert ack.json()["result"]["resultType"] == "complete"
+            final = None
+            for i in range(60):
+                payload = _rpc(c, "tasks/get", params={"taskId": task_id},
+                               req_id=500 + i).json()["result"]
+                if payload["status"] == "completed":
+                    final = payload
+                    break
+                time.sleep(0.02)
+            assert final is not None
+            assert final["result"]["isError"] is False
+        assert [call.get("approve") for call in calls if "action" in call] == [False, True]
+
+    def test_working_task_marked_failed_on_restart(self, tmp_path):
+        from backend.mcp_protocol import TaskRecord, TaskStore
+
+        db = tmp_path / "tasks.db"
+        store = TaskStore(str(db))
+        record = TaskRecord(
+            task_id="tsk_interrupted", tool="check_engine_health",
+            arguments={}, params={}, meta={}, auth=None, store=store,
+            status="working",
+        )
+        store.persist(record)
+        restarted = TaskStore(str(db))
+        loaded = restarted.get("tsk_interrupted")
+        assert loaded is not None
+        assert loaded.status == "failed"
+        assert loaded.error["code"] == -32603
+        assert "restart" in loaded.error["message"].lower()
+        assert loaded.status_message == "Task interrupted by server restart"
+
+    def test_notification_events_are_durable_across_stores(self, tmp_path, monkeypatch):
+        from backend import mcp_protocol as mp
+
+        db = tmp_path / "tasks.db"
+        monkeypatch.setenv("JAMBU_MCP_TASK_DB", str(db))
+        publisher = mp.TaskStore(str(db))
+        reader = mp.TaskStore(str(db))
+        start = reader.latest_event_id()
+        monkeypatch.setattr(mp, "TASKS", publisher)
+        ev1 = mp.publish_resource_updated("jambu://mcp/health")
+        ev2 = mp.publish_tools_list_changed()
+        assert ev1 and ev2 and ev2 > ev1 > start
+        events = reader.events_after(start)
+        assert [(method, params) for _id, method, params in events] == [
+            ("notifications/resources/updated", {"uri": "jambu://mcp/health"}),
+            ("notifications/tools/list_changed", {}),
+        ]
+        hub = mp.SubscriptionHub()
+        assert hub.matches({"resourceSubscriptions": ["jambu://mcp/health"]},
+                           events[0][1], events[0][2])
+        assert hub.matches({"toolsListChanged": True}, events[1][1], events[1][2])
+        assert not hub.matches({"toolsListChanged": True}, events[0][1], events[0][2])
+        message = hub.format_notification("sub-9", events[0][1], events[0][2])
+        assert message["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == "sub-9"
+
 
 # ---------------------------------------------------------------------------
 # Resources + subscriptions
@@ -648,7 +806,12 @@ class TestResourcesAndSubscriptions:
             assert uris == sorted(uris)
             assert "jambu://mcp/health" in uris
             assert "jambu://mcp/tools" in uris
+            assert "ui://jambubrowser/tool-view" in uris
             assert listed["ttlMs"] > 0 and listed["cacheScope"] == "public"
+            ui_def = next(r for r in listed["resources"]
+                          if r["uri"] == "ui://jambubrowser/tool-view")
+            assert ui_def["mimeType"] == "text/html;profile=mcp-app"
+            assert "ui" in ui_def["_meta"]
 
             templates = _rpc(c, "resources/templates/list").json()["result"]
             tpl = templates["resourceTemplates"]
@@ -669,6 +832,20 @@ class TestResourcesAndSubscriptions:
             definition = json.loads(one.json()["result"]["contents"][0]["text"])
             assert definition["name"] == "check_engine_health"
             assert definition["outputSchema"]["type"] == "object"
+
+            ui_read = _rpc(c, "resources/read", params={
+                "uri": "ui://jambubrowser/tool-view",
+            })
+            assert ui_read.status_code == 200
+            ui_result = ui_read.json()["result"]
+            ui_item = ui_result["contents"][0]
+            assert ui_item["mimeType"] == "text/html;profile=mcp-app"
+            assert ui_item["text"].startswith("<!DOCTYPE html>")
+            assert "ui/initialize" in ui_item["text"]
+            assert "postMessage" in ui_item["text"]
+            assert ui_result["cacheScope"] == "public"
+            assert ui_item["_meta"]["ui"]["csp"]["connectDomains"] == []
+            assert ui_item["_meta"]["ui"]["prefersBorder"] is True
 
             missing = _rpc(c, "resources/read", params={"uri": "jambu://nope"})
             assert missing.status_code == 200
@@ -865,6 +1042,85 @@ class TestOAuthBinding:
             assert 'error="insufficient_scope"' in wa
             assert 'scope="mcp:tools"' in wa
             assert "resource_metadata=" in wa
+
+    def test_jwks_rs256_and_es256_access_tokens(self, monkeypatch):
+        import jwt as pyjwt
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+        monkeypatch.setenv("JAMBU_MCP_PUBLIC_URL", "https://mcp.test")
+        monkeypatch.setenv("JAMBU_MCP_ISSUER", "https://auth.test")
+        claims = {
+            "sub": "user-rsa",
+            "aud": "https://mcp.test/mcp",
+            "iss": "https://auth.test",
+            "scope": "mcp:read mcp:tools",
+            "exp": int(time.time()) + 300,
+        }
+        rsa_private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        rsa_jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(
+            rsa_private.public_key()))
+        rsa_jwk.update({"kid": "rsa-1", "alg": "RS256", "use": "sig"})
+        ec_private = ec.generate_private_key(ec.SECP256R1())
+        ec_jwk = json.loads(pyjwt.algorithms.ECAlgorithm.to_jwk(
+            ec_private.public_key()))
+        ec_jwk.update({"kid": "ec-1", "alg": "ES256", "use": "sig"})
+        monkeypatch.setenv("JAMBU_MCP_OAUTH_JWKS", json.dumps({
+            "keys": [rsa_jwk, ec_jwk],
+        }))
+        rsa_token = pyjwt.encode(
+            claims, rsa_private, algorithm="RS256", headers={"kid": "rsa-1"},
+        )
+        ec_token = pyjwt.encode(
+            {**claims, "sub": "user-ec"}, ec_private, algorithm="ES256",
+            headers={"kid": "ec-1"},
+        )
+        wrong_kid = pyjwt.encode(
+            claims, rsa_private, algorithm="RS256", headers={"kid": "missing"},
+        )
+        other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        wrong_sig = pyjwt.encode(
+            claims, other_key, algorithm="RS256", headers={"kid": "rsa-1"},
+        )
+        with _client() as c:
+            assert _rpc(c, "tools/list", token=rsa_token).status_code == 200
+            assert _rpc(c, "tools/list", token=ec_token).status_code == 200
+            assert _rpc(c, "tools/list", token=wrong_kid).status_code == 401
+            assert _rpc(c, "tools/list", token=wrong_sig).status_code == 401
+            meta = c.get("/.well-known/oauth-authorization-server").json()
+            assert meta["jwks_uri"].endswith("/jwks.json")
+
+    def test_jwks_file_and_uri_sources(self, tmp_path, monkeypatch):
+        import jwt as pyjwt
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        from backend.mcp_oauth import (
+            OAuthError,
+            authenticate_token,
+            validate_jwt_access_token,
+        )
+
+        monkeypatch.setenv("JAMBU_MCP_PUBLIC_URL", "https://mcp.test")
+        monkeypatch.setenv("JAMBU_MCP_ISSUER", "https://auth.test")
+        private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
+        jwk.update({"kid": "file-1", "alg": "RS256", "use": "sig"})
+        jwks_file = tmp_path / "jwks.json"
+        jwks_file.write_text(json.dumps({"keys": [jwk]}))
+        token = pyjwt.encode(
+            {"sub": "file-user", "aud": "https://mcp.test/mcp",
+             "iss": "https://auth.test", "exp": int(time.time()) + 300},
+            private, algorithm="RS256", headers={"kid": "file-1"},
+        )
+        monkeypatch.setenv("JAMBU_MCP_OAUTH_JWKS_FILE", str(jwks_file))
+        assert authenticate_token(token) is not None
+        claims = validate_jwt_access_token(token)
+        assert claims["sub"] == "file-user"
+        # Missing/unknown alg rejected.
+        with pytest.raises(OAuthError):
+            validate_jwt_access_token(token[:-6] + "AAAAAA")
+        monkeypatch.delenv("JAMBU_MCP_OAUTH_JWKS_FILE")
+        with pytest.raises(OAuthError):
+            validate_jwt_access_token(token)
 
     def test_engine_router_exposes_oauth_metadata(self):
         from fastapi import FastAPI

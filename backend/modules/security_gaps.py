@@ -13,9 +13,12 @@ same-origin, and bounded to a fixed path list.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urljoin, urlparse
+
+log = logging.getLogger("jambu.security_gaps")
 
 SEVERITY_WEIGHT = {"critical": 30, "high": 15, "medium": 7, "low": 3, "info": 0}
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
@@ -476,7 +479,7 @@ async def scan(session, *, probe: Optional[bool] = None) -> dict:
         info = session.info() if callable(getattr(session, "info", None)) else {}
         mode = (info.get("network_policy") or {}).get("network_mode") or mode
     except Exception:
-        pass
+        log.debug("security-gap session info lookup failed", exc_info=True)
     if probe is None:
         probe = mode in ("offline", "local")
 

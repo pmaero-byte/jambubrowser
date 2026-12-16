@@ -36,7 +36,11 @@ import base64
 import json
 import logging
 import os
+import sqlite3
+import threading
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -420,33 +424,43 @@ class SubscriptionHub:
                 ack["resourceSubscriptions"] = uris
         return ack
 
+    @staticmethod
+    def matches(
+        filters: dict[str, Any], method: str, params: Optional[dict[str, Any]],
+    ) -> bool:
+        params = params or {}
+        if method == "notifications/tools/list_changed":
+            return bool(filters.get("toolsListChanged"))
+        if method == "notifications/resources/list_changed":
+            return bool(filters.get("resourcesListChanged"))
+        if method == "notifications/resources/updated":
+            uris = filters.get("resourceSubscriptions") or []
+            return str(params.get("uri") or "") in [str(u) for u in uris]
+        return False
+
+    @staticmethod
+    def format_notification(
+        sub_id: Any, method: str, params: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        return {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {
+                **(params or {}),
+                "_meta": {
+                    "io.modelcontextprotocol/subscriptionId": sub_id,
+                },
+            },
+        }
+
     def publish(self, method: str, params: Optional[dict[str, Any]] = None) -> int:
-        """Queue a notification to every matching subscription. Returns count."""
+        """Queue a notification locally to every matching subscription."""
         sent = 0
         params = params or {}
         for sub in list(self._subs):
-            filters = sub.filters
-            if method == "notifications/tools/list_changed":
-                if not filters.get("toolsListChanged"):
-                    continue
-            elif method == "notifications/resources/list_changed":
-                if not filters.get("resourcesListChanged"):
-                    continue
-            elif method == "notifications/resources/updated":
-                uris = filters.get("resourceSubscriptions") or []
-                if str(params.get("uri") or "") not in [str(u) for u in uris]:
-                    continue
-            message = {
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": {
-                    **params,
-                    "_meta": {
-                        "io.modelcontextprotocol/subscriptionId": sub.sub_id,
-                    },
-                },
-            }
-            sub.queue.put_nowait(message)
+            if not self.matches(sub.filters, method, params):
+                continue
+            sub.queue.put_nowait(self.format_notification(sub.sub_id, method, params))
             sent += 1
         return sent
 
@@ -455,11 +469,13 @@ HUB = SubscriptionHub()
 
 
 def publish_resource_updated(uri: str) -> int:
-    return HUB.publish("notifications/resources/updated", {"uri": uri})
+    """Persist a resource-updated event for durable/cross-process delivery."""
+    return TASKS.record_event("notifications/resources/updated", {"uri": uri})
 
 
 def publish_tools_list_changed() -> int:
-    return HUB.publish("notifications/tools/list_changed", {})
+    """Persist a tools-list-changed event for durable/cross-process delivery."""
+    return TASKS.record_event("notifications/tools/list_changed", {})
 
 
 # ---------------------------------------------------------------------------
@@ -499,10 +515,12 @@ class TaskRecord:
     params: dict[str, Any]
     meta: dict[str, Any]
     auth: Optional[AuthContext]
-    protocol: "McpProtocol2026"
+    protocol: Optional["McpProtocol2026"] = None
+    store: Optional["TaskStore"] = None
     status: str = "working"
     status_message: Optional[str] = None
     created_at: str = field(default_factory=_now_iso)
+    created_epoch: float = field(default_factory=time.time)
     last_updated_at: str = field(default_factory=_now_iso)
     ttl_ms: int = TASK_TTL_MS
     poll_interval_ms: int = TASK_POLL_INTERVAL_MS
@@ -511,6 +529,13 @@ class TaskRecord:
     input_requests: Optional[dict[str, Any]] = None
     mrtr_state_data: Optional[dict[str, Any]] = None
     runner: Optional[asyncio.Task] = None
+
+    def _save(self) -> None:
+        if self.store is not None:
+            try:
+                self.store.persist(self)
+            except Exception:  # noqa: BLE001 - persistence failure must not crash the runner
+                log.warning("Failed to persist MCP task %s", self.task_id, exc_info=True)
 
     def seed(self) -> dict[str, Any]:
         return {
@@ -552,16 +577,20 @@ class TaskRecord:
             self.last_updated_at = _now_iso()
             if kind == "input_required":
                 self.status = "input_required"
+                self.status_message = "Waiting for client input"
                 self.input_requests = payload.get("inputRequests") or {}
                 self.mrtr_state_data = new_state
                 self.result = None
             else:
                 self.status = "completed"
+                self.status_message = None
                 self.result = _result_payload(payload)
                 self.input_requests = None
         except asyncio.CancelledError:
             self.status = "cancelled"
+            self.status_message = "Task cancelled"
             self.last_updated_at = _now_iso()
+            self._save()
             raise
         except RpcError as exc:
             self.status = "failed"
@@ -577,6 +606,7 @@ class TaskRecord:
             self.status_message = "Task execution failed"
             self.error = {"code": -32603, "message": str(exc)}
             self.last_updated_at = _now_iso()
+        self._save()
 
     def update(self, input_responses: dict[str, Any]) -> None:
         if self.status != "input_required":
@@ -584,6 +614,7 @@ class TaskRecord:
         self.status = "working"
         self.status_message = None
         self.last_updated_at = _now_iso()
+        self._save()
         self.runner = asyncio.create_task(self._run(input_responses=input_responses))
 
     def cancel(self) -> None:
@@ -592,12 +623,250 @@ class TaskRecord:
         if self.runner is not None and not self.runner.done():
             self.runner.cancel()
         self.status = "cancelled"
+        self.status_message = "Task cancelled"
         self.last_updated_at = _now_iso()
+        self._save()
+
+
+def _task_db_path() -> str:
+    """SQLite path for durable MCP task state.
+
+    ``JAMBU_MCP_TASK_DB`` overrides; otherwise the engine database path
+    (``JAMBU_DB_PATH`` / ``rag_data.db``) is reused so a deployed engine has
+    one backup/retention story.
+    """
+    return (
+        (os.environ.get("JAMBU_MCP_TASK_DB") or "").strip()
+        or (os.environ.get("JAMBU_DB_PATH") or "").strip()
+        or "rag_data.db"
+    )
+
+
+_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS mcp_tasks (
+        task_id TEXT PRIMARY KEY,
+        tool TEXT NOT NULL,
+        arguments_json TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        meta_json TEXT NOT NULL,
+        auth_json TEXT,
+        status TEXT NOT NULL,
+        status_message TEXT,
+        created_at TEXT NOT NULL,
+        created_epoch REAL NOT NULL,
+        last_updated_at TEXT NOT NULL,
+        ttl_ms INTEGER NOT NULL,
+        poll_interval_ms INTEGER NOT NULL,
+        result_json TEXT,
+        error_json TEXT,
+        input_requests_json TEXT,
+        mrtr_state_data_json TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS mcp_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at REAL NOT NULL,
+        method TEXT NOT NULL,
+        params_json TEXT NOT NULL
+    )
+    """,
+)
+
+
+def _auth_to_json(auth: Optional[AuthContext]) -> Optional[str]:
+    if auth is None:
+        return None
+    return json.dumps({
+        "principal": auth.principal,
+        "token_kind": auth.token_kind,
+        "scopes": sorted(auth.scopes) if auth.scopes is not None else None,
+    }, separators=(",", ":"))
+
+
+def _auth_from_json(raw: Optional[str]) -> Optional[AuthContext]:
+    if not raw:
+        return None
+    data = json.loads(raw)
+    scopes = data.get("scopes")
+    return AuthContext(
+        principal=str(data.get("principal") or "unknown"),
+        token_kind=str(data.get("token_kind") or "unknown"),
+        scopes=frozenset(scopes) if scopes is not None else None,
+    )
 
 
 class TaskStore:
-    def __init__(self) -> None:
+    """Durable MCP task state machine backed by SQLite.
+
+    A record is committed before ``CreateTaskResult`` is returned. On process
+    restart, ``working`` tasks (whose asyncio runner died with the old
+    process) are marked failed; ``input_required`` tasks remain resumable via
+    ``tasks/update`` because their tool, arguments, auth principal/scopes and
+    MRTR state were persisted. Terminal tasks keep their final result/error.
+    """
+
+    def __init__(self, db_path: Optional[str] = None) -> None:
         self._tasks: dict[str, TaskRecord] = {}
+        self._explicit_path = db_path
+        self._mem_conn: Optional[sqlite3.Connection] = None
+        self._lock = threading.RLock()
+        self._recover_orphaned_working()
+
+    def _resolve_path(self) -> str:
+        return self._explicit_path or _task_db_path()
+
+    @contextmanager
+    def _connect(self):
+        path = self._resolve_path()
+        if path == ":memory:":
+            with self._lock:
+                if self._mem_conn is None:
+                    conn = sqlite3.connect(":memory:", check_same_thread=False)
+                    conn.row_factory = sqlite3.Row
+                    for statement in _SCHEMA_STATEMENTS:
+                        conn.execute(statement)
+                    conn.commit()
+                    self._mem_conn = conn
+                self._ensure_schema(self._mem_conn)
+                try:
+                    yield self._mem_conn
+                    self._mem_conn.commit()
+                finally:
+                    pass
+            return
+        conn = sqlite3.connect(path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            self._ensure_schema(conn)
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _ensure_schema(conn: sqlite3.Connection) -> None:
+        for statement in _SCHEMA_STATEMENTS:
+            conn.execute(statement)
+
+    def _recover_orphaned_working(self) -> None:
+        """Mark tasks whose in-process runner died with the previous process."""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT task_id, created_epoch FROM mcp_tasks "
+                    "WHERE status = 'working'"
+                ).fetchall()
+                for row in rows:
+                    conn.execute(
+                        "UPDATE mcp_tasks SET status = 'failed', "
+                        "status_message = ?, error_json = ?, last_updated_at = ? "
+                        "WHERE task_id = ?",
+                        (
+                            "Task interrupted by server restart",
+                            json.dumps({
+                                "code": -32603,
+                                "message": (
+                                    "Task interrupted before completion "
+                                    "(server restarted)"
+                                ),
+                            }, separators=(",", ":")),
+                            _now_iso(),
+                            row["task_id"],
+                        ),
+                    )
+        except Exception:  # noqa: BLE001
+            log.warning("MCP task recovery scan failed", exc_info=True)
+
+    @staticmethod
+    def _row_params(record: TaskRecord) -> tuple:
+        return (
+            record.task_id,
+            record.tool,
+            json.dumps(record.arguments, separators=(",", ":"), default=str),
+            json.dumps(record.params, separators=(",", ":"), default=str),
+            json.dumps(record.meta, separators=(",", ":"), default=str),
+            _auth_to_json(record.auth),
+            record.status,
+            record.status_message,
+            record.created_at,
+            float(record.created_epoch),
+            record.last_updated_at,
+            int(record.ttl_ms),
+            int(record.poll_interval_ms),
+            json.dumps(record.result, separators=(",", ":"), default=str)
+            if record.result is not None else None,
+            json.dumps(record.error, separators=(",", ":"), default=str)
+            if record.error is not None else None,
+            json.dumps(record.input_requests, separators=(",", ":"), default=str)
+            if record.input_requests is not None else None,
+            json.dumps(record.mrtr_state_data, separators=(",", ":"), default=str)
+            if record.mrtr_state_data is not None else None,
+        )
+
+    def persist(self, record: TaskRecord) -> None:
+        sql = """
+            INSERT OR REPLACE INTO mcp_tasks (
+                task_id, tool, arguments_json, params_json, meta_json, auth_json,
+                status, status_message, created_at, created_epoch,
+                last_updated_at, ttl_ms, poll_interval_ms, result_json,
+                error_json, input_requests_json, mrtr_state_data_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            conn.execute(sql, self._row_params(record))
+
+    def _inflate(self, row: sqlite3.Row) -> TaskRecord:
+        def load(name: str) -> Any:
+            raw = row[name]
+            return json.loads(raw) if raw else None
+
+        return TaskRecord(
+            task_id=row["task_id"],
+            tool=row["tool"],
+            arguments=load("arguments_json") or {},
+            params=load("params_json") or {},
+            meta=load("meta_json") or {},
+            auth=_auth_from_json(row["auth_json"]),
+            store=self,
+            status=row["status"],
+            status_message=row["status_message"],
+            created_at=row["created_at"],
+            created_epoch=float(row["created_epoch"]),
+            last_updated_at=row["last_updated_at"],
+            ttl_ms=int(row["ttl_ms"]),
+            poll_interval_ms=int(row["poll_interval_ms"]),
+            result=load("result_json"),
+            error=load("error_json"),
+            input_requests=load("input_requests_json"),
+            mrtr_state_data=load("mrtr_state_data_json"),
+        )
+
+    def _load(self, task_id: str) -> Optional[TaskRecord]:
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM mcp_tasks WHERE task_id = ?", (task_id,),
+                ).fetchone()
+        except Exception:  # noqa: BLE001
+            log.warning("MCP task load failed for %s", task_id, exc_info=True)
+            return None
+        if row is None:
+            return None
+        return self._inflate(row)
+
+    def _expire_if_needed(self, record: TaskRecord) -> None:
+        if record.status not in ("working", "input_required"):
+            return
+        expires = record.created_epoch + max(record.ttl_ms, 0) / 1000.0
+        if time.time() <= expires:
+            return
+        record.status = "failed"
+        record.status_message = "Task TTL expired"
+        record.error = {"code": -32603, "message": "Task TTL expired"}
+        record.last_updated_at = _now_iso()
+        record._save()
 
     def create(
         self,
@@ -612,20 +881,79 @@ class TaskStore:
         task_id = f"tsk_{uuid.uuid4().hex}"
         record = TaskRecord(
             task_id=task_id, tool=tool, arguments=arguments, params=params,
-            meta=meta, auth=auth, protocol=protocol,
+            meta=meta, auth=auth, protocol=protocol, store=self,
         )
+        # Durable before returning CreateTaskResult: tasks/get must resolve.
+        self.persist(record)
         self._tasks[task_id] = record
         record.start()
         return record
 
     def get(self, task_id: str) -> Optional[TaskRecord]:
-        return self._tasks.get(task_id)
+        record = self._tasks.get(task_id)
+        if record is None:
+            record = self._load(task_id)
+            if record is not None:
+                self._tasks[task_id] = record
+        if record is not None:
+            self._expire_if_needed(record)
+        return record
 
     def clear(self) -> None:
         for record in list(self._tasks.values()):
             if record.runner is not None and not record.runner.done():
                 record.runner.cancel()
         self._tasks.clear()
+        try:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM mcp_tasks")
+                conn.execute("DELETE FROM mcp_events")
+        except Exception:  # noqa: BLE001
+            log.debug("MCP task table clear failed", exc_info=True)
+
+    # -- durable subscription notification log -----------------------------
+    def record_event(self, method: str, params: Optional[dict[str, Any]] = None) -> int:
+        """Persist a notification event for cross-process subscription polling."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT INTO mcp_events (created_at, method, params_json) "
+                "VALUES (?, ?, ?)",
+                (
+                    time.time(), method,
+                    json.dumps(params or {}, separators=(",", ":"), default=str),
+                ),
+            )
+            # Bound storage: retain the most recent 2000 events.
+            conn.execute(
+                "DELETE FROM mcp_events WHERE id <= "
+                "(SELECT COALESCE(MAX(id), 0) - 2000 FROM mcp_events)"
+            )
+            return int(cursor.lastrowid or 0)
+
+    def latest_event_id(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM mcp_events"
+            ).fetchone()
+            return int(row["max_id"] if row else 0)
+
+    def events_after(
+        self, after_id: int, limit: int = 200,
+    ) -> list[tuple[int, str, dict[str, Any]]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, method, params_json FROM mcp_events "
+                "WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (int(after_id), int(limit)),
+            ).fetchall()
+        events = []
+        for row in rows:
+            try:
+                params = json.loads(row["params_json"] or "{}")
+            except Exception:  # noqa: BLE001
+                params = {}
+            events.append((int(row["id"]), str(row["method"]), params))
+        return events
 
 
 TASKS = TaskStore()
@@ -655,7 +983,10 @@ def server_capabilities() -> dict[str, Any]:
         "tools": {"listChanged": False},
         "resources": {"subscribe": True, "listChanged": False},
         "prompts": {"listChanged": False},
-        "extensions": {TASKS_EXTENSION: {}},
+        "extensions": {
+            TASKS_EXTENSION: {},
+            "io.modelcontextprotocol/ui": {},
+        },
     }
 
 
@@ -1060,6 +1391,8 @@ class McpProtocol2026:
             record = TASKS.get(task_id)
             if record is None:
                 raise RpcError(-32602, f"Unknown task: {task_id}", data={"taskId": task_id})
+            if record.protocol is None:
+                record.protocol = self
             record.update(responses)
             result = _result_payload({})
             return req_id, {"jsonrpc": "2.0", "id": req_id, "result": result}, 200, None, None
@@ -1103,12 +1436,33 @@ class McpProtocol2026:
                     ).encode("utf-8")
 
                 try:
+                    try:
+                        cursor = TASKS.latest_event_id()
+                    except Exception:  # noqa: BLE001
+                        cursor = 0
+                    last_keepalive = time.monotonic()
                     yield sse(ack)
                     while True:
                         try:
-                            message = await asyncio.wait_for(sub.queue.get(), timeout=15.0)
+                            message = await asyncio.wait_for(
+                                sub.queue.get(), timeout=0.15,
+                            )
                         except asyncio.TimeoutError:
-                            yield b": keep-alive\r\n\r\n"
+                            # Poll the durable event log so events published by
+                            # another worker/process reach this stream too.
+                            try:
+                                events = TASKS.events_after(cursor)
+                            except Exception:  # noqa: BLE001
+                                events = []
+                            for ev_id, ev_method, ev_params in events:
+                                cursor = max(cursor, ev_id)
+                                if HUB.matches(sub.filters, ev_method, ev_params):
+                                    yield sse(HUB.format_notification(
+                                        sub.sub_id, ev_method, ev_params,
+                                    ))
+                            if time.monotonic() - last_keepalive >= 15.0:
+                                yield b": keep-alive\r\n\r\n"
+                                last_keepalive = time.monotonic()
                             continue
                         if message is None:
                             break
@@ -1360,6 +1714,9 @@ class McpProtocol2026:
                     }
                 else:
                     item = {"uri": uri, "mimeType": mime, "text": str(content)}
+                entry_meta = getattr(entry, "meta", None)
+                if isinstance(entry_meta, dict) and entry_meta:
+                    item["_meta"] = entry_meta
                 contents.append(item)
         if not contents:
             raise RpcError(-32602, "Resource not found", data={"uri": uri})

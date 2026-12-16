@@ -24,6 +24,9 @@ Environment:
   JAMBU_MCP_RESOURCE_URI canonical MCP resource URI (default <base>/mcp)
   JAMBU_MCP_ISSUER       authorization server issuer identifier
   JAMBU_MCP_OAUTH_SECRET HMAC secret for HS256 JWT access tokens
+  JAMBU_MCP_OAUTH_JWKS   inline JWKS JSON for RS/PS/ES/EdDSA access tokens
+  JAMBU_MCP_OAUTH_JWKS_FILE  path to a JWKS JSON document
+  JAMBU_MCP_OAUTH_JWKS_URI   remote JWKS URL (cached for 5 minutes)
   JAMBU_MCP_SCOPES       comma-separated scopes_supported override
 """
 from __future__ import annotations
@@ -34,6 +37,7 @@ import hmac
 import json
 import os
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
 
@@ -185,11 +189,16 @@ def authorization_server_metadata(request_base: Optional[str] = None) -> dict[st
             as_issuer = f"{parsed[0]}://{parsed[1].split('/', 1)[0]}/oauth"
         else:
             as_issuer = f"{base}/oauth"
+    jwks_uri = (
+        (os.environ.get("JAMBU_MCP_OAUTH_JWKS_URI") or "").strip()
+        or f"{as_issuer}/jwks.json"
+    )
     return {
         "issuer": as_issuer,
         "authorization_endpoint": f"{as_issuer}/authorize",
         "token_endpoint": f"{as_issuer}/token",
         "revocation_endpoint": f"{as_issuer}/revoke",
+        "jwks_uri": jwks_uri,
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
@@ -323,40 +332,171 @@ def parse_scopes(value: Any) -> frozenset[str]:
     return frozenset()
 
 
-def validate_jwt_access_token(
-    token: str, *, now: Optional[float] = None,
-    expected_resource: Optional[str] = None,
-    expected_issuer: Optional[str] = None,
+_JWKS_URI_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+JWKS_CACHE_TTL_SECONDS = 300.0
+ASYMMETRIC_ALGS = {
+    "RS256", "RS384", "RS512",
+    "PS256", "PS384", "PS512",
+    "ES256", "ES384", "ES512",
+    "EdDSA",
+}
+
+
+def _parse_jwks(raw: str | dict[str, Any]) -> list[dict[str, Any]]:
+    data = raw
+    if isinstance(raw, str):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise OAuthError("invalid JWKS JSON") from exc
+    if isinstance(data, dict):
+        keys = data.get("keys")
+    elif isinstance(data, list):
+        keys = data
+    else:
+        keys = None
+    if not isinstance(keys, list):
+        raise OAuthError("JWKS must contain a keys array")
+    return [key for key in keys if isinstance(key, dict)]
+
+
+def _load_jwks() -> list[dict[str, Any]]:
+    inline = (os.environ.get("JAMBU_MCP_OAUTH_JWKS") or "").strip()
+    if inline:
+        return _parse_jwks(inline)
+    path = (os.environ.get("JAMBU_MCP_OAUTH_JWKS_FILE") or "").strip()
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return _parse_jwks(handle.read())
+        except OSError as exc:
+            raise OAuthError(f"cannot read JWKS file: {exc}") from exc
+    uri = (os.environ.get("JAMBU_MCP_OAUTH_JWKS_URI") or "").strip()
+    if uri:
+        now = time.time()
+        cached = _JWKS_URI_CACHE.get(uri)
+        if cached and now - cached[0] < JWKS_CACHE_TTL_SECONDS:
+            return cached[1]
+        try:
+            with urllib.request.urlopen(uri, timeout=5.0) as resp:
+                raw = resp.read().decode("utf-8")
+        except Exception as exc:  # noqa: BLE001
+            if cached:
+                return cached[1]
+            raise OAuthError(f"cannot fetch JWKS URI: {exc}") from exc
+        keys = _parse_jwks(raw)
+        _JWKS_URI_CACHE[uri] = (now, keys)
+        return keys
+    raise OAuthError("OAuth JWKS is not configured for asymmetric tokens")
+
+
+def _select_jwk(
+    header: Mapping[str, Any], alg: str, jwks: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Verify an HS256 JWT and enforce RFC 8707 audience binding."""
-    secret = _oauth_secret()
-    if not secret:
-        raise OAuthError("OAuth JWT validation is not configured")
-    parts = token.split(".")
-    if len(parts) != 3:
-        raise OAuthError("malformed JWT")
-    header_b64, payload_b64, sig_b64 = parts
+    if alg.startswith(("RS", "PS")):
+        expected_kty = "RSA"
+    elif alg.startswith("ES"):
+        expected_kty = "EC"
+    elif alg == "EdDSA":
+        expected_kty = "OKP"
+    else:
+        raise OAuthError(f"unsupported JWT alg: {alg}")
+    candidates = []
+    for key in jwks:
+        if key.get("use") not in (None, "sig"):
+            continue
+        if key.get("kty") != expected_kty:
+            continue
+        key_alg = key.get("alg")
+        if key_alg is not None and key_alg != alg:
+            continue
+        candidates.append(key)
+    kid = header.get("kid")
+    if kid is not None:
+        candidates = [key for key in candidates if key.get("kid") == kid]
+    if not candidates:
+        raise OAuthError("no matching JWK for token")
+    if len(candidates) > 1:
+        exact = [key for key in candidates if key.get("alg") == alg]
+        if len(exact) == 1:
+            return exact[0]
+        raise OAuthError("ambiguous JWK selection (missing kid)")
+    return candidates[0]
+
+
+def _verify_jwt_bytes(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        header_b64, payload_b64, _sig_b64 = token.split(".")
+    except ValueError as exc:
+        raise OAuthError("malformed JWT") from exc
     try:
         header = json.loads(_b64url_decode(header_b64))
         claims = json.loads(_b64url_decode(payload_b64))
     except (ValueError, json.JSONDecodeError) as exc:
         raise OAuthError("malformed JWT payload") from exc
-    if not isinstance(header, dict) or header.get("alg") != "HS256":
-        raise OAuthError("unsupported JWT alg (HS256 required)")
+    if not isinstance(header, dict):
+        raise OAuthError("malformed JWT header")
     if not isinstance(claims, dict):
         raise OAuthError("malformed JWT claims")
-    expected_sig = hmac.new(
-        secret.encode("utf-8"),
-        f"{header_b64}.{payload_b64}".encode("ascii"),
-        hashlib.sha256,
-    ).digest()
-    try:
-        actual_sig = _b64url_decode(sig_b64)
-    except OAuthError as exc:
-        raise OAuthError("malformed JWT signature") from exc
-    if not hmac.compare_digest(expected_sig, actual_sig):
-        raise OAuthError("invalid token signature")
+    alg = header.get("alg")
+    if not isinstance(alg, str) or alg == "none":
+        raise OAuthError("unsupported JWT alg (unsigned tokens rejected)")
 
+    if alg == "HS256":
+        secret = _oauth_secret()
+        if not secret:
+            raise OAuthError("OAuth JWT validation is not configured")
+        try:
+            sig_b64 = token.split(".")[2]
+            expected_sig = hmac.new(
+                secret.encode("utf-8"),
+                f"{header_b64}.{payload_b64}".encode("ascii"),
+                hashlib.sha256,
+            ).digest()
+            actual_sig = _b64url_decode(sig_b64)
+        except OAuthError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise OAuthError("malformed JWT signature") from exc
+        if not hmac.compare_digest(expected_sig, actual_sig):
+            raise OAuthError("invalid token signature")
+        return header, claims
+
+    if alg not in ASYMMETRIC_ALGS:
+        raise OAuthError(f"unsupported JWT alg: {alg}")
+    try:
+        import jwt as pyjwt
+    except ImportError as exc:  # pragma: no cover - dependency check
+        raise OAuthError("PyJWT is required for asymmetric OAuth tokens") from exc
+    jwk = _select_jwk(header, alg, _load_jwks())
+    try:
+        key = pyjwt.PyJWK(jwk, algorithm=alg).key
+        verified = pyjwt.decode(
+            token, key, algorithms=[alg],
+            options={
+                "verify_signature": True,
+                "verify_exp": False,
+                "verify_nbf": False,
+                "verify_aud": False,
+                "verify_iss": False,
+                "require": [],
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise OAuthError("invalid token signature") from exc
+    if not isinstance(verified, dict):
+        raise OAuthError("malformed JWT claims")
+    return header, verified
+
+
+def validate_jwt_access_token(
+    token: str, *, now: Optional[float] = None,
+    expected_resource: Optional[str] = None,
+    expected_issuer: Optional[str] = None,
+) -> dict[str, Any]:
+    """Verify a signed JWT (HS256 or JWKS-backed asymmetric) and enforce
+    RFC 8707 audience binding."""
+    _header, claims = _verify_jwt_bytes(token)
     now_ts = time.time() if now is None else now
     exp = claims.get("exp")
     if exp is not None:

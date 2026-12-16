@@ -10,10 +10,7 @@ automatically syncs knowledge to the permanent Memory Bridge (:8095).
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
-import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -22,7 +19,6 @@ from urllib.parse import urlparse
 
 from backend.core.security import is_safe_file_url, is_safe_url
 from backend.modules.antibot_detector import AntiBotDetector
-from backend.modules.browser_agent_errors import SessionRefused
 from backend.modules.browser_agent_service import get_browser_agent_service
 
 log = logging.getLogger("jambu.swarm")
@@ -247,7 +243,7 @@ class SwarmOrchestrator:
                         try:
                             await svc.close(session.id)
                         except Exception:
-                            pass
+                            log.debug("swarm worker session close failed", exc_info=True)
                 return worker_res
 
         # Run all workers

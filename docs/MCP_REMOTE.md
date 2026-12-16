@@ -32,7 +32,8 @@ Auth accepts:
 
 - `Authorization: Bearer <key>` — an engine API key
   (`POST /api-keys/create`), the static `JAMBU_MCP_TOKEN`, or a signed OAuth
-  access token (HS256 JWT with RFC 8707 audience binding); or
+  access token (HS256 or JWKS-backed asymmetric JWT with RFC 8707 audience
+  binding); or
 - `X-API-Key: <key>` (same opaque credentials).
 
 Opaque static/API-key credentials are unrestricted for backward compatibility;
@@ -122,6 +123,14 @@ Servers no longer send server-initiated requests. Instead:
   `completed` (with the final `CallToolResult`) / `failed` (JSON-RPC error) /
   `cancelled`. `tasks/update` acknowledges `inputResponses` and resumes a task
   waiting on MRTR input; `tasks/cancel` cancels it. `tasks/list` is removed.
+- **Durable state.** Tasks persist in SQLite (`mcp_tasks` table, in
+  `JAMBU_MCP_TASK_DB` or the engine database path) before
+  `CreateTaskResult` is returned, so `tasks/get` resolves immediately and
+  terminal results/errors survive process restart. On startup, orphaned
+  `working` tasks are marked `failed` (`Task interrupted by server restart`);
+  `input_required` tasks remain resumable through `tasks/update` because tool
+  arguments, auth principal/scopes, MRTR requests and state are persisted.
+  Expired active tasks fail with `Task TTL expired`.
 
 ### Resources and subscriptions
 
@@ -135,6 +144,20 @@ protocol eras:
 | `jambu://mcp/tools/{name}` | One tool's full definition/schemas (template) |
 | `jambu://mcp/health` | Health/version/profile JSON |
 | `jambu://mcp/protocol` | Protocol versions, capabilities, OAuth metadata URLs |
+| `ui://jambubrowser/tool-view` | MCP Apps interactive tool/approval view (`text/html;profile=mcp-app`) |
+
+**MCP Apps UI extension.** `server/discover` advertises
+`io.modelcontextprotocol/ui`; tools `browser_session_act`,
+`browser_session_act_batch`, `browser_session_snapshot` and `browser_task`
+carry `_meta.ui = {resourceUri: "ui://jambubrowser/tool-view", visibility:
+["model", "app"]}`. The UI resource is a self-contained HTML5 document with
+restrictive `_meta.ui` CSP (empty connect/resource/frame/base domains),
+empty permissions and `prefersBorder: true`; it implements the `postMessage`
+JSON-RPC lifecycle (`ui/initialize` → `ui/notifications/initialized`,
+renders `ui/notifications/tool-input` / `tool-result` with `textContent`,
+reports size changes) and falls back cleanly to text on hosts without UI
+support. Resource `ReadResourceContents` metadata is propagated as
+`contents[0]._meta.ui` in 2026 responses.
 
 `subscriptions/listen` opens an SSE response stream. The first message is
 `notifications/subscriptions/acknowledged` with only the notification types
@@ -142,8 +165,12 @@ the server supports (`toolsListChanged`, `resourcesListChanged`,
 `resourceSubscriptions`; unsupported filters are omitted). Every notification
 carries `_meta.io.modelcontextprotocol/subscriptionId` = the listen request ID.
 `backend.mcp_protocol.publish_resource_updated(uri)` and
-`publish_tools_list_changed()` push to matching subscriptions. Keep-alive
-comments are emitted on quiet streams.
+`publish_tools_list_changed()` append to the durable `mcp_events` SQLite log
+(retaining the recent 2000 events); active streams poll that log in addition
+to an in-process queue, so events published by another worker/process reach
+matching subscriptions. Subscription filters themselves remain request-scoped
+per the 2026-07-28 spec (a reconnect must re-send `subscriptions/listen`).
+Keep-alive comments are emitted on quiet streams.
 
 ### OAuth 2.1 resource-server binding
 
@@ -154,20 +181,28 @@ comments are emitted on quiet streams.
 - **RFC 8707**: signed access tokens must carry an `aud` matching this server's
   canonical resource URI (`JAMBU_MCP_RESOURCE_URI`, default
   `<public-url>/mcp`). Wrong audience is rejected at the auth gate.
+  Supported JWT algorithms: HS256 (`JAMBU_MCP_OAUTH_SECRET`) and asymmetric
+  RS256/384/512, PS256/384/512, ES256/384/512, EdDSA verified against a JWKS
+  from `JAMBU_MCP_OAUTH_JWKS` (inline JSON), `JAMBU_MCP_OAUTH_JWKS_FILE`, or
+  `JAMBU_MCP_OAUTH_JWKS_URI` (cached 5 minutes). `kid`/`kty`/`alg`/`use`
+  selection rejects ambiguous or mismatched keys; unsigned `alg: none` is
+  rejected.
 - **RFC 9207**: `backend.mcp_oauth.validate_authorization_response()` validates
   a companion authorization server's `iss` parameter by exact string
   (including required-presence when advertised); AS metadata advertises
   `authorization_response_iss_parameter_supported: true`.
 - **CIMD**: AS metadata advertises `client_id_metadata_document_supported:
-  true` (no Dynamic Client Registration required).
+  true` (no Dynamic Client Registration required) and `jwks_uri` for
+  asymmetric token verification.
 - **Scope step-up**: JWT `scope` claims gate methods (`mcp:read` for discovery/
   lists/reads/subscriptions, `mcp:tools` for tool calls/tasks, `mcp:execute`
   additionally for `execute_tool`). Missing scopes return 403
   `insufficient_scope` with the challenged scope and metadata URL.
 
-The repository does not mint tokens or run an authorization server; set
-`JAMBU_MCP_OAUTH_SECRET` and point clients at a companion issuer (or use the
-configured `JAMBU_MCP_ISSUER` metadata) to validate HS256 JWTs.
+The repository still does not mint tokens or run an authorization server;
+set `JAMBU_MCP_OAUTH_SECRET` (HS256) or configure a JWKS (asymmetric) and
+point clients at a companion issuer (or use the configured
+`JAMBU_MCP_ISSUER` metadata) to validate access tokens.
 
 ## Environment variables
 
@@ -178,10 +213,14 @@ configured `JAMBU_MCP_ISSUER` metadata) to validate HS256 JWTs.
 | `JAMBU_MCP_PUBLIC_URL` | Public origin (Server Card URLs, OAuth metadata, default resource URI) |
 | `JAMBU_MCP_RESOURCE_URI` | Canonical OAuth resource/audience URI (default `<public-url>/mcp`) |
 | `JAMBU_MCP_ISSUER` / `JAMBU_MCP_AUTH_SERVER` | Companion authorization server issuer identifier |
-| `JAMBU_MCP_OAUTH_SECRET` | HS256 secret validating OAuth JWT access tokens |
+| `JAMBU_MCP_OAUTH_SECRET` | HMAC secret validating HS256 OAuth JWT access tokens |
+| `JAMBU_MCP_OAUTH_JWKS` | Inline JWKS JSON for RS/PS/ES/EdDSA token validation |
+| `JAMBU_MCP_OAUTH_JWKS_FILE` | Path to a JWKS JSON document |
+| `JAMBU_MCP_OAUTH_JWKS_URI` | Remote JWKS URL (5-minute cache; also used in AS metadata `jwks_uri`) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
 | `JAMBU_MCP_TASK_TOOLS` | Comma-separated tool names that may run as tasks; `none` disables |
+| `JAMBU_MCP_TASK_DB` | SQLite path for durable tasks + notification events (defaults to engine DB path) |
 
 ## Run it
 
@@ -273,13 +312,18 @@ the tool names.
   lifespans of mounted sub-apps itself.
 - Requests are stateless (`stateless_http=True`) for legacy and 2026 surfaces.
   Task handles and MRTR state are explicit server-minted handles/opaque tokens,
-  not connection state; task storage is in-process with TTL metadata.
+  not connection state; task records (`mcp_tasks`) and subscription events
+  (`mcp_events`) persist in SQLite (`JAMBU_MCP_TASK_DB` or the engine DB path).
+  Subscription filters are request-scoped per spec; active SSE streams poll the
+  durable event log for cross-worker delivery.
 - `/mcp` is exempt from the engine's 30s request timeout (tool calls can
   legitimately run for minutes: audits, mesh inference).
 - Latency budget: tool calls proxy to the same engine that hosts them, so
   a remote deployment adds one network hop, nothing else.
-- Tests: `tests/test_mcp_2026.py` covers discovery, meta/version/header
-  validation (including base64 + `x-mcp-header`), structured output, MRTR
-  state integrity, tasks get/update/cancel, resources/subscriptions, JWT
-  audience/issuer/scopes and metadata endpoints. `tests/test_mcp_remote.py`
-  keeps auth, profiles, Server Card and the legacy official-client path green.
+- Tests: `tests/test_mcp_2026.py` (39 tests) covers discovery,
+  meta/version/header validation (including base64 + `x-mcp-header`),
+  structured output, MRTR state integrity, tasks get/update/cancel plus
+  durable restart/resume/recovery/event-log cases, resources/subscriptions
+  including the MCP Apps UI resource, JWT HS256/RS256/ES256/JWKS/audience/
+  issuer/scopes and metadata endpoints. `tests/test_mcp_remote.py` keeps
+  auth, profiles, Server Card and the legacy official-client path green.

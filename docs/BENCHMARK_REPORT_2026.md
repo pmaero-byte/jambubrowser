@@ -750,10 +750,68 @@ Re-ran `python scripts/bench_browser_task.py --mode scripted --json
 - Targeted tests: `tests/test_mcp_2026.py` 33 passed; combined MCP/benchmark/
   browser regression run 119 passed, 1 skipped (optional live skip condition).
 
-**Residual limits.** Task storage and subscription hub are in-process (single
-process; TTL metadata only — not durable across restarts); signed OAuth JWT
-validation supports HS256 only and the repository does not run an
-authorization server/token endpoint (metadata + resource-server validation
-only); MCP resources are read-only and MCP Apps UI resources are not provided;
-the real-model `browser_task` pass@1 remains blocked by the configured
-provider's HTTP 402 insufficient balance.
+**Residual limits.** Subscription filters are request-scoped per the
+2026-07-28 spec (reconnect requires re-sending `subscriptions/listen`; events
+are durable in `mcp_events` for cross-worker delivery); the repository does not
+run an authorization server/token endpoint (metadata + resource-server
+validation only, now HS256 and JWKS-backed asymmetric); task/subscription
+storage is SQLite-backed; MCP Apps provides one read-only interactive view
+resource (not a full app suite); the real-model `browser_task` pass@1 remains
+blocked by the configured provider's HTTP 402 insufficient balance.
+
+---
+
+## 17. Durable MCP state, JWKS OAuth, MCP Apps UI and full-suite verification (16 December 2026)
+
+**What was added.**
+
+- **Durable task store.** `TaskStore` (`backend/mcp_protocol.py`) persists
+  `mcp_tasks` rows in SQLite (`JAMBU_MCP_TASK_DB` or the engine DB path)
+  before returning `CreateTaskResult`. Terminal task results/errors survive
+  restarts; startup recovery marks orphaned `working` tasks failed
+  (`Task interrupted by server restart`); `input_required` tasks can be
+  resumed after restart via `tasks/update` using persisted arguments, auth
+  principal/scopes, MRTR requests and state; active tasks past TTL fail with
+  `Task TTL expired`.
+- **Durable cross-worker notifications.** `mcp_events` stores recent
+  notification publications (`publish_resource_updated`,
+  `publish_tools_list_changed`); `subscriptions/listen` streams poll the log
+  in addition to the local queue, delivering events written by another
+  process/worker to matching filters. Subscription filters stay
+  request-scoped per spec.
+- **OAuth JWKS/asymmetric tokens.** `backend/mcp_oauth.py` validates HS256
+  plus RS/PS/ES/EdDSA tokens from inline `JAMBU_MCP_OAUTH_JWKS`, a
+  `_FILE` path, or a cached `_URI`, with JWK `kid`/`kty`/`alg`/`use`
+  selection and metadata `jwks_uri`; ambiguous/missing keys and `alg: none`
+  are rejected.
+- **MCP Apps UI resource.** Advertises `io.modelcontextprotocol/ui`;
+  registers `ui://jambubrowser/tool-view` (`text/html;profile=mcp-app`)
+  with restrictive `_meta.ui` CSP/permissions and a self-contained
+  postMessage JSON-RPC bridge (`ui/initialize`, initialized, tool input/
+  result, size-changed), and links it via `_meta.ui.resourceUri` on the
+  browser act/snapshot/task tools. Resource read responses propagate
+  `_meta` into `contents[0]._meta`.
+- **Code health + test environment.** Removed the remaining 7 silent
+  `except: pass` handlers; installed `pytest-asyncio`, `pillow`, `solders`
+  and `pip` in the test venv.
+
+**Evidence.**
+
+- `tests/test_mcp_2026.py`: **39 passed** (adds durable completed-task
+  restart, input-required restart/resume, interrupted-task failure,
+  cross-store event log, RS256/ES256/JWKS file/sources, MCP Apps UI).
+- `tests/test_engine_lifespan.py`: **12 passed** with `pytest-asyncio`
+  installed.
+- Full backend suite (excluding live e2e/real-LLM/search/socks):
+  **3122 passed, 12 skipped, 3 failed** — all three are pre-existing
+  environment/security-test mismatches, not MCP regressions:
+  1. `test_bench.py::TestSemanticFactory::test_missing_model_degrades_to_lexical`
+     assumed `sentence-transformers` was absent, but it is installed in this
+     venv (model loaded and dense index available).
+  2. `test_desktop_endpoints.py::test_desktop_audit_pii_and_scoring` targets
+     `http://127.0.0.1:8001/health` (the engine's own surface), which the
+     engine-URL navigation rail must block.
+  3. `test_vpn.py::TestSocksSeam::test_unconfigured_vpn_leaves_httpx_untouched`
+     expects a bare `AsyncHTTPTransport`; `make_async_client()` now wraps it
+     in `GuardedAsyncTransport` to enforce the egress policy.
+- Scripted benchmark unchanged: **20/20 core, 3/3 safety, 2/2 probes**.

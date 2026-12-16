@@ -417,7 +417,7 @@ class BrowserSession:
             from backend.modules.antibot_detector import AntiBotDetector
             await AntiBotDetector.inject_stealth(self._context)
         except Exception:
-            pass
+            log.debug("anti-bot stealth injection skipped", exc_info=True)
 
     async def _block_trackers(self):
         """Block known tracking domains."""
