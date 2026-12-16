@@ -233,3 +233,101 @@ work before anyone gates hard on `high`.
 - Competitor pricing/features are vendor-documented claims (Nov–Dec 2026),
   not measurements. Benchmark scores quoted from `docs/research/notes/browser-science-2026/benchmarks.md`
   carry that report's evidence grades.
+
+---
+
+## 9. Follow-up tranche — 16 December 2026 (locally measured)
+
+Implemented and measured the P1/P2 extraction and safety items from §7
+(#3 main-content mode, #4 injection precision, #5 international phone
+validation, #7 link-token diet) and investigated #8 (`<template>` loss).
+Reproduce with:
+
+```bash
+python scripts/bench_web_extract.py --cache-dir /tmp/jambu-bench
+pytest tests/test_web_extract_advanced.py tests/test_web_extract.py tests/test_mcp_web_extract.py -q
+```
+
+The eight pages were re-fetched on 16 Dec 2026 and cached; methods and the
+all-visible-text recall reference are unchanged from §2. `main` now means
+opt-in `main_only=true` (isolate `<main>`/`role=main`/`<article>`, prune
+link-dense and boilerplate subtrees). `reference` dedups URLs into `[n]: url`
+definitions with same-origin URLs made root-relative; `plain` keeps link text
+only. Both keep `links` and AX tree hrefs full — the diet affects Markdown
+tokens only.
+
+| Page | raw tok | full·inline | full·reference | full·plain | main·inline | main·plain | Trafilatura |
+|---|---|---|---|---|---|---|---|
+| iana | 2,146 | 807 · R0.81 | 796 · R0.81 | 642 · R0.79 | 583 · R0.68 | 501 · R0.66 | 502 · R0.66 |
+| example | 145 | 39 · R0.93 | 39 · R0.93 | 39 · R0.93 | 39 · R0.93 | 39 · R0.93 | 39 · R0.93 |
+| wiki | 167,266 | 33,813 · R0.95 | 31,895 · R0.95 | 17,932 · R0.92 | 16,190 · R0.62 | 10,486 · R0.57 | 15,858 · R0.83 |
+| hn | 8,213 | 1,420 · R1.00 | 1,391 · R0.99 | 1,327 · R0.99 | 1,420 · R1.00 | 1,327 · R0.99 | 1,014 · R1.00 |
+| python | 10,311 | 2,259 · R0.92 | 1,985 · R0.92 | 975 · R0.81 | 449 · R0.33 | 343 · R0.30 | 312 · R0.28 |
+| mdn | 55,821 | 4,567 · R0.62 | 4,196 · R0.62 | 2,830 · R0.56 | 3,703 · R0.58 | 2,630 · R0.53 | 2,651 · R0.53 |
+| quotes | 2,756 | 1,079 · R0.99 | 805 · R0.99 | 422 · R0.99 | 1,079 · R0.99 | 422 · R0.99 | 405 · R0.96 |
+| scrape | 50,927 | 5,549 · R0.81 | 5,546 · R0.81 | 5,529 · R0.81 | 5,549 · R0.81 | 5,529 · R0.81 | 116 · R0.03 |
+| **mean tokens** | — | 6,192 | 5,832 | 3,712 | 3,626 | 2,660 | 2,612* |
+
+\* Trafilatura mean token count from this run (not in the script's summary
+row); its mean recall is 0.652 vs 0.878 full·inline, 0.743 main·inline and
+0.723 main·plain. `main·plain` matches Trafilatura's mean tokens at +7.1
+points mean recall on this 8-page corpus.
+
+### Findings
+
+1. **Link diet (verified locally).** `full·plain` cuts mean Markdown tokens
+   40.0% (6,192 → 3,712) for a mean recall change of 0.028 (0.878 → 0.850);
+   `reference` cuts 5.8% with no mean recall change. The diet is largest
+   where URLs dominate: quotes −60.9%, python −56.8%, wiki −47.0%. Link
+   targets remain available in `links`/AX tree, so this is a Markdown-payload
+   economy, not loss of link data.
+2. **Main-content mode (verified locally).** `main·inline` cuts mean tokens
+   41.4% (6,192 → 3,626) and wiki 52.1% (33,813 → 16,190); `main·plain`
+   cuts mean 57.0% (→ 2,660) and wiki 69.0% (→ 10,486). Recall cost on the
+   all-visible-text reference is deliberate boilerplate removal: wiki
+   R0.95 → R0.62 (references, external links, navboxes), python R0.92 →
+   R0.33 (article root excludes the site's non-article text), while pages
+   with no semantic root fall back unchanged (`scope: full`).
+3. **Roadmap §7 #3 target checked honestly.** Target was "Wikipedia tokens
+   halved at ≤0.03 recall cost". Against this report's all-visible-text
+   metric, `main·inline` halves wiki tokens (16,190 ≤ 16,906) but pays
+   R0.95 → R0.62; `full·plain` pays only R0.95 → R0.92 (≤0.03 cost) but lands
+   at 17,932 tokens, 6.1% above the 16,906 halving line. The visible
+   reference text alone is ~19.0k tokens under `ceil(chars/4)`, so removing
+   URLs already puts the payload near the floor; the remaining 1,026 tokens
+   can only come from visible boilerplate, which spends the recall budget.
+   The two goals are therefore in tension under this metric; we publish both
+   trade-offs rather than tuning to the metric.
+4. **Injection-scanner precision (verified locally).** `role_reassignment`
+   now requires an actual role/mode target (so "You are now subscribed…" is
+   not high severity); `system_prompt_probe` applies negative-context rules
+   for library/collection/example/template/guide mentions unless a
+   second-person possessive or extraction context is present;
+   `new_instructions` dropped generic "new task". Expanded corpus pinned in
+   `tests/test_web_extract_advanced.py`: **12/12 attacks detected, 0/11
+   benign controls flagged** (previously 8/8 attacks with 2/4 benign false
+   positives).
+5. **International PII scrubbing (verified locally).** Phone candidates are
+   validated by assigned ITU-T E.164 country calling code and national-number
+   length (plus NANP area/exchange rules), not regex breadth alone.
+   Previously-missed `+44 20 7946 0958` and formats for +91, +86, +33, +49,
+   +972, +54 and +234 are redacted; **9/9 valid formats redacted, 8/8
+   decimals, versions, dates, prices, invalid country codes, invalid lengths
+   and order numbers preserved** (corpus in the same test file; invalid
+   `+999…` candidates are consumed whole so their tail is not re-matched as
+   a local number).
+6. **`<template>` investigation — no code change (verified locally).** MDN's
+   raw HTML has 23 `<template>` blocks; excluding template text from the
+   recall reference changes MDN recall only from 0.623 to 0.625 (8 words).
+   The real MDN gap is navigation/header/sidebar chrome in the
+   all-visible-text reference: excluding `<nav>` from the reference raises
+   MDN recall to 0.987, and also `<header>/<footer>/<aside>` raises it to
+   0.998. Skipping inert `<template>` content is therefore correct per HTML
+   semantics; template text is not visible content unless script rendered it
+   into the DOM (in which case the rendered nodes are what the extractor
+   sees).
+7. **API/MCP surface.** `main_only` and `link_style` are wired through
+   `/v1/web/extract`, `/v1/web/batch`, `/v1/web/tool-schema` and the
+   `web_extract_page` / `web_extract_batch` MCP tools (defaults unchanged:
+   `main_only=false`, `link_style=inline`), with result fields
+   `content_scope`, `pruned_elements`, `main_only`, `link_style`.

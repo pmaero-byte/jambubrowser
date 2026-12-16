@@ -640,6 +640,10 @@ class WebExtractRequest(BaseModel):
     # "never" preserves the deterministic fast path. "auto"/"always" reuse
     # the fetcher's existing JS-shell escalation for client-rendered pages.
     render: str = PField("never", pattern="^(never|auto|always)$")
+    # Opt-in article mode: isolate <main>/<article> and prune boilerplate.
+    main_only: bool = False
+    # Markdown link verbosity: inline (default), reference (dedup) or plain.
+    link_style: str = PField("inline", pattern="^(inline|reference|plain)$")
 
 
 class WebBatchExtractRequest(BaseModel):
@@ -647,6 +651,8 @@ class WebBatchExtractRequest(BaseModel):
     scrub_pii: bool = True
     max_tokens: Optional[int] = None
     render: str = PField("never", pattern="^(never|auto|always)$")
+    main_only: bool = False
+    link_style: str = PField("inline", pattern="^(inline|reference|plain)$")
 
 
 def _validate_max_tokens(max_tokens: Optional[int]) -> None:
@@ -655,7 +661,9 @@ def _validate_max_tokens(max_tokens: Optional[int]) -> None:
 
 
 async def _web_extract_one(url_raw: str, scrub_pii_flag: bool,
-                           max_tokens: Optional[int], render: str) -> Dict[str, Any]:
+                           max_tokens: Optional[int], render: str,
+                           main_only: bool = False,
+                           link_style: str = "inline") -> Dict[str, Any]:
     """Guard, fetch and extract one URL. Raises HTTPException / fetch errors."""
     seed = _guard(url_raw)
     fetched = await _fetch_page(seed, render, 0.0)
@@ -666,6 +674,7 @@ async def _web_extract_one(url_raw: str, scrub_pii_flag: bool,
     result = extract_web_page(
         body or "", seed,
         scrub_pii=scrub_pii_flag, max_tokens=max_tokens, final_url=seed,
+        main_only=main_only, link_style=link_style,
     )
     result.update({
         "success": status == 200,
@@ -700,7 +709,10 @@ async def web_extract(req: WebExtractRequest):
         raise HTTPException(status_code=400, detail="url is required")
     _validate_max_tokens(req.max_tokens)
     try:
-        return await _web_extract_one(req.url, req.scrub_pii, req.max_tokens, req.render)
+        return await _web_extract_one(
+            req.url, req.scrub_pii, req.max_tokens, req.render,
+            main_only=req.main_only, link_style=req.link_style,
+        )
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 — boundary mapping, see _map_fetch_error
@@ -721,7 +733,10 @@ async def web_batch_extract(req: WebBatchExtractRequest):
 
     async def _one(raw: str) -> Dict[str, Any]:
         try:
-            result = await _web_extract_one(raw, req.scrub_pii, req.max_tokens, req.render)
+            result = await _web_extract_one(
+                raw, req.scrub_pii, req.max_tokens, req.render,
+                main_only=req.main_only, link_style=req.link_style,
+            )
             return {"ok": True, "url": raw, "result": result}
         except HTTPException as exc:
             return {"ok": False, "url": raw, "error": exc.detail,
@@ -760,6 +775,11 @@ async def web_tool_schema(request: Request):
                           "description": "Redact emails, phones, SSNs, cards and common API keys/tokens."},
             "max_tokens": {"type": "integer", "minimum": 1,
                            "description": "Optional cap on returned Markdown tokens; omit for the full page."},
+            "main_only": {"type": "boolean", "default": False,
+                          "description": "Opt-in article mode: isolate <main>/<article> and prune link-dense boilerplate."},
+            "link_style": {"type": "string", "enum": ["inline", "reference", "plain"],
+                           "default": "inline",
+                           "description": "inline Markdown links (default), dedup reference-style, or plain link text only."},
         },
         "required": ["url"],
         "additionalProperties": False,
@@ -772,6 +792,9 @@ async def web_tool_schema(request: Request):
                      "description": "Public URLs to extract in parallel (max 5)."},
             "scrub_pii": {"type": "boolean", "default": True},
             "max_tokens": {"type": "integer", "minimum": 1},
+            "main_only": {"type": "boolean", "default": False},
+            "link_style": {"type": "string", "enum": ["inline", "reference", "plain"],
+                           "default": "inline"},
         },
         "required": ["urls"],
         "additionalProperties": False,

@@ -342,7 +342,8 @@ applies (`Authorization: Bearer <jambu_...>` from non-loopback peers).
 ### POST /v1/web/extract
 
 ```json
-{"url": "https://example.com/page", "scrub_pii": true, "max_tokens": 4000}
+{"url": "https://example.com/page", "scrub_pii": true, "max_tokens": 4000,
+ "main_only": false, "link_style": "inline"}
 ```
 
 `url` required (missing → 400); `scrub_pii` defaults to `true`;
@@ -352,24 +353,40 @@ transport re-checks every redirect hop against the egress policy.
 Optional `render`: `"never"` (default, deterministic fast path), `"auto"`
 or `"always"` to reuse the fetcher's JS-shell browser escalation.
 
+Optional `main_only` (default `false`): isolate the semantic content root
+(`<main>`, `role="main"`, or `<article>`) and deterministically prune
+boilerplate inside it — link-dense menus/sidebars, boilerplate class/id
+tokens, and reference/external-link apparatus. Pages with no semantic root
+keep the whole document (`content_scope: "full"`); the result reports
+`content_scope` (`main`/`article`/`full`) and `pruned_elements`.
+
+Optional `link_style` (default `"inline"`): `"reference"` renders deduped
+reference-style links (`[text][n]` + one `[n]: url` definition per unique
+URL, same-origin URLs root-relative); `"plain"` renders link text without
+inline URLs. Both keep the full `links` list and AX tree hrefs unchanged.
+The result echoes `link_style`.
+
 Returns a StructuredPageExtract: clean `markdown`, `ax_tree` (the frontend's
 `@ref` format) + `ax_elements`, `title`/`description`/`canonical`/`language`,
 `headings`, `links`, `forms`, `tables`, `json_ld`, a PII report
 (`pii.counts`), prompt-injection findings (`injections[]` with severity and
 excerpt, plus receipt-compatible `injection_markers`), token savings
-(`tokens.raw_html` → `tokens.markdown`, `saved_pct`), and `digest` — the
-SHA-256 of the returned Markdown, so a caller can verify exactly what it
-received.
+(`tokens.raw_html` → `tokens.markdown`, `saved_pct`), extraction scope
+(`content_scope`, `pruned_elements`, `main_only`, `link_style`), and `digest`
+— the SHA-256 of the returned Markdown, so a caller can verify exactly what
+it received.
 
 ### POST /v1/web/batch
 
 ```json
-{"urls": ["https://a.test/", "https://b.test/"], "scrub_pii": true}
+{"urls": ["https://a.test/", "https://b.test/"], "scrub_pii": true,
+ "main_only": false, "link_style": "inline"}
 ```
 
-Up to 5 URLs, extracted in parallel. Per-URL failures are isolated
-(`results[i].ok == false` with `error`/`status_code`) — one blocked URL
-never fails the batch. Empty list or more than 5 URLs → 400.
+Up to 5 URLs, extracted in parallel, with the same `main_only` /
+`link_style` / `render` options applied per URL. Per-URL failures are
+isolated (`results[i].ok == false` with `error`/`status_code`) — one blocked
+URL never fails the batch. Empty list or more than 5 URLs → 400.
 
 ### GET /v1/web/tool-schema
 

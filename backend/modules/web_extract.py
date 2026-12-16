@@ -32,7 +32,7 @@ import json
 import re
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 __all__ = [
     "estimate_tokens",
@@ -112,11 +112,93 @@ _PII_PATTERNS: List[Tuple[str, re.Pattern]] = [
         r"|AKIA[A-Z0-9]{16})\b")),
     ("email", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
-    ("phone", re.compile(
-        r"(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{3}\)\s?|\d{3}[\s.\-])\d{3}[\s.\-]\d{4}\b")),
 ]
 _CARD_RE = re.compile(r"\b(?:\d{4}[- ]){3}\d{4}\b|\b\d{15,16}\b")
 _PII_KINDS = ("email", "phone", "ssn", "credit_card", "bearer_token", "jwt", "api_key")
+
+# --- Phone numbers ---------------------------------------------------------
+# International numbers do not fit one grouping regex: "+44 20 7946 0958"
+# (2-4-4), "+91 98765 43210" (5-5), "+86 138 0013 8000" (3-4-4). A candidate
+# capture is therefore followed by *validation*: parse an assigned ITU-T E.164
+# country calling code and check the national-number length (plus NANP rules
+# for +1). This keeps prose like decimals/dates/prices out while covering real
+# international formats instead of only "+1".
+_CALLING_CODES = frozenset({
+    "1", "7",
+    "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43",
+    "44", "45", "46", "47", "48", "49",
+    "51", "52", "53", "54", "55", "56", "57", "58",
+    "60", "61", "62", "63", "64", "65", "66", "81", "82", "84", "86",
+    "90", "91", "92", "93", "94", "95", "98",
+    "211", "212", "213", "216", "218", "220", "221", "222", "223", "224",
+    "225", "226", "227", "228", "229", "230", "231", "232", "233", "234",
+    "235", "236", "237", "238", "239", "240", "241", "242", "243", "244",
+    "245", "246", "247", "248", "249", "250", "251", "252", "253", "254",
+    "255", "256", "257", "258", "260", "261", "262", "263", "264", "265",
+    "266", "267", "268", "269", "290", "291", "297", "298", "299",
+    "350", "351", "352", "353", "354", "355", "356", "357", "358", "359",
+    "370", "371", "372", "373", "374", "375", "376", "377", "378", "379",
+    "380", "381", "382", "383", "385", "386", "387", "389",
+    "420", "421", "423", "500", "501", "502", "503", "504", "505", "506",
+    "507", "508", "509", "590", "591", "592", "593", "594", "595", "596",
+    "597", "598", "599", "670", "672", "673", "674", "675", "676", "677",
+    "678", "679", "680", "681", "682", "683", "685", "686", "687", "688",
+    "689", "690", "691", "692", "850", "852", "853", "855", "856", "880",
+    "886", "960", "961", "962", "963", "964", "965", "966", "967", "968",
+    "970", "971", "972", "973", "974", "975", "976", "977", "992", "993",
+    "994", "995", "996", "998",
+})
+# National significant number length (min, max) for common codes. Codes not
+# listed fall back to the conservative generic E.164 range (6, 12).
+_NATIONAL_LENGTHS: Dict[str, Tuple[int, int]] = {
+    "1": (10, 10), "7": (10, 10),
+    "20": (9, 10), "27": (9, 9), "30": (10, 10), "31": (9, 9),
+    "32": (8, 9), "33": (9, 9), "34": (9, 9), "36": (8, 9), "39": (6, 11),
+    "40": (9, 9), "41": (9, 9), "43": (8, 13), "44": (9, 10), "45": (8, 8),
+    "46": (7, 9), "47": (8, 8), "48": (9, 9), "49": (6, 11),
+    "51": (8, 9), "52": (10, 10), "53": (7, 8), "54": (10, 11),
+    "55": (10, 11), "56": (9, 9), "57": (10, 10), "58": (10, 10),
+    "60": (8, 10), "61": (9, 9), "62": (9, 12), "63": (9, 10),
+    "64": (8, 10), "65": (8, 8), "66": (8, 9),
+    "81": (9, 10), "82": (9, 10), "84": (9, 10), "86": (9, 11),
+    "90": (10, 10), "91": (10, 10), "92": (9, 10), "93": (9, 9),
+    "94": (9, 9), "95": (7, 10), "98": (10, 10),
+    "234": (8, 10), "254": (9, 10), "351": (9, 9), "352": (4, 11),
+    "353": (7, 9), "358": (5, 12), "380": (9, 9), "420": (9, 9),
+    "421": (9, 9), "852": (8, 8), "853": (8, 8), "880": (8, 10),
+    "886": (9, 10), "966": (9, 9), "971": (8, 9), "972": (8, 9),
+}
+_PHONE_INTL_RE = re.compile(
+    r"(?<![\w+])\+\d{1,3}(?:[ .\-]?\(?\d{1,5}\)?){2,6}(?!\d)")
+_PHONE_LOCAL_RE = re.compile(
+    r"(?<![\d+])(?:\(\d{3}\)\s?|\d{3}[ .\-])\d{3}[ .\-]\d{4}(?!\d)")
+# One alternation so an invalid +country candidate is consumed whole and its
+# trailing digits cannot be re-matched as a bare local (US-shaped) number.
+_PHONE_RE = re.compile(
+    r"(?:" + _PHONE_INTL_RE.pattern + r")|(?:" + _PHONE_LOCAL_RE.pattern + r")"
+)
+
+
+def _valid_intl_phone(candidate: str) -> bool:
+    digits = re.sub(r"\D", "", candidate)
+    if not (8 <= len(digits) <= 15):
+        return False
+    cc = ""
+    for n in (1, 2, 3):
+        if digits[:n] in _CALLING_CODES:
+            cc = digits[:n]
+            break
+    if not cc:
+        return False
+    national = digits[len(cc):]
+    lo, hi = _NATIONAL_LENGTHS.get(cc, (6, 12))
+    if not (lo <= len(national) <= hi):
+        return False
+    if cc == "1":
+        # NANP: area code and exchange cannot start with 0 or 1.
+        if len(national) != 10 or national[0] in "01" or national[3] in "01":
+            return False
+    return True
 
 
 def scrub_pii(text: str) -> Tuple[str, Dict[str, int]]:
@@ -124,6 +206,8 @@ def scrub_pii(text: str) -> Tuple[str, Dict[str, int]]:
 
     Returns ``(clean, counts)`` where *counts* has a stable shape (every
     kind present, zero when absent) so callers never guess at keys.
+    International phone numbers are validated (known calling code + national
+    length) rather than matched by regex breadth alone.
     """
     counts: Dict[str, int] = {kind: 0 for kind in _PII_KINDS}
     if not text:
@@ -143,6 +227,15 @@ def scrub_pii(text: str) -> Tuple[str, Dict[str, int]]:
             return f"[REDACTED:{_kind}]"
 
         text = pattern.sub(_sub, text)
+
+    def _phone_sub(m: "re.Match[str]") -> str:
+        raw = m.group(0)
+        if raw.startswith("+") and not _valid_intl_phone(raw):
+            return raw
+        counts["phone"] += 1
+        return "[REDACTED:phone]"
+
+    text = _PHONE_RE.sub(_phone_sub, text)
     return text, counts
 
 
@@ -179,15 +272,16 @@ def scan_prompt_injections(text: str) -> Tuple[List[Dict[str, str]], List[str], 
     """
     if not text:
         return [], [], 0
-    from backend.core.untrusted import _INJECTION_PATTERNS, strip_invisible
+    from backend.core.untrusted import iter_injection_matches, strip_invisible
 
     visible, invisible = strip_invisible(text)
     findings: List[Dict[str, str]] = []
     labels: List[str] = []
-    for label, pattern in _INJECTION_PATTERNS:
-        m = pattern.search(visible)
-        if not m:
+    seen: set = set()
+    for label, m in iter_injection_matches(visible):
+        if label in seen:
             continue
+        seen.add(label)
         labels.append(label)
         lo = max(0, m.start() - 40)
         hi = min(len(visible), m.end() + 40)
@@ -260,10 +354,30 @@ def _resolve_link(raw: Optional[str], base: str) -> Optional[str]:
     return resolved.split("#", 1)[0]
 
 
+_LINK_STYLES = ("inline", "reference", "plain")
+
+
+def _shorten_same_origin(href: str, base_url: str) -> str:
+    """Root-relative path for same-origin links (keeps cross-origin URLs)."""
+    try:
+        h = urlsplit(href)
+        b = urlsplit(base_url)
+        if (h.scheme in ("http", "https") and b.scheme == h.scheme
+                and b.netloc.lower() == h.netloc.lower()):
+            path = h.path or "/"
+            return path + (("?" + h.query) if h.query else "")
+    except ValueError:
+        pass
+    return href
+
+
 class _PageParser(HTMLParser):
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, *, link_style: str = "inline"):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
+        self.link_style = link_style if link_style in _LINK_STYLES else "inline"
+        self._ref_ids: Dict[str, int] = {}
+        self._ref_order: List[Tuple[int, str]] = []
         self.blocks: List[str] = []
         self._buf: List[str] = []
 
@@ -327,9 +441,38 @@ class _PageParser(HTMLParser):
 
     def _ax_text_since(self, mark: int) -> str:
         raw = "".join(self._buf[mark:])
-        raw = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", raw)  # linked-image alt text
+        # linked-image alt text, in inline or reference link style
+        raw = re.sub(r"!\[([^\]]*)\](?:\([^)]*\)|\[\d+\])", r"\1", raw)
         raw = raw.replace("**", "").replace("`", "")
         return _collapse(raw.replace("*", ""))
+
+    def _render_link(self, label: str, href: str, *,
+                     plain_label: Optional[str] = None,
+                     image: bool = False) -> str:
+        """Render a link/image in the configured token-cost style.
+
+        inline    — ``[label](href)`` (the original contract)
+        reference — dedup URL refs: ``[label][n]`` + one ``[n]: href`` line
+                    per unique URL (same-origin URLs shortened to root-relative)
+        plain     — link text only; ``links`` / AX tree still carry every href
+        """
+        if self.link_style == "plain":
+            text = plain_label if plain_label is not None else label
+            return text
+        if self.link_style == "reference":
+            n = self._ref_ids.get(href)
+            if n is None:
+                n = len(self._ref_order) + 1
+                self._ref_ids[href] = n
+                self._ref_order.append((n, _shorten_same_origin(href, self.base_url)))
+            bang = "!" if image else ""
+            return f"{bang}[{label}][{n}]"
+        return f"{'!' if image else ''}[{label}]({href})"
+
+    def _reference_definitions(self) -> str:
+        if self.link_style != "reference" or not self._ref_order:
+            return ""
+        return "\n".join(f"[{n}]: {href}" for n, href in self._ref_order)
 
     def _new_ax(self, role: str, name: str, href: str = "", value: str = "",
                 disabled: bool = False) -> Dict[str, object]:
@@ -464,7 +607,9 @@ class _PageParser(HTMLParser):
             alt = _collapse(attrs.get("alt", ""))
             src = _resolve_link(attrs.get("src"), self.base_url) or attrs.get("src", "")
             if not capturing and src:
-                self._buf.append(f"![{alt}]({src})")
+                rendered = self._render_link(alt, src, plain_label=alt, image=True)
+                if rendered:
+                    self._buf.append(rendered)
             return
 
         if tag == "a":
@@ -660,7 +805,9 @@ class _PageParser(HTMLParser):
                 if not self._in_capture():
                     label = text or href
                     sep = " " if self._buf and not self._buf[-1].endswith((" ", "\n")) else ""
-                    self._buf.append(f"{sep}[{label}]({href})")
+                    rendered = self._render_link(label, href, plain_label=text)
+                    if rendered:
+                        self._buf.append(f"{sep}{rendered}")
             elif text and not self._in_capture():
                 self._buf.append(text)
 
@@ -774,13 +921,18 @@ def _join_blocks(blocks: List[str]) -> str:
     return "".join(out)
 
 
-def html_to_clean_markdown(html: str, base_url: str = "") -> str:
+def html_to_clean_markdown(html: str, base_url: str = "",
+                           *, link_style: str = "inline") -> str:
     """Deterministic HTML -> clean Markdown (scripts/nav/hidden removed)."""
-    parser = _PageParser(base_url)
+    parser = _PageParser(base_url, link_style=link_style)
     parser.feed(html or "")
     parser.close()
     parser.finish()
-    md = _join_blocks(parser.blocks)
+    blocks = list(parser.blocks)
+    defs = parser._reference_definitions()
+    if defs:
+        blocks.append(defs)
+    md = _join_blocks(blocks)
     return re.sub(r"\n{3,}", "\n\n", md).strip()
 
 
@@ -806,6 +958,8 @@ def extract_web_page(
     scrub_pii: bool = True,
     max_tokens: Optional[int] = None,
     final_url: Optional[str] = None,
+    main_only: bool = False,
+    link_style: str = "inline",
 ) -> Dict[str, object]:
     """Extract a fetched page into the StructuredPageExtract contract.
 
@@ -813,14 +967,40 @@ def extract_web_page(
     in the caller (``backend.routes.webdata`` + ``backend.core.egress``).
     The digest is taken over the final returned Markdown, so a caller can
     verify it against exactly the bytes it received.
+
+    With ``main_only=True``, semantic main/article content is isolated and
+    link-dense/boilerplate subtrees are pruned before parsing; if the page
+    has no semantic root the whole document is kept (``content_scope``
+    reports which path was taken).
+
+    ``link_style`` controls Markdown link verbosity: ``"inline"`` (default),
+    ``"reference"`` (dedup reference-style definitions, same-origin URLs
+    root-relative) or ``"plain"`` (link text only; ``links`` and AX refs
+    still carry every href). The ``links`` list and AX tree are identical
+    across styles.
     """
     html = html or ""
-    parser = _PageParser(final_url or url)
-    parser.feed(html)
+    if link_style not in _LINK_STYLES:
+        raise ValueError(f"link_style must be one of {_LINK_STYLES}")
+    scope_stats: Dict[str, object] = {
+        "strategy": "document", "applied": False, "removed_elements": 0,
+    }
+    parse_html = html
+    if main_only:
+        from backend.modules.main_content import select_main_content
+
+        parse_html, scope_stats = select_main_content(html)
+
+    parser = _PageParser(final_url or url, link_style=link_style)
+    parser.feed(parse_html)
     parser.close()
     parser.finish()
+    blocks = list(parser.blocks)
+    ref_defs = parser._reference_definitions()
+    if ref_defs:
+        blocks.append(ref_defs)
 
-    raw_markdown = re.sub(r"\n{3,}", "\n\n", _join_blocks(parser.blocks)).strip()
+    raw_markdown = re.sub(r"\n{3,}", "\n\n", _join_blocks(blocks)).strip()
     injections, markers, invisible = scan_prompt_injections(raw_markdown)
 
     markdown = raw_markdown
@@ -879,6 +1059,14 @@ def extract_web_page(
             "saved_pct": round(100.0 * saved / raw_tokens, 1) if raw_tokens else 0.0,
         },
         "truncated": truncated,
+        "main_only": bool(main_only),
+        "content_scope": (
+            str(scope_stats["strategy"])
+            if main_only and scope_stats.get("applied")
+            else "full"
+        ),
+        "pruned_elements": int(scope_stats.get("removed_elements") or 0),
+        "link_style": link_style,
         "digest": hashlib.sha256(markdown.encode("utf-8", "replace")).hexdigest(),
         "llm_dependencies": "none",
     }

@@ -106,6 +106,40 @@ string**; that is rejected with a 400. Free text must be `role: "content"`
 model's output are rejected. Design rules and their sources:
 `docs/QUARANTINE_SCHEMA_DESIGN.md`.
 
+## Deterministic page extraction (`/v1/web/extract`)
+
+`POST /v1/web/extract` (one URL) and `POST /v1/web/batch` (up to 5) turn a
+fetched page into LLM-ready context with **no model call**
+(`llm_dependencies: "none"`): clean Markdown, the pruned AX `@ref` tree,
+headings/links/forms/tables/JSON-LD, a PII report, prompt-injection findings,
+token savings and a SHA-256 digest of the Markdown. `GET /v1/web/tool-schema`
+returns matching OpenAI/Anthropic/MCP tool definitions.
+
+Options beyond `url`/`urls`, `scrub_pii`, `max_tokens` and `render`:
+
+| Option | Values | Effect |
+|---|---|---|
+| `main_only` | `false` *(default)* / `true` | Isolate `<main>` / `role="main"` / `<article>` and prune link-dense or boilerplate subtrees (menus, sidebars, reference/link apparatus). Falls back to the whole document (`content_scope: "full"`) when no semantic root exists. |
+| `link_style` | `inline` *(default)* / `reference` / `plain` | `reference` dedups URLs into `[n]: url` definitions and makes same-origin URLs root-relative; `plain` keeps link text without inline URLs. `links` and the AX tree always keep full hrefs. |
+
+The response echoes `main_only`, `content_scope` (`main`/`article`/`full`),
+`pruned_elements` and `link_style`. The pure extractor is
+`backend/modules/web_extract.py`; main-content isolation is
+`backend/modules/main_content.py`.
+
+PII scrubbing validates international phone numbers against assigned ITU-T
+E.164 calling codes and national-number lengths (so `+44 20 7946 0958`,
+`+91 98765 43210` and `+86 138 0013 8000` are redacted while decimals,
+versions, dates, invalid country codes and non-phone order numbers survive).
+Prompt-injection findings come from the shared matcher in
+`backend/core/untrusted.py`, with role reassignment requiring an actual
+role/mode target and negative-context rules for benign "system prompt
+library/template/guide" mentions.
+
+Reproducible measured results for the extraction modes and safety corpora
+are in [`BENCHMARK_REPORT_2026.md`](BENCHMARK_REPORT_2026.md) §9 and can be
+re-run with `python scripts/bench_web_extract.py --cache-dir <dir>`.
+
 ## Fetch receipts
 
 Every page carries:

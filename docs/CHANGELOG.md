@@ -4,6 +4,42 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — deterministic web-extract modes and safety precision (2026-12-16)
+
+- **Opt-in `main_only` article mode.** `backend/modules/main_content.py`
+  builds a position-aware stdlib tree, selects `<main>` / `role="main"` /
+  `<article>`, and bottom-up prunes chrome (nav/aside/footer, boilerplate
+  class/id tokens, link-dense containers, reference/external-link sections).
+  Falls back untouched when there is no semantic root; head metadata
+  (title/meta/canonical/lang/JSON-LD) survives. Results report
+  `content_scope` (`main`/`article`/`full`) and `pruned_elements`.
+- **Link-token diet (`link_style`).** `reference` dedups URLs into
+  reference-style definitions and root-relativizes same-origin URLs;
+  `plain` drops inline URLs. Both leave `links` and the AX tree full-URL
+  and byte-identical to `inline`. Measured on the 8-page benchmark corpus:
+  full·plain −40.0% mean tokens at −0.028 mean recall; wiki −47.0% at
+  R0.95→R0.92; `main_only` wiki −52.1% (inline) / −69.0% (plain).
+  Reproducible via `scripts/bench_web_extract.py`; results in
+  `docs/BENCHMARK_REPORT_2026.md` §9.
+- **Validated international phone scrubbing.** E.164 calling codes +
+  national-length validation (+NANP rules) now redacts `+44 20 7946 0958`,
+  `+91 98765 43210`, `+86 138 0013 8000`, `+33`, `+49`, `+972`, `+54`,
+  `+234` and NANP forms while preserving decimals, versions, dates, prices,
+  invalid country codes/lengths and invalid-Luhn card-like numbers.
+- **Injection-scanner precision.** `role_reassignment` requires a real
+  role/mode target; benign "system prompt library/templates/guide" mentions
+  are filtered by negative-context rules (unless second-person possessive);
+  `new_instructions` no longer flags generic "new task". Expanded corpus:
+  12/12 attacks detected, 0/11 benign false positives.
+- **API / MCP / tool schema.** `main_only` and `link_style` are accepted by
+  `POST /v1/web/extract`, `/v1/web/batch`, `/v1/web/tool-schema` and the
+  `web_extract_page` / `web_extract_batch` MCP tools; defaults unchanged.
+  `docs/MCP_TOOLS.md` regenerated. Tests:
+  `tests/test_web_extract_advanced.py` (70 tests).
+- **Research finding (`<template>`).** Skipping inert templates is correct;
+  MDN template text accounts for 8 reference words (R0.623→0.625), while
+  `<nav>` chrome explains the MDN recall gap (R0.987 without `<nav>`).
+
 ### Fixed — P0 truth and availability tranche (2026-11-14)
 
 - **`browser_session_snapshot(gaps=true)` works.** The MCP wrapper now routes

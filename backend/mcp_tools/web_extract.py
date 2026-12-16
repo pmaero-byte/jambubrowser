@@ -53,6 +53,12 @@ def _render_extract(result: dict, *, markdown_cap: int | None = None) -> str:
         counts = {k: v for k, v in (pii.get("counts") or {}).items() if v}
         detail = ", ".join(f"{k}:{v}" for k, v in counts.items()) or "none found"
         lines.append(f"PII scrubbed: {pii.get('total', 0)} redaction(s) ({detail})")
+    if result.get("main_only") or result.get("link_style", "inline") != "inline":
+        lines.append(
+            f"extraction: scope={result.get('content_scope', 'full')} "
+            f"· pruned {result.get('pruned_elements', 0)} element(s) "
+            f"· link_style={result.get('link_style', 'inline')}"
+        )
 
     injections = result.get("injections") or []
     if injections:
@@ -98,7 +104,9 @@ def _render_extract(result: dict, *, markdown_cap: int | None = None) -> str:
 
 
 async def web_extract_page(url: str, scrub_pii: bool = True,
-                           max_tokens: int = 0, render: str = "never") -> str:
+                           max_tokens: int = 0, render: str = "never",
+                           main_only: bool = False,
+                           link_style: str = "inline") -> str:
     """
     Fetch one public page and return deterministic zero-LLM context for
     reasoning: clean Markdown, the pruned accessibility tree with @refs,
@@ -119,15 +127,28 @@ async def web_extract_page(url: str, scrub_pii: bool = True,
         render: "never" (default, plain HTTP — the deterministic fast
             path), "auto" (escalate to the real browser only if the page
             looks like a JavaScript shell), or "always" (always render)
+        main_only: Opt-in article mode — isolate <main>/<article> content
+            and prune link-dense/boilerplate subtrees (falls back to the
+            whole document when the page has no semantic content root)
+        link_style: "inline" (default Markdown links), "reference" (dedup
+            reference-style definitions, same-origin URLs root-relative) or
+            "plain" (link text only; links/AX refs still carry every href)
     """
     if not (url or "").strip():
         return "url is required."
     mode = (render or "never").strip().lower()
     if mode not in ("never", "auto", "always"):
         return f'render must be "never", "auto" or "always", got {render!r}.'
+    style = (link_style or "inline").strip().lower()
+    if style not in ("inline", "reference", "plain"):
+        return f'link_style must be "inline", "reference" or "plain", got {link_style!r}.'
     payload: dict = {"url": url.strip(), "scrub_pii": scrub_pii, "render": mode}
     if max_tokens and max_tokens > 0:
         payload["max_tokens"] = int(max_tokens)
+    if main_only:
+        payload["main_only"] = True
+    if style != "inline":
+        payload["link_style"] = style
     timeout = 120.0 if mode != "never" else 60.0
     result = await _shared.call_engine("POST", "/v1/web/extract", payload, timeout=timeout)
     if "error" in result:
@@ -136,7 +157,9 @@ async def web_extract_page(url: str, scrub_pii: bool = True,
 
 
 async def web_extract_batch(urls: str, scrub_pii: bool = True,
-                            max_tokens: int = 0, render: str = "never") -> str:
+                            max_tokens: int = 0, render: str = "never",
+                            main_only: bool = False,
+                            link_style: str = "inline") -> str:
     """
     Extract up to 5 public pages in parallel with the same deterministic
     zero-LLM extraction as web_extract_page. Each page is isolated: a
@@ -151,6 +174,8 @@ async def web_extract_batch(urls: str, scrub_pii: bool = True,
         scrub_pii: Redact emails/phones/SSNs/cards/common secrets per page
         max_tokens: Per-page Markdown token cap (0 = no cap)
         render: "never" (default), "auto" or "always" — see web_extract_page
+        main_only: Opt-in article mode (see web_extract_page)
+        link_style: "inline" (default), "reference" or "plain" — see web_extract_page
     """
     parsed = [u.strip() for u in (urls or "").split(",") if u.strip()]
     if not parsed:
@@ -160,9 +185,16 @@ async def web_extract_batch(urls: str, scrub_pii: bool = True,
     mode = (render or "never").strip().lower()
     if mode not in ("never", "auto", "always"):
         return f'render must be "never", "auto" or "always", got {render!r}.'
+    style = (link_style or "inline").strip().lower()
+    if style not in ("inline", "reference", "plain"):
+        return f'link_style must be "inline", "reference" or "plain", got {link_style!r}.'
     payload: dict = {"urls": parsed, "scrub_pii": scrub_pii, "render": mode}
     if max_tokens and max_tokens > 0:
         payload["max_tokens"] = int(max_tokens)
+    if main_only:
+        payload["main_only"] = True
+    if style != "inline":
+        payload["link_style"] = style
     timeout = 180.0 if mode != "never" else 120.0
     result = await _shared.call_engine("POST", "/v1/web/batch", payload, timeout=timeout)
     if "error" in result:

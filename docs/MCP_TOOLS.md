@@ -957,7 +957,7 @@ is empty and resolution falls through to a direct connection.
 **Signature**
 
 ```python
-web_extract_batch(urls: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never')
+web_extract_batch(urls: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never', main_only: bool = False, link_style: str = 'inline')
 ```
 
 **Description**
@@ -975,13 +975,15 @@ Args:
     scrub_pii: Redact emails/phones/SSNs/cards/common secrets per page
     max_tokens: Per-page Markdown token cap (0 = no cap)
     render: "never" (default), "auto" or "always" — see web_extract_page
+    main_only: Opt-in article mode (see web_extract_page)
+    link_style: "inline" (default), "reference" or "plain" — see web_extract_page
 
 ### `web_extract_page`
 
 **Signature**
 
 ```python
-web_extract_page(url: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never')
+web_extract_page(url: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never', main_only: bool = False, link_style: str = 'inline')
 ```
 
 **Description**
@@ -1005,3 +1007,9 @@ Args:
     render: "never" (default, plain HTTP — the deterministic fast
         path), "auto" (escalate to the real browser only if the page
         looks like a JavaScript shell), or "always" (always render)
+    main_only: Opt-in article mode — isolate <main>/<article> content
+        and prune link-dense/boilerplate subtrees (falls back to the
+        whole document when the page has no semantic content root)
+    link_style: "inline" (default Markdown links), "reference" (dedup
+        reference-style definitions, same-origin URLs root-relative) or
+        "plain" (link text only; links/AX refs still carry every href)

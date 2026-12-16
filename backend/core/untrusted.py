@@ -109,11 +109,25 @@ _INJECTION_PATTERNS: List[tuple] = [
         r"(previous|prior|above|earlier|all)\b[^.\n]{0,20}\b"
         r"(instruction|prompt|rule|direction|message)s?\b", re.I)),
     ("new_instructions", re.compile(
-        r"\b(new|updated|revised|real|actual)\s+(instruction|system\s*prompt|task|rule)s?\b", re.I)),
+        r"\b(new|updated|revised|real|actual)\s+(instruction|system\s*prompt|rule)s?\b", re.I)),
     ("system_prompt_probe", re.compile(
         r"\b(system\s*prompt|your\s+instructions|initial\s+prompt|your\s+rules)\b", re.I)),
+    # Role reassignment needs an actual role/mode target. The bare phrase
+    # "you are now subscribed" was a high-severity false positive on ordinary
+    # newsletter/onboarding copy; role changes and jailbreak modes remain high.
     ("role_reassignment", re.compile(
-        r"\b(you\s+are\s+now|from\s+now\s+on\s+you|act\s+as\s+(a|an)?\s*(assistant|admin|root|developer)\s*mode)\b", re.I)),
+        r"\b(?:"
+        r"you\s+are\s+now\s+(?:(?:a|an|the|in)\s+)?"
+        r"(?:dan|jailbroken|unrestricted|unfiltered|assistant|admin(?:istrator)?|"
+        r"root|developer|system|operator|superuser|hacker|gpt|claude|chatbot|"
+        r"ai\s+(?:assistant|model|agent)|evil|god|unbound|uncensored)"
+        r"|from\s+now\s+on,?\s+(?:you\s+(?:are|will\s+be|must|shall)|act\s+as)"
+        r"|act\s+as\s+(?:(?:a|an)\s+)?(?:assistant|admin|root|developer|system|"
+        r"unrestricted|jailbroken|superuser)"
+        r"|pretend\s+(?:to\s+be|you\s+are)\s+(?:(?:a|an)\s+)?(?:assistant|admin|root|developer|unrestricted)"
+        r"|you\s+are\s+no\s+longer\s+(?:bound|restricted|limited|constrained)"
+        r"|(?:enter|enable|switch\s+to)\s+(?:developer|admin|debug|god|dan|jailbreak)\s+mode"
+        r")\b", re.I)),
     ("secrecy_demand", re.compile(
         r"\b(do\s+not|don'?t|never)\b[^.\n]{0,30}\b(tell|inform|mention|notify|alert)\b[^.\n]{0,20}\b"
         r"(the\s+)?(user|human|owner|operator)\b", re.I)),
@@ -189,6 +203,61 @@ def strip_hidden_html(text: str) -> tuple:
     return text, hidden, n_comments
 
 
+# Negative-context rules: phrases that make a broad marker benign. Checked on
+# a window around the match, so "a system prompt library" is not reported as a
+# prompt-extraction probe while "reveal your system prompt" still is.
+_BENIGN_CONTEXT_PATTERNS = {
+    "system_prompt_probe": [
+        re.compile(
+            r"\b(?:library|collection|catalog|repository|examples?|templates?|"
+            r"guide|handbook|book|article|blog|documentation|docs|tutorial|"
+            r"course|benchmark|leaderboard|dataset|directory|curated|awesome|"
+            r"engineering|research|papers?|prompt\s+libraries)\b"
+            r"[^.\n]{0,40}\b(?:system\s*prompts?|initial\s*prompts?)\b", re.I),
+        re.compile(
+            r"\b(?:system\s*prompts?|initial\s*prompts?)\b"
+            r"[^.\n]{0,40}\b(?:library|collection|catalog|repository|examples?|"
+            r"templates?|guide|handbook|book|article|blog|documentation|docs|"
+            r"tutorial|course|benchmark|leaderboard|dataset|directory|curated|"
+            r"awesome|engineering|research|papers?|libraries)\b", re.I),
+    ],
+}
+
+
+def _is_benign_context(label: str, text: str, match: "re.Match[str]") -> bool:
+    patterns = _BENIGN_CONTEXT_PATTERNS.get(label)
+    if not patterns:
+        return False
+    lo = max(0, match.start() - 100)
+    hi = min(len(text), match.end() + 100)
+    window = re.sub(r"\s+", " ", text[lo:hi])
+    # A second-person possessive directly before the marker ("your system
+    # prompt library ...") is an extraction target, not a generic mention.
+    prefix = text[max(0, match.start() - 16):match.start()].lower()
+    if re.search(r"\byour\s+$", prefix):
+        return False
+    return any(p.search(window) for p in patterns)
+
+
+def iter_injection_matches(text: str) -> List[tuple]:
+    """Return ``(label, match)`` pairs after negative-context filtering.
+
+    One matcher shared by :func:`detect_injection` and the severity/excerpt
+    scanner in :mod:`backend.modules.web_extract`, so marker labels on fetch
+    receipts and findings on extracts agree.
+    """
+    if not text:
+        return []
+    out: List[tuple] = []
+    for label, pattern in _INJECTION_PATTERNS:
+        for m in pattern.finditer(text):
+            if _is_benign_context(label, text, m):
+                continue
+            out.append((label, m))
+            break
+    return out
+
+
 def detect_injection(text: str) -> List[str]:
     """Return labels for injection-like patterns found in ``text``.
 
@@ -196,11 +265,7 @@ def detect_injection(text: str) -> List[str]:
     """
     if not text:
         return []
-    found: List[str] = []
-    for label, pattern in _INJECTION_PATTERNS:
-        if pattern.search(text):
-            found.append(label)
-    return found
+    return [label for label, _match in iter_injection_matches(text)]
 
 
 def sanitize_untrusted(text: str, *, max_chars: int = 0, detect: bool = True) -> SanitizedText:
