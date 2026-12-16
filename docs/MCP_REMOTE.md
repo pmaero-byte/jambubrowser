@@ -439,28 +439,42 @@ optional upstream OIDC federation):
   (`..._ATTESTATION_AAGUIDS`). Attestation revocation checking is controlled
   by `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY`:
   - `off` (default): no revocation check.
-  - `if-present`: parse CRLs from `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE`
-    and for each verified chain link apply any CRL whose issuer matches the
-    link issuer and whose signature verifies with that issuer key; revoked
-    certificates are rejected even if coverage is incomplete or the CRL is
-    stale, while missing CRL coverage is allowed.
+  - `if-present`: parse CRLs from
+    `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE` and OCSP responses from
+    `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE`. For each verified chain link
+    apply any CRL whose issuer matches the link issuer and whose signature
+    verifies with that issuer key; apply any OCSP response whose signature is
+    from an authorized responder (the link issuer itself or a delegated
+    responder certificate included in the response, directly issued by the
+    link issuer, currently valid, with ExtendedKeyUsage `OCSP_SIGNING` and
+    KeyUsage `digitalSignature` when present; responder identity is checked
+    via `responder_name` or SHA-1 `responder_key_hash`). CertID issuer
+    name/key hashes must match the link issuer, and a matching serial with
+    `REVOKED` status is rejected even if coverage is incomplete or CRL/OCSP
+    timestamps are stale; missing coverage or `UNKNOWN` status is allowed.
   - `required`: every non-root certificate in the verified chain must be
-    covered by a current (`last_update <= now <= next_update`) CRL from its
-    issuer; revocation policy `required` requires attestation policy
-    `required`, a configured roots file and CRL bundle. Missing/stale/
-    future-dated/invalid-signature/mismatched-issuer CRLs fail closed with
-    "revocation status unavailable".
+    covered by either a current (`last_update <= now <= next_update`) CRL from
+    its issuer or a fresh (`this_update <= now`, and `next_update` if present
+    not past) valid GOOD OCSP response from an authorized responder; `UNKNOWN`,
+    unsuccessful, stale, future-dated, unauthorized, malformed-signature or
+    issuer-hash-mismatched OCSP responses do not count as coverage. Revocation
+    policy `required` requires attestation policy `required`, a roots file and
+    at least one of CRLs or OCSP responses (sources may be combined per link).
+    Missing coverage fails closed with "revocation status unavailable".
   CRL bundles may contain one or more PEM `X509 CRL` blocks or a single DER
-  CRL; parse errors and empty files fail configuration closed. Revocation
-  policies other than `off` require attestation policy `if-present` or
-  `required`, a roots file and CRLs (revocation `if-present` cannot pair with
-  attestation policy `none`). `verify_registration` returns
+  CRL; OCSP bundles may contain one or more PEM `OCSP RESPONSE` blocks or a
+  single DER OCSP response; parse errors and empty files fail configuration
+  closed. Revocation policies other than `off` require attestation policy
+  `if-present` or `required`, a roots file, and at least one CRL or OCSP
+  response source (revocation `if-present` cannot pair with attestation policy
+  `none`). `verify_registration` returns
   `attestation_revocation_policy`/`attestation_revocation_checked`, which are
-  persisted and exposed in credential metadata. Misconfigured policy/root/CRL
-  files fail closed on begin/finish and appear as
+  persisted and exposed in credential metadata. Misconfigured
+  policy/root/CRL/OCSP files fail closed on begin/finish and appear as
   `webauthn_attestation.error` in `status`; `status` also reports `policy`,
   `roots_configured`, `allowed_formats`, `allowed_aaguids`,
-  `revocation_policy` and `crls_configured`. Login supports both username-first and discoverable
+  `revocation_policy`, `crls_configured` and `ocsp_responses_configured`.
+  Login supports both username-first and discoverable
   (username-less) ceremonies: `POST /oauth/webauthn/login/begin` with a
   username returns that user's `allowCredentials` (unknown/disabled users get
   an empty list with no stored challenge; no enumeration), while omitting the
@@ -580,12 +594,13 @@ optional upstream OIDC federation):
   username-first, discoverable/username-less and conditional-UI login;
   attestation trust (`none`/`if-present`/`required`) is enforced for packed
   x5c chains with CA constraints and format/AAGUID allowlists against a static
-  PEM root file, plus offline CRL revocation checking via a configured CRL
-  bundle (`off`/`if-present`/`required`), but there is no OCSP validation, CRL
-  distribution-point/indirect/delta-CRL handling, FIDO metadata service
-  lookup, or format-specific attestation-statement verification for formats
-  other than packed (`required` rejects those formats); conditional UI
-  depends on browser support. Local SQLite remains the metadata store.
+  PEM root file, plus offline CRL and OCSP response validation via configured
+  bundles (`off`/`if-present`/`required`), but there is no live network
+  OCSP/CRL fetching or OCSP stapling, CRL distribution-point/indirect/delta-CRL
+  handling, FIDO metadata service lookup, or format-specific
+  attestation-statement verification for formats other than packed (`required`
+  rejects those formats); conditional UI depends on browser support. Local
+  SQLite remains the metadata store.
   Deployments should keep signup/reset disabled unless email delivery and
   public URL are configured. Multi-tenant deployments can still delegate
   wholly to an external issuer with `JAMBU_MCP_ISSUER` while keeping
@@ -653,8 +668,9 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE` | PEM certificate bundle of trusted attestation roots (required for `required`; read/validated when set) |
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS` | Comma-separated allowed attestation format allowlist (e.g. `packed`) |
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS` | Comma-separated allowed authenticator AAGUID hex allowlist (dashes ignored) |
-| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY` | `off` (default), `if-present`, or `required` CRL revocation policy for verified attestation chains (`required` needs attestation policy `required`) |
-| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE` | PEM bundle of `X509 CRL` blocks or one DER CRL used for attestation revocation checks (required when revocation policy is not `off`) |
+| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY` | `off` (default), `if-present`, or `required` CRL/OCSP revocation policy for verified attestation chains (`required` needs attestation policy `required`) |
+| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE` | PEM bundle of `X509 CRL` blocks or one DER CRL used for attestation revocation checks |
+| `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE` | PEM bundle of `OCSP RESPONSE` blocks or one DER OCSP response used for attestation revocation checks (at least one of CRLs/OCSP file is required when revocation policy is not `off`) |
 | `JAMBU_OAUTH_KEY_PROVIDER` | `local` (default), `command`, or `module:attr` key/secret provider |
 | `JAMBU_OAUTH_KEY_PROVIDER_COMMAND` | Command argv for `command` provider (JSON stdin/stdout KMS/HSM adapter) |
 | `JAMBU_OAUTH_KEY_PROVIDER_NAME` | Stable provider tag stored with keys/envelopes (default `command`) |
@@ -815,7 +831,7 @@ the tool names.
   reset token validation/replay/expiry, password update + session-epoch
   invalidation, MFA recovery-code/throttle clearing on reset, CLI set-email
   validation/redaction and status flags. `tests/test_mcp_oauth_webauthn.py`
-  (12 tests) covers CBOR/COSE/ES256 verification vectors, `none`/`packed`/other
+  (14 tests) covers CBOR/COSE/ES256 verification vectors, `none`/`packed`/other
   attestation handling, UP/UV/rpId/origin/challenge checks, sign-counter
   regression and zero-counter handling, `userHandle` binding and discovery
   requirements, registration begin/finish + passkey
@@ -844,6 +860,18 @@ the tool names.
   `REVOCATION_POLICY`/`CRLS_FILE` status counts, persisted metadata flags,
   revoked leaf rejection without storage, missing coverage failures,
   `if-present` partial coverage acceptance, and fail-closed misconfiguration.
+  `test_attestation_ocsp_revocation_policy` covers PEM/DER/multi-response OCSP
+  parsing and malformed input; trusted chain success with OCSP only; combined
+  root CRL + leaf OCSP coverage; delegated responder via included EKU
+  certificate/HASH ResponderID; missing cert, missing EKU, wrong issuer,
+  expired responder, tampered signature and CertID issuer-mismatch failures;
+  revoked rejection under both policies and stale revoked responses;
+  UNKNOWN/stale/future GOOD/unsuccessful response non-coverage; `if-present`
+  optional acceptance and malformed OCSP bundle failure.
+  `test_attestation_ocsp_env_enforcement` covers end-to-end `OCSP_FILE` status
+  counts, delegated OCSP registration success/metadata, revoked response
+  rejection without storage, missing coverage, malformed bundle and missing
+  revocation source fail-closed behavior.
   `tests/test_mcp_oauth_key_provider.py` (6 tests) covers local
   AES-256-GCM encrypt/decrypt + context/wrong-key/validation failures, local
   RSA key create/sign/verify, master-key at-rest encryption of signing keys/

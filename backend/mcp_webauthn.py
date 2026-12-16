@@ -3,8 +3,9 @@
 Used by the built-in OAuth authorization server so local accounts can register
 passkeys and sign in without an external dependency. Attestation verification
 is enforced for ``none`` and ``packed`` (self or x5c leaf signature), with
-optional x5c certificate-chain trust policies and CRL revocation checks against
-configured roots/CRLs; other attestation formats are accepted after full
+optional x5c certificate-chain trust policies and CRL/OCSP revocation checks
+against configured roots/revocation data; other attestation formats are
+accepted after full
 authData/clientData validation (attestation conveyance effectively ``none``).
 Authentication assertions are always signature-verified over authenticatorData
 + clientDataHash with rpIdHash, challenge, origin, user-presence/
@@ -30,6 +31,8 @@ from cryptography.hazmat.primitives.asymmetric import (
     padding,
     rsa,
 )
+from cryptography.x509 import ocsp
+from cryptography.x509.oid import ExtendedKeyUsageOID
 
 
 class WebAuthnError(ValueError):
@@ -108,6 +111,53 @@ def _normalize_crls(crls: Optional[Sequence[Any]]) -> list[bytes]:
         raw = item.encode("utf-8") if isinstance(item, str) else bytes(item)
         if b"BEGIN X509 CRL" in raw:
             normalized.extend(parse_crls(raw))
+        else:
+            normalized.append(raw)
+    return normalized
+
+
+def parse_ocsp_responses(data: bytes) -> list[bytes]:
+    """Parse PEM OCSP response blocks or a single DER OCSP response."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise WebAuthnError("OCSP response data must be bytes")
+    raw = bytes(data)
+    blocks = re.findall(
+        rb"-----BEGIN OCSP RESPONSE-----.*?-----END OCSP RESPONSE-----",
+        raw, re.DOTALL,
+    )
+    if blocks:
+        parsed: list[bytes] = []
+        for block in blocks:
+            body = re.sub(
+                rb"-----(?:BEGIN|END) OCSP RESPONSE-----", b"", block,
+            )
+            body = re.sub(rb"\s+", b"", body)
+            if not body:
+                raise WebAuthnError("invalid PEM OCSP response")
+            try:
+                der = base64.b64decode(body, validate=True)
+                ocsp.load_der_ocsp_response(der)
+                parsed.append(der)
+            except Exception as exc:  # noqa: BLE001 - malformed OCSP
+                raise WebAuthnError("invalid PEM OCSP response") from exc
+        return parsed
+    if not raw.strip():
+        return []
+    try:
+        ocsp.load_der_ocsp_response(raw)
+    except Exception as exc:  # noqa: BLE001 - malformed OCSP
+        raise WebAuthnError("invalid DER OCSP response") from exc
+    return [raw]
+
+
+def _normalize_ocsp_responses(
+    responses: Optional[Sequence[Any]],
+) -> list[bytes]:
+    normalized: list[bytes] = []
+    for item in responses or []:
+        raw = item.encode("utf-8") if isinstance(item, str) else bytes(item)
+        if b"BEGIN OCSP RESPONSE" in raw:
+            normalized.extend(parse_ocsp_responses(raw))
         else:
             normalized.append(raw)
     return normalized
@@ -231,10 +281,207 @@ def _load_crls(crls: Optional[Sequence[Any]]) -> list[tuple[Any, bytes]]:
     return parsed
 
 
+def _load_ocsp_responses(responses: Optional[Sequence[Any]]) -> list[Any]:
+    parsed: list[Any] = []
+    for raw in _normalize_ocsp_responses(responses):
+        try:
+            parsed.append(ocsp.load_der_ocsp_response(raw))
+        except Exception as exc:  # noqa: BLE001 - malformed OCSP
+            raise WebAuthnError("invalid OCSP response") from exc
+    return parsed
+
+
+def _der_tlv(data: bytes, offset: int) -> tuple[int, bytes, int]:
+    if offset + 2 > len(data):
+        raise WebAuthnError("invalid public key encoding")
+    tag = data[offset]
+    first = data[offset + 1]
+    offset += 2
+    if first < 0x80:
+        length = first
+    elif first == 0x80:
+        raise WebAuthnError("invalid public key encoding")
+    else:
+        count = first & 0x7F
+        if count == 0 or count > 4 or offset + count > len(data):
+            raise WebAuthnError("invalid public key encoding")
+        length = int.from_bytes(data[offset:offset + count], "big")
+        offset += count
+    if offset + length > len(data):
+        raise WebAuthnError("invalid public key encoding")
+    return tag, data[offset:offset + length], offset + length
+
+
+def _subject_public_key_bits(public_key: Any) -> bytes:
+    spki = public_key.public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    tag, body, _end = _der_tlv(spki, 0)
+    if tag != 0x30:
+        raise WebAuthnError("invalid public key encoding")
+    alg_tag, _alg, pos = _der_tlv(body, 0)
+    if alg_tag != 0x30:
+        raise WebAuthnError("invalid public key encoding")
+    bits_tag, bits, _end = _der_tlv(body, pos)
+    if bits_tag != 0x03 or not bits or bits[0] != 0:
+        raise WebAuthnError("invalid public key encoding")
+    return bits[1:]
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _ocsp_single_times(single: Any) -> tuple[datetime, Optional[datetime]]:
+    if hasattr(single, "this_update_utc"):
+        this_update = single.this_update_utc
+    else:
+        this_update = single.this_update
+    if hasattr(single, "next_update_utc"):
+        next_update = single.next_update_utc
+    else:
+        next_update = getattr(single, "next_update", None)
+    return (
+        _as_utc(this_update),
+        _as_utc(next_update) if next_update is not None else None,
+    )
+
+
+def _ocsp_cert_id_matches_issuer(single: Any, issuer: x509.Certificate) -> bool:
+    try:
+        algorithm = single.hash_algorithm
+        name_hash = hashes.Hash(algorithm)
+        name_hash.update(issuer.subject.public_bytes())
+        key_hash = hashes.Hash(algorithm)
+        key_hash.update(_subject_public_key_bits(issuer.public_key()))
+        return hmac.compare_digest(
+            name_hash.finalize(), single.issuer_name_hash,
+        ) and hmac.compare_digest(
+            key_hash.finalize(), single.issuer_key_hash,
+        )
+    except Exception:  # noqa: BLE001 - malformed CertID/key encoding
+        return False
+
+
+def _ocsp_signer_candidates(response: Any, issuer: x509.Certificate) -> list[Any]:
+    candidates: list[x509.Certificate] = [issuer]
+    issuer_der = issuer.public_bytes(serialization.Encoding.DER)
+    try:
+        included = list(response.certificates)
+    except Exception:  # noqa: BLE001 - malformed certificates list
+        included = []
+    for item in included:
+        try:
+            if isinstance(item, x509.Certificate):
+                cert = item
+            else:
+                cert = x509.load_der_x509_certificate(bytes(item))
+        except Exception:  # noqa: BLE001 - malformed responder cert
+            continue
+        if cert.public_bytes(serialization.Encoding.DER) != issuer_der:
+            candidates.append(cert)
+    return candidates
+
+
+def _ocsp_authorized_signer(
+    response: Any, issuer: x509.Certificate, now: datetime,
+) -> Optional[x509.Certificate]:
+    try:
+        if response.response_status != ocsp.OCSPResponseStatus.SUCCESSFUL:
+            return None
+        responder_name = response.responder_name
+        responder_key_hash = response.responder_key_hash
+    except Exception:  # noqa: BLE001 - malformed/unsuccessful response
+        return None
+    issuer_der = issuer.public_bytes(serialization.Encoding.DER)
+    for signer in _ocsp_signer_candidates(response, issuer):
+        if responder_name is not None:
+            if signer.subject != responder_name:
+                continue
+        elif responder_key_hash is not None:
+            try:
+                digest = hashes.Hash(hashes.SHA1())
+                digest.update(_subject_public_key_bits(signer.public_key()))
+                key_hash = digest.finalize()
+            except Exception:  # noqa: BLE001 - malformed signer key
+                continue
+            if not hmac.compare_digest(key_hash, responder_key_hash):
+                continue
+        else:
+            continue
+        is_issuer = signer.public_bytes(serialization.Encoding.DER) == issuer_der
+        if not is_issuer:
+            try:
+                _verify_certificate_validity(signer)
+                _verify_certificate_signed_by(signer, issuer)
+                eku = signer.extensions.get_extension_for_class(
+                    x509.ExtendedKeyUsage,
+                ).value
+                if ExtendedKeyUsageOID.OCSP_SIGNING not in eku:
+                    continue
+                try:
+                    usage = signer.extensions.get_extension_for_class(
+                        x509.KeyUsage,
+                    ).value
+                except x509.ExtensionNotFound:
+                    usage = None
+                if usage is not None and not usage.digital_signature:
+                    continue
+            except (WebAuthnError, x509.ExtensionNotFound):
+                continue
+        try:
+            _verify_public_key_signature(
+                signer.public_key(), response.signature,
+                response.tbs_response_bytes,
+                response.signature_hash_algorithm,
+                error="OCSP response signature verification failed",
+            )
+        except WebAuthnError:
+            continue
+        return signer
+    return None
+
+
+def _check_ocsp_responses_for_certificate(
+    cert: x509.Certificate, issuer: x509.Certificate,
+    parsed_ocsp: Sequence[Any], now: datetime,
+) -> bool:
+    covered = False
+    for response in parsed_ocsp:
+        if _ocsp_authorized_signer(response, issuer, now) is None:
+            continue
+        try:
+            singles = list(response.responses)
+        except Exception:  # noqa: BLE001 - malformed response list
+            continue
+        for single in singles:
+            if single.serial_number != cert.serial_number:
+                continue
+            if not _ocsp_cert_id_matches_issuer(single, issuer):
+                continue
+            if single.certificate_status == ocsp.OCSPCertStatus.REVOKED:
+                raise WebAuthnError("attestation certificate is revoked")
+            if single.certificate_status != ocsp.OCSPCertStatus.GOOD:
+                continue
+            try:
+                this_update, next_update = _ocsp_single_times(single)
+            except Exception:  # noqa: BLE001 - malformed times
+                continue
+            if this_update > now:
+                continue
+            if next_update is not None and now > next_update:
+                continue
+            covered = True
+    return covered
+
+
 def _check_certificate_revocation(
     cert: x509.Certificate, issuer: x509.Certificate,
     parsed_crls: Sequence[tuple[x509.CertificateRevocationList, bytes]],
-    policy: str, now: datetime,
+    parsed_ocsp: Sequence[Any], policy: str, now: datetime,
 ) -> bool:
     covered = False
     for crl, _der in parsed_crls:
@@ -258,9 +505,14 @@ def _check_certificate_revocation(
         if nxt is not None and now > nxt:
             continue
         covered = True
+    if _check_ocsp_responses_for_certificate(
+        cert, issuer, parsed_ocsp, now,
+    ):
+        covered = True
     if policy == "required" and not covered:
         raise WebAuthnError(
-            "attestation revocation status unavailable: no valid CRL for issuer"
+            "attestation revocation status unavailable: "
+            "no valid CRL or OCSP response for issuer"
         )
     return covered
 
@@ -268,13 +520,15 @@ def _check_certificate_revocation(
 def verify_attestation_chain(
     x5c_chain: Sequence[bytes], roots: Sequence[bytes], *,
     crls: Optional[Sequence[Any]] = None,
+    ocsp_responses: Optional[Sequence[Any]] = None,
     revocation_policy: str = "off",
 ) -> list[bytes]:
     """Verify an x5c DER certificate chain against trusted root DER certs.
 
-    ``revocation_policy``: ``off`` (default), ``if-present`` (check any
-    matching valid CRL and reject revoked certificates) or ``required``
-    (every non-root certificate must be covered by a current valid CRL).
+    ``revocation_policy``: ``off`` (default), ``if-present`` (check matching
+    CRLs/OCSP responses and reject revoked certificates) or ``required``
+    (every non-root certificate must be covered by a current valid CRL or a
+    fresh valid GOOD OCSP response from an authorized responder).
     """
     revocation = str(revocation_policy or "off").strip().lower()
     if revocation not in ("off", "if-present", "required"):
@@ -323,9 +577,10 @@ def verify_attestation_chain(
         raise WebAuthnError("attestation certificate chain is not trusted")
     if revocation != "off":
         parsed_crls = _load_crls(crls)
-        if not parsed_crls:
+        parsed_ocsp = _load_ocsp_responses(ocsp_responses)
+        if not parsed_crls and not parsed_ocsp:
             raise WebAuthnError(
-                "attestation revocation checking requires CRLs"
+                "attestation revocation checking requires CRLs or OCSP responses"
             )
         links = [(certs[i], certs[i + 1]) for i in range(len(certs) - 1)]
         if matched_root is not None:
@@ -333,7 +588,7 @@ def verify_attestation_chain(
         now = datetime.now(timezone.utc)
         for child, issuer in links:
             _check_certificate_revocation(
-                child, issuer, parsed_crls, revocation, now,
+                child, issuer, parsed_crls, parsed_ocsp, revocation, now,
             )
     return [c.public_bytes(serialization.Encoding.DER) for c in certs]
 
@@ -719,8 +974,9 @@ def _attestation_verify_options(
     attestation_policy: str,
     attestation_roots: Optional[Sequence[Any]],
     attestation_crls: Optional[Sequence[Any]],
+    attestation_ocsp: Optional[Sequence[Any]],
     revocation_policy: str,
-) -> tuple[str, str, list[Any], list[Any], dict[str, Any]]:
+) -> tuple[str, str, list[Any], list[Any], list[Any], dict[str, Any]]:
     policy = str(attestation_policy or "none").strip().lower()
     if policy not in ("none", "if-present", "required"):
         raise WebAuthnError(f"invalid attestation policy: {attestation_policy!r}")
@@ -731,6 +987,7 @@ def _attestation_verify_options(
         )
     roots_input = list(attestation_roots or [])
     crls_input = list(attestation_crls or [])
+    ocsp_input = list(attestation_ocsp or [])
     if revocation != "off":
         if policy == "none":
             raise WebAuthnError(
@@ -746,12 +1003,16 @@ def _attestation_verify_options(
             raise WebAuthnError(
                 "attestation revocation checking requires attestation_roots"
             )
-        if not crls_input:
+        if not crls_input and not ocsp_input:
             raise WebAuthnError(
-                "attestation revocation checking requires CRLs"
+                "attestation revocation checking requires CRLs or OCSP responses"
             )
-    options = {"crls": crls_input, "revocation_policy": revocation}
-    return policy, revocation, roots_input, crls_input, options
+    options = {
+        "crls": crls_input,
+        "ocsp_responses": ocsp_input,
+        "revocation_policy": revocation,
+    }
+    return policy, revocation, roots_input, crls_input, ocsp_input, options
 
 
 def verify_registration(
@@ -763,23 +1024,19 @@ def verify_registration(
     allowed_formats: Optional[Sequence[str]] = None,
     allowed_aaguids: Optional[Sequence[str]] = None,
     attestation_crls: Optional[Sequence[Any]] = None,
+    attestation_ocsp: Optional[Sequence[Any]] = None,
     revocation_policy: str = "off",
 ) -> dict[str, Any]:
     """Verify navigator.credentials.create() output and return credential data.
 
-    ``attestation_policy``: ``none`` (accept all formats; verify packed
-    statements when present), ``if-present`` (validate x5c chains against
-    ``attestation_roots`` whenever present) or ``required`` (require a
-    supported certificate-chain attestation trusted by the configured roots).
-    ``revocation_policy``: ``off`` (default), ``if-present`` (apply supplied
-    matching CRLs and reject revoked certificates) or ``required`` (require a
-    current valid CRL covering every non-root chain certificate; also requires
-    ``attestation_policy="required"`` and at least one CRL).
+    ``attestation_policy`` is ``none``, ``if-present`` or ``required``;
+    ``revocation_policy`` is ``off``, ``if-present`` or ``required`` and uses
+    ``attestation_crls``/``attestation_ocsp`` with ``attestation_roots``.
     """
-    policy, revocation, roots_input, _crls_input, chain_options = (
+    policy, revocation, roots_input, _crls_input, _ocsp_input, chain_options = (
         _attestation_verify_options(
             attestation_policy, attestation_roots,
-            attestation_crls, revocation_policy,
+            attestation_crls, attestation_ocsp, revocation_policy,
         )
     )
     cid = credential_id(credential)

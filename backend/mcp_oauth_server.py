@@ -86,6 +86,9 @@ from backend.mcp_webauthn import (
 )
 from backend.mcp_webauthn import parse_crls as parse_attestation_crls
 from backend.mcp_webauthn import (
+    parse_ocsp_responses as parse_attestation_ocsp,
+)
+from backend.mcp_webauthn import (
     verify_authentication as verify_webauthn_authentication,
 )
 from backend.mcp_webauthn import (
@@ -3000,6 +3003,24 @@ def _webauthn_attestation_settings() -> dict[str, Any]:
             raise ValueError(str(exc)) from exc
         if not crls:
             raise ValueError("attestation CRLs file contains no CRLs")
+    ocsp_responses: list[bytes] = []
+    ocsp_file = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE") or ""
+    ).strip()
+    if ocsp_file:
+        try:
+            with open(ocsp_file, "rb") as handle:
+                ocsp_data = handle.read()
+        except OSError as exc:
+            raise ValueError(
+                f"cannot read attestation OCSP file: {exc}"
+            ) from exc
+        try:
+            ocsp_responses = parse_attestation_ocsp(ocsp_data)
+        except WebAuthnError as exc:
+            raise ValueError(str(exc)) from exc
+        if not ocsp_responses:
+            raise ValueError("attestation OCSP file contains no responses")
     if revocation_policy != "off":
         if policy == "none":
             raise ValueError(
@@ -3016,10 +3037,11 @@ def _webauthn_attestation_settings() -> dict[str, Any]:
                 "attestation revocation checking requires "
                 "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE"
             )
-        if not crls:
+        if not crls and not ocsp_responses:
             raise ValueError(
                 "attestation revocation checking requires "
-                "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE"
+                "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE or "
+                "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE"
             )
     return {
         "attestation_policy": policy,
@@ -3027,6 +3049,7 @@ def _webauthn_attestation_settings() -> dict[str, Any]:
         "allowed_formats": formats or None,
         "allowed_aaguids": aaguids or None,
         "attestation_crls": crls,
+        "attestation_ocsp": ocsp_responses,
         "revocation_policy": revocation_policy,
     }
 
@@ -5575,6 +5598,7 @@ def auth_server_status() -> dict[str, Any]:
             "allowed_aaguids": att["allowed_aaguids"] or [],
             "revocation_policy": att["revocation_policy"],
             "crls_configured": len(att["attestation_crls"]),
+            "ocsp_responses_configured": len(att["attestation_ocsp"]),
         }
     except ValueError as exc:
         webauthn_attestation = {"error": str(exc)}

@@ -16,7 +16,8 @@ import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+from cryptography.x509 import ocsp
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 RESOURCE = "http://testserver/mcp"
 ISSUER = "http://testserver/oauth"
@@ -53,6 +54,7 @@ def oauth_env(monkeypatch, tmp_path):
         "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS",
         "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY",
         "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE",
+        "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE",
     ):
         monkeypatch.delenv(key, raising=False)
     db = tmp_path / "webauthn.db"
@@ -175,6 +177,7 @@ def _make_cert(
     is_ca: bool = False, not_before: datetime | None = None,
     not_after: datetime | None = None, key=None,
     path_length: int | None = None, key_cert_sign: bool | None = None,
+    serial_number: int | None = None, ocsp_signing: bool = False,
 ):
     private_key = key or ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
@@ -184,7 +187,10 @@ def _make_cert(
         .subject_name(subject)
         .issuer_name(issuer_name or subject)
         .public_key(private_key.public_key())
-        .serial_number(x509.random_serial_number())
+        .serial_number(
+            serial_number if serial_number is not None
+            else x509.random_serial_number()
+        )
         .not_valid_before(not_before or (now - timedelta(minutes=5)))
         .not_valid_after(not_after or (now + timedelta(days=30)))
         .add_extension(
@@ -201,6 +207,11 @@ def _make_cert(
                 crl_sign=False, encipher_only=False, decipher_only=False,
             ),
             critical=True,
+        )
+    if ocsp_signing:
+        builder = builder.add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.OCSP_SIGNING]),
+            critical=False,
         )
     cert = builder.sign(issuer_key or private_key, hashes.SHA256())
     return (
@@ -235,6 +246,45 @@ def _make_crl(
         crl.public_bytes(serialization.Encoding.DER),
         crl.public_bytes(serialization.Encoding.PEM),
     )
+
+
+def _make_ocsp_response(
+    cert, issuer, *, status=ocsp.OCSPCertStatus.GOOD,
+    hash_algorithm=None, this_update=None, next_update=None,
+    revocation_time=None, revocation_reason=None,
+    signer_key=None, responder_encoding=ocsp.OCSPResponderEncoding.NAME,
+    responder_cert=None, include_certs=None, sign_hash_algorithm=None,
+):
+    now = datetime.now(timezone.utc)
+    builder = ocsp.OCSPResponseBuilder().add_response(
+        cert=cert, issuer=issuer, algorithm=hash_algorithm or hashes.SHA1(),
+        cert_status=status,
+        this_update=(
+            this_update if this_update is not None
+            else now - timedelta(minutes=5)
+        ),
+        next_update=(
+            next_update if next_update is not None
+            else now + timedelta(days=1)
+        ),
+        revocation_time=revocation_time,
+        revocation_reason=revocation_reason,
+    )
+    builder = builder.responder_id(
+        responder_encoding, responder_cert or issuer,
+    )
+    if include_certs:
+        builder = builder.certificates(list(include_certs))
+    response = builder.sign(
+        signer_key, sign_hash_algorithm or hashes.SHA256(),
+    )
+    der = response.public_bytes(serialization.Encoding.DER)
+    pem = (
+        b"-----BEGIN OCSP RESPONSE-----\n"
+        + base64.encodebytes(der)
+        + b"-----END OCSP RESPONSE-----\n"
+    )
+    return response, der, pem
 
 
 class SoftwareAuthenticator:
@@ -1013,6 +1063,239 @@ class TestWebAuthnVerification:
                 revocation_policy="required", **base,
             )
 
+    def test_attestation_ocsp_revocation_policy(self):
+        from backend.mcp_webauthn import (
+            WebAuthnError,
+            parse_ocsp_responses,
+            verify_registration,
+        )
+
+        root_key, root_cert, root_der, root_pem = _make_cert(
+            "Root CA", is_ca=True,
+        )
+        inter_key, inter_cert, inter_der, _ = _make_cert(
+            "Inter CA", issuer_key=root_key,
+            issuer_name=root_cert.subject, is_ca=True,
+        )
+        leaf_key, leaf_cert, leaf_der, _ = _make_cert(
+            "Leaf", issuer_key=inter_key, issuer_name=inter_cert.subject,
+        )
+        _, root_ocsp_der, root_ocsp_pem = _make_ocsp_response(
+            inter_cert, root_cert, signer_key=root_key,
+        )
+        _, leaf_ocsp_der, leaf_ocsp_pem = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=inter_key,
+        )
+        assert parse_ocsp_responses(
+            root_ocsp_pem + leaf_ocsp_pem,
+        ) == [root_ocsp_der, leaf_ocsp_der]
+        assert parse_ocsp_responses(leaf_ocsp_der) == [leaf_ocsp_der]
+        assert parse_ocsp_responses(b"") == []
+        with pytest.raises(WebAuthnError, match="invalid PEM OCSP"):
+            parse_ocsp_responses(
+                b"-----BEGIN OCSP RESPONSE-----\nbad\n"
+                b"-----END OCSP RESPONSE-----"
+            )
+        with pytest.raises(WebAuthnError, match="invalid DER OCSP"):
+            parse_ocsp_responses(b"not-ocsp")
+
+        auth = SoftwareAuthenticator()
+        cred = auth.registration_credential(
+            "c-ocsp", fmt="packed", x5c_chain=[leaf_der, inter_der],
+            attestation_key=leaf_key,
+        )
+        base = {
+            "expected_challenge": "c-ocsp",
+            "expected_origin": "http://testserver", "rp_id": "testserver",
+        }
+        both_pem = root_ocsp_pem + leaf_ocsp_pem
+        result = verify_registration(
+            cred, attestation_policy="required",
+            attestation_roots=[root_pem], attestation_ocsp=[both_pem],
+            revocation_policy="required", **base,
+        )
+        assert result["attestation_chain_trusted"] is True
+        assert result["attestation_revocation_policy"] == "required"
+        assert result["attestation_revocation_checked"] is True
+
+        # CRL coverage for one link plus OCSP coverage for the leaf link.
+        _root_crl, _, root_crl_pem = _make_crl(root_key, root_cert)
+        combined = verify_registration(
+            cred, attestation_policy="required",
+            attestation_roots=[root_der], attestation_crls=[root_crl_pem],
+            attestation_ocsp=[leaf_ocsp_pem], revocation_policy="required",
+            **base,
+        )
+        assert combined["attestation_revocation_checked"] is True
+
+        # Delegated responder cert (HASH ResponderID) included in response.
+        delegated_key, delegated_cert, _, _ = _make_cert(
+            "OCSP Responder", issuer_key=inter_key,
+            issuer_name=inter_cert.subject, ocsp_signing=True,
+        )
+        delegated = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=delegated_key,
+            responder_encoding=ocsp.OCSPResponderEncoding.HASH,
+            responder_cert=delegated_cert, include_certs=[delegated_cert],
+        )[2]
+        verified_delegated = verify_registration(
+            cred, attestation_policy="required",
+            attestation_roots=[root_der],
+            attestation_ocsp=[root_ocsp_pem + delegated],
+            revocation_policy="required", **base,
+        )
+        assert verified_delegated["attestation_revocation_checked"] is True
+
+        # Unauthorized/incomplete responder responses do not cover the leaf.
+        now = datetime.now(timezone.utc)
+        no_eku_key, no_eku_cert, _, _ = _make_cert(
+            "No EKU Responder", issuer_key=inter_key,
+            issuer_name=inter_cert.subject,
+        )
+        no_eku = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=no_eku_key,
+            responder_encoding=ocsp.OCSPResponderEncoding.HASH,
+            responder_cert=no_eku_cert, include_certs=[no_eku_cert],
+        )[2]
+        wrong_issuer_key, wrong_issuer_cert, _, _ = _make_cert(
+            "Wrong Issuer Responder", issuer_key=root_key,
+            issuer_name=root_cert.subject, ocsp_signing=True,
+        )
+        wrong_issuer = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=wrong_issuer_key,
+            responder_encoding=ocsp.OCSPResponderEncoding.HASH,
+            responder_cert=wrong_issuer_cert,
+            include_certs=[wrong_issuer_cert],
+        )[2]
+        expired_key, expired_cert, _, _ = _make_cert(
+            "Expired Responder", issuer_key=inter_key,
+            issuer_name=inter_cert.subject, ocsp_signing=True,
+            not_before=now - timedelta(days=3),
+            not_after=now - timedelta(days=1),
+        )
+        expired = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=expired_key,
+            responder_encoding=ocsp.OCSPResponderEncoding.HASH,
+            responder_cert=expired_cert, include_certs=[expired_cert],
+        )[2]
+        no_include = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=delegated_key,
+            responder_encoding=ocsp.OCSPResponderEncoding.HASH,
+            responder_cert=delegated_cert,
+        )[2]
+        tampered = bytearray(leaf_ocsp_der)
+        tampered[-1] ^= 0x01
+        bad_signature = bytes(tampered)
+        assert parse_ocsp_responses(bad_signature) == [bad_signature]
+        other_ca_key, other_ca_cert, _, _ = _make_cert(
+            "Other CA", is_ca=True,
+        )
+        _, other_leaf_cert, _, _ = _make_cert(
+            "Other Leaf", issuer_key=other_ca_key,
+            issuer_name=other_ca_cert.subject,
+            serial_number=leaf_cert.serial_number,
+        )
+        cert_id_mismatch = _make_ocsp_response(
+            other_leaf_cert, other_ca_cert, signer_key=inter_key,
+            responder_cert=inter_cert,
+        )[2]
+        for bad_pem in (
+            no_eku, wrong_issuer, expired, no_include, bad_signature,
+            cert_id_mismatch,
+        ):
+            with pytest.raises(
+                WebAuthnError, match="revocation status unavailable",
+            ):
+                verify_registration(
+                    cred, attestation_policy="required",
+                    attestation_roots=[root_der],
+                    attestation_ocsp=[root_ocsp_pem + bad_pem],
+                    revocation_policy="required", **base,
+                )
+
+        # Revoked responses are rejected even under optional coverage or stale.
+        revoked = _make_ocsp_response(
+            leaf_cert, inter_cert, status=ocsp.OCSPCertStatus.REVOKED,
+            revocation_time=now - timedelta(hours=1),
+            revocation_reason=x509.ReasonFlags.key_compromise,
+            signer_key=inter_key,
+        )[2]
+        for policy in ("if-present", "required"):
+            with pytest.raises(WebAuthnError, match="revoked"):
+                verify_registration(
+                    cred, attestation_policy=policy,
+                    attestation_roots=[root_der],
+                    attestation_ocsp=[root_ocsp_pem + revoked],
+                    revocation_policy=policy, **base,
+                )
+        stale_revoked = _make_ocsp_response(
+            leaf_cert, inter_cert, status=ocsp.OCSPCertStatus.REVOKED,
+            this_update=now - timedelta(days=3),
+            next_update=now - timedelta(days=1),
+            revocation_time=now - timedelta(days=2),
+            signer_key=inter_key,
+        )[2]
+        with pytest.raises(WebAuthnError, match="revoked"):
+            verify_registration(
+                cred, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                attestation_ocsp=[root_ocsp_pem + stale_revoked],
+                revocation_policy="if-present", **base,
+            )
+
+        # Unknown/stale/future GOOD responses are not coverage; optional
+        # policy ignores them while required fails closed.
+        unknown = _make_ocsp_response(
+            leaf_cert, inter_cert, status=ocsp.OCSPCertStatus.UNKNOWN,
+            signer_key=inter_key,
+        )[2]
+        stale_good = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=inter_key,
+            this_update=now - timedelta(days=3),
+            next_update=now - timedelta(days=1),
+        )[2]
+        future_good = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=inter_key,
+            this_update=now + timedelta(days=1),
+            next_update=now + timedelta(days=2),
+        )[2]
+        for bad_pem in (unknown, stale_good, future_good):
+            with pytest.raises(
+                WebAuthnError, match="revocation status unavailable",
+            ):
+                verify_registration(
+                    cred, attestation_policy="required",
+                    attestation_roots=[root_der],
+                    attestation_ocsp=[root_ocsp_pem + bad_pem],
+                    revocation_policy="required", **base,
+                )
+        unsuccessful = ocsp.OCSPResponseBuilder.build_unsuccessful(
+            ocsp.OCSPResponseStatus.TRY_LATER,
+        ).public_bytes(serialization.Encoding.DER)
+        assert parse_ocsp_responses(unsuccessful) == [unsuccessful]
+        with pytest.raises(WebAuthnError, match="revocation status unavailable"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_ocsp=[root_ocsp_pem, unsuccessful],
+                revocation_policy="required", **base,
+            )
+        optional = verify_registration(
+            cred, attestation_policy="if-present",
+            attestation_roots=[root_der],
+            attestation_ocsp=[root_ocsp_pem + unknown],
+            revocation_policy="if-present", **base,
+        )
+        assert optional["attestation_revocation_policy"] == "if-present"
+        assert optional["attestation_revocation_checked"] is True
+
+        with pytest.raises(WebAuthnError, match="invalid OCSP response"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der], attestation_ocsp=[b"junk"],
+                revocation_policy="required", **base,
+            )
+
 
 class TestPasskeyOAuthFlow:
     def test_register_login_consent_token_and_pages(self, client, oauth_env):
@@ -1349,6 +1632,7 @@ class TestPasskeyOAuthFlow:
             "allowed_formats": ["packed"],
             "allowed_aaguids": [aaguid.hex()],
             "revocation_policy": "off", "crls_configured": 0,
+            "ocsp_responses_configured": 0,
         }
 
         auth = SoftwareAuthenticator(aaguid=aaguid)
@@ -1647,6 +1931,152 @@ class TestPasskeyOAuthFlow:
         no_crls = client.post("/oauth/webauthn/register/begin", json={})
         assert no_crls.status_code == 400
         assert "requires" in no_crls.json()["error_description"]
+
+    def test_attestation_ocsp_env_enforcement(
+        self, client, oauth_env, monkeypatch, tmp_path,
+    ):
+        from backend.mcp_oauth_server import (
+            auth_server_status,
+            create_user,
+            list_passkey_credentials,
+            passkey_credential_count,
+        )
+
+        root_key, root_cert, _root_der, root_pem = _make_cert(
+            "Root CA", is_ca=True,
+        )
+        inter_key, inter_cert, inter_der, _ = _make_cert(
+            "Inter CA", issuer_key=root_key,
+            issuer_name=root_cert.subject, is_ca=True,
+        )
+        leaf_key, leaf_cert, leaf_der, _ = _make_cert(
+            "Leaf", issuer_key=inter_key,
+            issuer_name=inter_cert.subject,
+        )
+        delegated_key, delegated_cert, _, _ = _make_cert(
+            "OCSP Responder", issuer_key=inter_key,
+            issuer_name=inter_cert.subject, ocsp_signing=True,
+        )
+        _, _, root_ocsp_pem = _make_ocsp_response(
+            inter_cert, root_cert, signer_key=root_key,
+        )
+        _, _, leaf_good_pem = _make_ocsp_response(
+            leaf_cert, inter_cert, signer_key=delegated_key,
+            responder_encoding=ocsp.OCSPResponderEncoding.HASH,
+            responder_cert=delegated_cert, include_certs=[delegated_cert],
+        )
+        now = datetime.now(timezone.utc)
+        _, _, leaf_revoked_pem = _make_ocsp_response(
+            leaf_cert, inter_cert, status=ocsp.OCSPCertStatus.REVOKED,
+            revocation_time=now - timedelta(hours=1),
+            revocation_reason=x509.ReasonFlags.key_compromise,
+            signer_key=inter_key,
+        )
+        roots_file = tmp_path / "roots.pem"
+        roots_file.write_bytes(root_pem)
+        ocsp_file = tmp_path / "ocsp.pem"
+        ocsp_file.write_bytes(root_ocsp_pem + leaf_good_pem)
+        create_user("alice", "alice-password-1")
+        _, params = _params()
+        assert _password_login(
+            client, params, "alice", "alice-password-1",
+        ).status_code == 200
+
+        aaguid = bytes(range(16))
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "required",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE", str(roots_file),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", "packed",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS", aaguid.hex(),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY", "required",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE", str(ocsp_file),
+        )
+        status = auth_server_status()["webauthn_attestation"]
+        assert status["revocation_policy"] == "required"
+        assert status["crls_configured"] == 0
+        assert status["ocsp_responses_configured"] == 2
+
+        auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin = client.post("/oauth/webauthn/register/begin", json={})
+        assert begin.status_code == 200, begin.text
+        good = client.post("/oauth/webauthn/register/finish", json={
+            "credential": auth.registration_credential(
+                begin.json()["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+            "name": "OCSP verified key",
+        })
+        assert good.status_code == 200, good.text
+        good_body = good.json()
+        assert good_body["attestation_revocation_policy"] == "required"
+        assert good_body["attestation_revocation_checked"] is True
+        stored = list_passkey_credentials("alice")
+        assert stored[0]["attestation_revocation_policy"] == "required"
+        assert stored[0]["attestation_revocation_checked"] is True
+        assert passkey_credential_count("alice") == 1
+
+        # Revoked OCSP response rejects registration and stores nothing.
+        ocsp_file.write_bytes(root_ocsp_pem + leaf_revoked_pem)
+        revoked_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_revoked = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        revoked = client.post("/oauth/webauthn/register/finish", json={
+            "credential": revoked_auth.registration_credential(
+                begin_revoked["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+        })
+        assert revoked.status_code == 400
+        assert "revoked" in revoked.json()["error_description"]
+        assert passkey_credential_count("alice") == 1
+
+        # Missing leaf-response coverage fails closed under required policy.
+        ocsp_file.write_bytes(root_ocsp_pem)
+        missing_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_missing = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        missing = client.post("/oauth/webauthn/register/finish", json={
+            "credential": missing_auth.registration_credential(
+                begin_missing["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+        })
+        assert missing.status_code == 400
+        assert "revocation status unavailable" in missing.json()[
+            "error_description"
+        ]
+
+        # Malformed OCSP bundle fails closed in status and begin/finish.
+        ocsp_file.write_bytes(
+            b"-----BEGIN OCSP RESPONSE-----\n@@@\n"
+            b"-----END OCSP RESPONSE-----\n"
+        )
+        assert "error" in auth_server_status()["webauthn_attestation"]
+        malformed = client.post("/oauth/webauthn/register/begin", json={})
+        assert malformed.status_code == 400
+        assert "invalid" in malformed.json()["error_description"]
+
+        # Removing the only revocation source fails configuration closed.
+        ocsp_file.write_bytes(root_ocsp_pem + leaf_good_pem)
+        monkeypatch.delenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE",
+        )
+        assert "error" in auth_server_status()["webauthn_attestation"]
+        no_source = client.post("/oauth/webauthn/register/begin", json={})
+        assert no_source.status_code == 400
+        assert "requires" in no_source.json()["error_description"]
 
     def test_registration_requires_session_and_enrollment_errors(
         self, client, monkeypatch,
