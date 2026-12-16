@@ -42,6 +42,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -156,6 +157,25 @@ _SCHEMA = (
         used INTEGER NOT NULL DEFAULT 0
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_recovery_codes (
+        username TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0,
+        used_at REAL,
+        PRIMARY KEY (username, code_hash)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_login_throttle (
+        username TEXT PRIMARY KEY,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        window_started_at REAL,
+        locked_until REAL,
+        updated_at REAL NOT NULL
+    )
+    """,
 )
 
 _MEM_CONN: Optional[sqlite3.Connection] = None
@@ -267,6 +287,8 @@ def reset_oauth_store() -> None:
             conn.execute("DELETE FROM oauth_users")
             conn.execute("DELETE FROM oauth_oidc_states")
             conn.execute("DELETE FROM oauth_mfa_challenges")
+            conn.execute("DELETE FROM oauth_recovery_codes")
+            conn.execute("DELETE FROM oauth_login_throttle")
         _BOOTSTRAP_CACHE.clear()
         _KEY_CACHE.clear()
         _DB_ACTIVE_CACHE.clear()
@@ -1006,10 +1028,13 @@ def set_user_password(username: str, password: str) -> bool:
             (_hash_password(password), username),
         )
         if cur.rowcount:
-            conn.execute(
-                "DELETE FROM oauth_mfa_challenges WHERE username = ?",
-                (username,),
-            )
+            for table in (
+                "oauth_mfa_challenges", "oauth_recovery_codes",
+                "oauth_login_throttle",
+            ):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE username = ?", (username,),
+                )
         return cur.rowcount > 0
 
 
@@ -1024,15 +1049,30 @@ def disable_user(username: str, disabled: bool = True) -> bool:
                 "DELETE FROM oauth_mfa_challenges WHERE username = ?",
                 (username,),
             )
+            conn.execute(
+                "DELETE FROM oauth_login_throttle WHERE username = ?",
+                (username,),
+            )
         return cur.rowcount > 0
 
 
 def delete_user(username: str) -> bool:
     with _connect() as conn:
-        conn.execute(
-            "DELETE FROM oauth_mfa_challenges WHERE username = ?", (username,),
-        )
+        for table in (
+            "oauth_mfa_challenges", "oauth_recovery_codes",
+            "oauth_login_throttle",
+        ):
+            conn.execute(f"DELETE FROM {table} WHERE username = ?", (username,))
         cur = conn.execute("DELETE FROM oauth_users WHERE username = ?", (username,))
+        return cur.rowcount > 0
+
+
+def unlock_user(username: str) -> bool:
+    """Clear failed-attempt/lockout state for *username*."""
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM oauth_login_throttle WHERE username = ?", (username,),
+        )
         return cur.rowcount > 0
 
 
@@ -1060,6 +1100,81 @@ def get_user(username: str) -> Optional[dict[str, Any]]:
     return _public_user(row) if row is not None else None
 
 
+def _login_max_attempts() -> int:
+    return max(1, _int_env("JAMBU_OAUTH_LOGIN_MAX_ATTEMPTS", 5))
+
+
+def _login_window_seconds() -> int:
+    return max(1, _int_env("JAMBU_OAUTH_LOGIN_WINDOW_SECONDS", 300))
+
+
+def _login_lockout_seconds() -> int:
+    return max(1, _int_env("JAMBU_OAUTH_LOGIN_LOCKOUT_SECONDS", 900))
+
+
+def _login_lock_until(conn: sqlite3.Connection, username: str, now: float) -> float:
+    row = conn.execute(
+        "SELECT locked_until FROM oauth_login_throttle WHERE username = ?",
+        (username,),
+    ).fetchone()
+    if row is None or row["locked_until"] is None:
+        return 0.0
+    locked_until = float(row["locked_until"])
+    return locked_until if locked_until > now else 0.0
+
+
+def login_lockout_remaining(username: str, *, now: Optional[float] = None) -> int:
+    """Seconds remaining in an account lockout (0 when not locked)."""
+    if not isinstance(username, str) or not username:
+        return 0
+    now_val = time.time() if now is None else float(now)
+    with _connect() as conn:
+        remaining = _login_lock_until(conn, username, now_val) - now_val
+    return max(0, int(math.ceil(remaining))) if remaining > 0 else 0
+
+
+def _record_login_failure(conn: sqlite3.Connection, username: str, now: float) -> float:
+    max_attempts = _login_max_attempts()
+    window = _login_window_seconds()
+    lockout = _login_lockout_seconds()
+    row = conn.execute(
+        "SELECT failed_count, window_started_at, locked_until "
+        "FROM oauth_login_throttle WHERE username = ?",
+        (username,),
+    ).fetchone()
+    count = 1
+    window_start = now
+    if row is not None:
+        prev_window = row["window_started_at"]
+        prev_lock = row["locked_until"]
+        window_expired = (
+            prev_window is not None and now - float(prev_window) > window
+        )
+        lock_expired = prev_lock is not None and float(prev_lock) <= now
+        if not window_expired and not lock_expired:
+            count = int(row["failed_count"] or 0) + 1
+            window_start = (
+                float(prev_window) if prev_window is not None else now
+            )
+    locked_until = now + lockout if count >= max_attempts else None
+    conn.execute(
+        "INSERT INTO oauth_login_throttle "
+        "(username, failed_count, window_started_at, locked_until, updated_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(username) DO UPDATE SET failed_count = excluded.failed_count, "
+        "window_started_at = excluded.window_started_at, "
+        "locked_until = excluded.locked_until, updated_at = excluded.updated_at",
+        (username, count, window_start, locked_until, now),
+    )
+    return float(locked_until) if locked_until is not None else 0.0
+
+
+def _clear_login_failures(conn: sqlite3.Connection, username: str) -> None:
+    conn.execute(
+        "DELETE FROM oauth_login_throttle WHERE username = ?", (username,),
+    )
+
+
 def verify_user_password(
     username: str, password: str, *, update_last_login: bool = True,
 ) -> Optional[dict[str, Any]]:
@@ -1073,14 +1188,20 @@ def verify_user_password(
             # Perform a comparable hash even for unknown/disabled users.
             _verify_password(password, _DUMMY_PASSWORD_HASH)
             return None
+        now = time.time()
+        if _login_lock_until(conn, username, now) > 0:
+            _verify_password(password, _DUMMY_PASSWORD_HASH)
+            return None
         if not _verify_password(password, str(row["password_hash"])):
+            if not row["oidc_subject"]:
+                _record_login_failure(conn, username, now)
             return None
         if update_last_login:
-            now = time.time()
             conn.execute(
                 "UPDATE oauth_users SET last_login = ? WHERE username = ?",
                 (now, username),
             )
+            _clear_login_failures(conn, username)
             row = conn.execute(
                 "SELECT * FROM oauth_users WHERE username = ?", (username,),
             ).fetchone()
@@ -1093,6 +1214,7 @@ def _mark_last_login(username: str) -> None:
             "UPDATE oauth_users SET last_login = ? WHERE username = ?",
             (time.time(), username),
         )
+        _clear_login_failures(conn, username)
 
 
 # ---------------------------------------------------------------------------
@@ -1175,6 +1297,9 @@ def enroll_totp(username: str) -> dict[str, Any]:
         conn.execute(
             "DELETE FROM oauth_mfa_challenges WHERE username = ?", (username,),
         )
+        conn.execute(
+            "DELETE FROM oauth_recovery_codes WHERE username = ?", (username,),
+        )
     issuer = (os.environ.get("JAMBU_OAUTH_TOTP_ISSUER") or "Jambubrowser").strip()
     issuer = issuer or "Jambubrowser"
     label = f"{quote(issuer, safe='')}:{quote(username, safe='')}"
@@ -1232,6 +1357,9 @@ def disable_totp(username: str) -> bool:
         conn.execute(
             "DELETE FROM oauth_mfa_challenges WHERE username = ?", (username,),
         )
+        conn.execute(
+            "DELETE FROM oauth_recovery_codes WHERE username = ?", (username,),
+        )
         return cur.rowcount > 0
 
 
@@ -1240,10 +1368,19 @@ def totp_status(username: str) -> dict[str, Any]:
         row = conn.execute(
             "SELECT * FROM oauth_users WHERE username = ?", (username,),
         ).fetchone()
+        if row is None:
+            recovery_remaining = 0
+        else:
+            recovery_remaining = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM oauth_recovery_codes "
+                "WHERE username = ? AND used = 0",
+                (username,),
+            ).fetchone()["n"])
     if row is None:
         return {
             "username": username, "exists": False,
             "mfa_enabled": False, "mfa_pending": False,
+            "recovery_codes_remaining": 0,
         }
     return {
         "username": username,
@@ -1254,7 +1391,180 @@ def totp_status(username: str) -> dict[str, Any]:
             float(row["totp_confirmed_at"])
             if row["totp_confirmed_at"] is not None else None
         ),
+        "recovery_codes_remaining": recovery_remaining,
     }
+
+
+# ---------------------------------------------------------------------------
+# TOTP recovery/backup codes (hashed, single-use, regenerable)
+# ---------------------------------------------------------------------------
+
+def _normalize_recovery_code(raw: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(raw or "").upper())
+
+
+def _hash_recovery_code(normalized: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.sha256(salt + normalized.encode("ascii")).digest()
+    salt_s = base64.urlsafe_b64encode(salt).decode("ascii").rstrip("=")
+    digest_s = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return f"sha256${salt_s}${digest_s}"
+
+
+def _verify_recovery_hash(normalized: str, encoded: str) -> bool:
+    try:
+        scheme, salt_s, digest_s = str(encoded).split("$", 2)
+        if scheme != "sha256":
+            return False
+        salt = base64.urlsafe_b64decode(salt_s + "=" * (-len(salt_s) % 4))
+        expected = base64.urlsafe_b64decode(
+            digest_s + "=" * (-len(digest_s) % 4)
+        )
+        actual = hashlib.sha256(salt + normalized.encode("ascii")).digest()
+        return hmac.compare_digest(actual, expected)
+    except Exception:  # noqa: BLE001 - malformed stored hash/input
+        return False
+
+
+def generate_recovery_codes(
+    username: str, *, count: Optional[int] = None,
+) -> dict[str, Any]:
+    """Regenerate hashed single-use recovery codes (plaintext shown once)."""
+    if count is None:
+        count = max(
+            1, min(20, _int_env("JAMBU_OAUTH_RECOVERY_CODE_COUNT", 8)),
+        )
+    else:
+        count = int(count)
+        if count < 1 or count > 20:
+            raise ValueError("count must be between 1 and 20")
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown user: {username}")
+        if row["disabled"]:
+            raise ValueError("user is disabled")
+        if row["oidc_subject"]:
+            raise ValueError("federated users authenticate via their OIDC provider")
+        if not (row["totp_secret"] and row["totp_confirmed_at"]):
+            raise ValueError("enable TOTP before generating recovery codes")
+        normalized_codes: set[str] = set()
+        while len(normalized_codes) < count:
+            raw = secrets.token_bytes(10)
+            code = base64.b32encode(raw).decode("ascii").rstrip("=")
+            normalized_codes.add(code.upper())
+        now = time.time()
+        conn.execute(
+            "DELETE FROM oauth_recovery_codes WHERE username = ?", (username,),
+        )
+        display_codes = []
+        for normalized in sorted(normalized_codes):
+            conn.execute(
+                "INSERT INTO oauth_recovery_codes "
+                "(username, code_hash, created_at, used) VALUES (?, ?, ?, 0)",
+                (username, _hash_recovery_code(normalized), now),
+            )
+            display_codes.append(
+                "-".join(
+                    normalized[i:i + 4]
+                    for i in range(0, len(normalized), 4)
+                ),
+            )
+    return {
+        "username": username,
+        "count": count,
+        "codes": display_codes,
+        "remaining": count,
+    }
+
+
+def recovery_code_status(username: str) -> dict[str, Any]:
+    with _connect() as conn:
+        user = conn.execute(
+            "SELECT username FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if user is None:
+            return {
+                "username": username, "exists": False, "total": 0,
+                "remaining": 0, "used": 0, "created_at": None,
+                "last_used_at": None,
+            }
+        row = conn.execute(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN used = 0 THEN 1 ELSE 0 END), 0) AS remaining, "
+            "MIN(created_at) AS created_at, MAX(used_at) AS last_used_at "
+            "FROM oauth_recovery_codes WHERE username = ?",
+            (username,),
+        ).fetchone()
+    total = int(row["total"] or 0)
+    remaining = int(row["remaining"] or 0)
+    return {
+        "username": username,
+        "exists": True,
+        "total": total,
+        "remaining": remaining,
+        "used": total - remaining,
+        "created_at": (
+            float(row["created_at"]) if row["created_at"] is not None else None
+        ),
+        "last_used_at": (
+            float(row["last_used_at"])
+            if row["last_used_at"] is not None else None
+        ),
+    }
+
+
+def clear_recovery_codes(username: str) -> int:
+    with _connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM oauth_recovery_codes WHERE username = ?", (username,),
+        )
+        return int(cur.rowcount)
+
+
+def _consume_recovery_code(
+    conn: sqlite3.Connection, username: str, raw_code: str, now: float,
+) -> bool:
+    normalized = _normalize_recovery_code(raw_code)
+    if not re.match(r"^[A-Z2-7]{16}$", normalized):
+        return False
+    rows = conn.execute(
+        "SELECT code_hash FROM oauth_recovery_codes "
+        "WHERE username = ? AND used = 0",
+        (username,),
+    ).fetchall()
+    matched: Optional[str] = None
+    for row in rows:
+        encoded = str(row["code_hash"])
+        if _verify_recovery_hash(normalized, encoded):
+            matched = encoded
+    if matched is None:
+        return False
+    updated = conn.execute(
+        "UPDATE oauth_recovery_codes SET used = 1, used_at = ? "
+        "WHERE username = ? AND code_hash = ? AND used = 0",
+        (now, username, matched),
+    )
+    return updated.rowcount == 1
+
+
+def verify_and_consume_recovery_code(
+    username: str, code: str, *, at: Optional[float] = None,
+) -> bool:
+    """Consume one recovery code for *username*; True only once."""
+    now = time.time() if at is None else float(at)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if (
+            row is None or row["disabled"]
+            or not (row["totp_secret"] and row["totp_confirmed_at"])
+        ):
+            return False
+        return _consume_recovery_code(conn, username, code, now)
 
 
 def _canonical_auth_params(
@@ -1315,13 +1625,30 @@ def _verify_totp_for_user(
     return updated.rowcount == 1
 
 
+def _verify_second_factor_for_user(
+    conn: sqlite3.Connection, row: sqlite3.Row, code: str, now: float,
+) -> bool:
+    if _verify_totp_for_user(conn, row, code, now):
+        return True
+    normalized = _normalize_recovery_code(code)
+    if re.match(r"^[A-Z2-7]{16}$", normalized):
+        if _consume_recovery_code(conn, str(row["username"]), normalized, now):
+            log.warning(
+                "OAuth user %s authenticated with a recovery code",
+                row["username"],
+            )
+            return True
+    return False
+
+
 def _consume_mfa_challenge(
     token: str, otp: str, canonical: dict[str, str], now: float,
 ) -> tuple[Optional[dict[str, Any]], str, bool]:
-    """Verify an OTP against a pending challenge.
+    """Verify TOTP or a recovery code against a pending challenge.
 
     Returns ``(user, error, retryable)``. Success consumes the challenge and
-    updates last_login; wrong codes increment attempts up to the configured max.
+    updates last_login; wrong codes count toward both the challenge attempt cap
+    and the per-account login lockout.
     """
     token_hash = _hash_token(token)
     with _connect() as conn:
@@ -1354,7 +1681,13 @@ def _consume_mfa_challenge(
                 (token_hash,),
             )
             return None, "Invalid username or password", False
-        if _verify_totp_for_user(conn, user, otp, now):
+        if _login_lock_until(conn, str(user["username"]), now) > 0:
+            conn.execute(
+                "UPDATE oauth_mfa_challenges SET used = 1 WHERE token_hash = ?",
+                (token_hash,),
+            )
+            return None, "Too many failed attempts; try again later", False
+        if _verify_second_factor_for_user(conn, user, otp, now):
             updated = conn.execute(
                 "UPDATE oauth_mfa_challenges SET used = 1 "
                 "WHERE token_hash = ? AND used = 0",
@@ -1366,17 +1699,22 @@ def _consume_mfa_challenge(
                 "UPDATE oauth_users SET last_login = ? WHERE username = ?",
                 (now, user["username"]),
             )
+            _clear_login_failures(conn, str(user["username"]))
             user = conn.execute(
                 "SELECT * FROM oauth_users WHERE username = ?", (user["username"],),
             ).fetchone()
             return _public_user(user), "", False
+        locked_until = _record_login_failure(conn, str(user["username"]), now)
+        locked = locked_until > now
         attempts = int(row["attempts"]) + 1
-        exhausted = attempts >= _mfa_max_attempts()
+        exhausted = locked or attempts >= _mfa_max_attempts()
         conn.execute(
             "UPDATE oauth_mfa_challenges SET attempts = ?, used = ? "
             "WHERE token_hash = ?",
             (attempts, 1 if exhausted else 0, token_hash),
         )
+        if locked:
+            return None, "Too many failed attempts; try again later", False
         if exhausted:
             return None, "Too many invalid codes; sign in again", False
         return None, "Invalid authenticator code", True
@@ -2140,16 +2478,16 @@ def _mfa_page(
 <style>{_PAGE_STYLE}</style></head><body>
 <h1>Two-factor verification</h1>
 <p class="subject">Signing in as <strong>{html.escape(subject)}</strong></p>
-<p>Enter the 6-digit code from your authenticator app to authorize
-{html.escape(client_name)}.</p>
+<p>Enter the 6-digit code from your authenticator app or a recovery code
+to authorize {html.escape(client_name)}.</p>
 {err}
 <form method="post" action="/oauth/authorize">
 {fields}
 <input type="hidden" name="action" value="login">
 <input type="hidden" name="mfa_token" value="{html.escape(mfa_token, quote=True)}">
-<label for="oauth-otp">Authenticator code</label>
-<input id="oauth-otp" type="text" name="otp" inputmode="numeric"
- autocomplete="one-time-code" maxlength="8" required autofocus>
+<label for="oauth-otp">Authenticator or recovery code</label>
+<input id="oauth-otp" type="text" name="otp"
+ autocomplete="one-time-code" maxlength="32" required autofocus>
 <button type="submit">Verify</button>
 </form>
 </body></html>"""
@@ -2191,7 +2529,10 @@ def _handle_login_post(
     resource: str,
     client_name: str,
 ) -> tuple[Optional[dict[str, Any]], Optional[Response]]:
-    """Process password or TOTP verification POST; return (user, early_response)."""
+    """Process password or TOTP/recovery verification POST.
+
+    Returns ``(user, early_response)``.
+    """
     canonical = _canonical_auth_params(
         params, client_id=client_id, redirect_uri=redirect_uri,
         challenge=challenge, scopes=scopes, resource=resource,
@@ -2214,16 +2555,29 @@ def _handle_login_post(
                 error=mfa_error,
             )
         return candidate, None
+    username = params.get("username", "").strip()
+    remaining = login_lockout_remaining(username)
+    if remaining > 0:
+        return None, _login_page(
+            params=params, client_name=client_name,
+            challenge=challenge, scopes=scopes, resource=resource,
+            error=f"Too many failed attempts; try again in {remaining} seconds",
+        )
     candidate = verify_user_password(
-        params.get("username", "").strip(),
+        username,
         params.get("password", ""),
         update_last_login=False,
     )
     if candidate is None:
+        remaining = login_lockout_remaining(username)
+        error = (
+            f"Too many failed attempts; try again in {remaining} seconds"
+            if remaining > 0 else "Invalid username or password"
+        )
         return None, _login_page(
             params=params, client_name=client_name,
             challenge=challenge, scopes=scopes, resource=resource,
-            error="Invalid username or password",
+            error=error,
         )
     if candidate.get("mfa_enabled"):
         with _connect() as conn:
@@ -2585,6 +2939,17 @@ async def logout(request: Request) -> Response:
     return response
 
 
+def locked_account_count(*, now: Optional[float] = None) -> int:
+    now_val = time.time() if now is None else float(now)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM oauth_login_throttle "
+            "WHERE locked_until IS NOT NULL AND locked_until > ?",
+            (now_val,),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
 def auth_server_status() -> dict[str, Any]:
     env_pinned = _env_signing_key_bundle() is not None
     jwks_keys = builtin_jwks()
@@ -2608,6 +2973,7 @@ def auth_server_status() -> dict[str, Any]:
         "users": users,
         "user_count": len(users),
         "mfa_user_count": sum(1 for u in users if u.get("mfa_enabled")),
+        "locked_accounts": locked_account_count(),
         "login_required": login_required(),
         "oidc": oidc_status,
         "auto_approve": (os.environ.get("JAMBU_OAUTH_AUTO_APPROVE") or "").strip(),
@@ -2618,6 +2984,110 @@ def auth_server_status() -> dict[str, Any]:
              or os.environ.get("JAMBU_MCP_AUTH_SERVER") or "").strip()
         ),
     }
+
+
+def _run_totp_command(args) -> int:
+    if not args.totp_cmd:
+        print(
+            "usage: user totp {enroll,confirm,disable,status} --username USER",
+            file=sys.stderr,
+        )
+        return 2
+    if args.totp_cmd == "enroll":
+        print(json.dumps(enroll_totp(args.username), indent=2, sort_keys=True))
+        return 0
+    if args.totp_cmd == "confirm":
+        code = args.code
+        if not code:
+            var = args.code_env or "JAMBU_OAUTH_TOTP_CODE"
+            code = os.environ.get(var, "")
+        if not code:
+            import getpass
+            code = getpass.getpass("Authenticator code: ")
+        print(json.dumps(
+            confirm_totp(args.username, code), indent=2, sort_keys=True,
+        ))
+        return 0
+    if args.totp_cmd == "disable":
+        changed = disable_totp(args.username)
+        print(json.dumps({"username": args.username, "changed": changed}))
+        return 0
+    print(json.dumps(totp_status(args.username), indent=2, sort_keys=True))
+    return 0
+
+
+def _run_recovery_command(args) -> int:
+    if not args.recovery_cmd:
+        print(
+            "usage: user recovery {generate,status,clear} --username USER",
+            file=sys.stderr,
+        )
+        return 2
+    if args.recovery_cmd == "generate":
+        print(json.dumps(
+            generate_recovery_codes(args.username, count=args.count),
+            indent=2, sort_keys=True,
+        ))
+        return 0
+    if args.recovery_cmd == "status":
+        print(json.dumps(
+            recovery_code_status(args.username), indent=2, sort_keys=True,
+        ))
+        return 0
+    removed = clear_recovery_codes(args.username)
+    print(json.dumps({"username": args.username, "removed": removed}))
+    return 0
+
+
+def _run_user_command(args) -> int:
+    try:
+        if args.user_cmd == "add":
+            password = args.password
+            if not password:
+                var = args.password_env or "JAMBU_OAUTH_NEW_PASSWORD"
+                password = os.environ.get(var, "")
+            if not password:
+                import getpass
+                password = getpass.getpass("Password: ")
+            print(json.dumps(
+                create_user(args.username, password, role=args.role),
+                indent=2, sort_keys=True,
+            ))
+            return 0
+        if args.user_cmd in ("disable", "enable"):
+            changed = disable_user(args.username, args.user_cmd == "disable")
+            print(json.dumps({"username": args.username, "changed": changed}))
+            return 0
+        if args.user_cmd == "delete":
+            changed = delete_user(args.username)
+            print(json.dumps({"username": args.username, "deleted": changed}))
+            return 0
+        if args.user_cmd == "set-password":
+            password = args.password
+            if not password:
+                var = args.password_env or "JAMBU_OAUTH_NEW_PASSWORD"
+                password = os.environ.get(var, "")
+            if not password:
+                import getpass
+                password = getpass.getpass("New password: ")
+            changed = set_user_password(args.username, password)
+            print(json.dumps({"username": args.username, "changed": changed}))
+            return 0
+        if args.user_cmd == "list":
+            print(json.dumps(list_users(), indent=2, sort_keys=True))
+            return 0
+        if args.user_cmd == "recovery":
+            return _run_recovery_command(args)
+        if args.user_cmd == "unlock":
+            changed = unlock_user(args.username)
+            print(json.dumps({"username": args.username, "changed": changed}))
+            return 0
+        if args.user_cmd == "totp":
+            return _run_totp_command(args)
+    except ValueError as exc:
+        print(f"user command failed: {exc}", file=sys.stderr)
+        return 2
+    return 2
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -2661,6 +3131,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     totp_disable.add_argument("--username", required=True)
     totp_stat = totp_sub.add_parser("status", help="print TOTP status for a user")
     totp_stat.add_argument("--username", required=True)
+    rec_p = user_sub.add_parser(
+        "recovery", help="manage hashed single-use TOTP recovery codes",
+    )
+    rec_sub = rec_p.add_subparsers(dest="recovery_cmd")
+    rec_gen = rec_sub.add_parser(
+        "generate", help="generate/replace recovery codes (printed once)",
+    )
+    rec_gen.add_argument("--username", required=True)
+    rec_gen.add_argument("--count", type=int, default=None)
+    rec_stat = rec_sub.add_parser("status", help="print recovery-code counts")
+    rec_stat.add_argument("--username", required=True)
+    rec_clear = rec_sub.add_parser("clear", help="remove all recovery codes")
+    rec_clear.add_argument("--username", required=True)
+    unlock_p = user_sub.add_parser(
+        "unlock", help="clear failed-login count and account lockout",
+    )
+    unlock_p.add_argument("--username", required=True)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.cmd == "status":
@@ -2675,88 +3162,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     if args.cmd == "user":
-        try:
-            if args.user_cmd == "add":
-                password = args.password
-                if not password:
-                    var = args.password_env or "JAMBU_OAUTH_NEW_PASSWORD"
-                    password = os.environ.get(var, "")
-                if not password:
-                    import getpass
-                    password = getpass.getpass("Password: ")
-                print(json.dumps(
-                    create_user(args.username, password, role=args.role),
-                    indent=2, sort_keys=True,
-                ))
-                return 0
-            if args.user_cmd in ("disable", "enable"):
-                changed = disable_user(args.username, args.user_cmd == "disable")
-                print(json.dumps({"username": args.username,
-                                  "changed": changed}))
-                return 0
-            if args.user_cmd == "delete":
-                changed = delete_user(args.username)
-                print(json.dumps({"username": args.username,
-                                  "deleted": changed}))
-                return 0
-            if args.user_cmd == "set-password":
-                password = args.password
-                if not password:
-                    var = args.password_env or "JAMBU_OAUTH_NEW_PASSWORD"
-                    password = os.environ.get(var, "")
-                if not password:
-                    import getpass
-                    password = getpass.getpass("New password: ")
-                changed = set_user_password(args.username, password)
-                print(json.dumps({"username": args.username,
-                                  "changed": changed}))
-                return 0
-            if args.user_cmd == "list":
-                print(json.dumps(list_users(), indent=2, sort_keys=True))
-                return 0
-            if args.user_cmd == "totp":
-                if not args.totp_cmd:
-                    print(
-                        "usage: user totp {enroll,confirm,disable,status} "
-                        "--username USER",
-                        file=sys.stderr,
-                    )
-                    return 2
-                if args.totp_cmd == "enroll":
-                    print(json.dumps(
-                        enroll_totp(args.username), indent=2, sort_keys=True,
-                    ))
-                    return 0
-                if args.totp_cmd == "confirm":
-                    code = args.code
-                    if not code:
-                        var = args.code_env or "JAMBU_OAUTH_TOTP_CODE"
-                        code = os.environ.get(var, "")
-                    if not code:
-                        import getpass
-                        code = getpass.getpass("Authenticator code: ")
-                    print(json.dumps(
-                        confirm_totp(args.username, code),
-                        indent=2, sort_keys=True,
-                    ))
-                    return 0
-                if args.totp_cmd == "disable":
-                    changed = disable_totp(args.username)
-                    print(json.dumps({"username": args.username,
-                                      "changed": changed}))
-                    return 0
-                if args.totp_cmd == "status":
-                    print(json.dumps(
-                        totp_status(args.username), indent=2, sort_keys=True,
-                    ))
-                    return 0
-                print(json.dumps(
-                    totp_status(args.username), indent=2, sort_keys=True,
-                ))
-                return 0
-        except ValueError as exc:
-            print(f"user command failed: {exc}", file=sys.stderr)
-            return 2
+        return _run_user_command(args)
     parser.print_help()
     return 1
 

@@ -4,6 +4,34 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — TOTP recovery codes + per-account login throttling/lockout (2026-12-16)
+
+- **Hashed single-use recovery codes (`backend/mcp_oauth_server.py`).**
+  Confirmed TOTP users can generate/regenerate up to 20 (default 8,
+  `JAMBU_OAUTH_RECOVERY_CODE_COUNT`) 80-bit base32 recovery codes shown once as
+  `XXXX-XXXX-XXXX-XXXX`; only per-code salted SHA-256 hashes are stored in
+  `oauth_recovery_codes`. Input accepts lowercase/spaces/missing hyphens;
+  consumption is atomic single-use. CLI/API:
+  `user recovery generate|status|clear`, `generate_recovery_codes`,
+  `recovery_code_status`, `clear_recovery_codes`,
+  `verify_and_consume_recovery_code`; status/totp_status never expose
+  plaintext (`recovery_codes_remaining`). Regeneration, password changes, TOTP
+  disable and user deletion invalidate old codes; federated users cannot
+  generate them. The MFA form accepts either a 6-digit TOTP or recovery code;
+  wrong/reused recovery codes count toward challenge attempts and lockout.
+- **Per-account login throttling/lockout.** New durable `oauth_login_throttle`
+  table counts failed password and failed MFA attempts in a sliding window
+  (`JAMBU_OAUTH_LOGIN_WINDOW_SECONDS`, default 300 s); reaching
+  `JAMBU_OAUTH_LOGIN_MAX_ATTEMPTS` (default 5) locks the account for
+  `JAMBU_OAUTH_LOGIN_LOCKOUT_SECONDS` (default 900 s). Locked accounts reject
+  valid passwords and existing/new MFA challenges without issuing a session
+  cookie; other accounts stay unaffected; success clears state; expiry and
+  window reset work; `user unlock`, password reset, disable and delete clear
+  lockout; `status` exposes `locked_accounts`.
+- **Tests + docs.** New `tests/test_mcp_oauth_recovery_throttle.py` (5 tests);
+  full backend suite **3192 passed, 15 skipped, 0 failed**; docs updated in
+  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §25.
+
 ### Added — TOTP MFA + live Linux netns validation (2026-12-16)
 
 - **TOTP MFA (`backend/mcp_oauth_server.py`).** Per-user RFC 6238 TOTP

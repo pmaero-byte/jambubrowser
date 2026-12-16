@@ -323,11 +323,40 @@ optional upstream OIDC federation):
   still requires the TOTP step. Federated OIDC users cannot enroll (their IdP
   owns MFA). User/status JSON exposes only `mfa_enabled`/`mfa_pending` (never
   secrets); `/oauth/authorize` and token `sub` behavior is unchanged.
+- **TOTP recovery codes:** confirmed TOTP users can generate backup codes via
+  `python -m backend.mcp_oauth_server user recovery generate --username …
+  [--count N]` (also `recovery status|clear`, Python API
+  `generate_recovery_codes`/`recovery_code_status`/`clear_recovery_codes`).
+  Codes are 80-bit random base32 values shown once as `XXXX-XXXX-XXXX-XXXX`
+  and stored only as salted SHA-256 hashes (`sha256$salt$digest`) in
+  `oauth_recovery_codes`; input accepts lowercase, spaces and missing hyphens.
+  Verification atomically marks a code used and single-use is enforced across
+  retries. Regenerating replaces all old codes (old codes become invalid);
+  status returns `total`/`remaining`/`used`/timestamps and `totp_status` adds
+  `recovery_codes_remaining`, never plaintext. The same MFA form accepts a
+  6-digit TOTP or recovery code; recovery attempts count toward the challenge
+  cap and account lockout. Password changes and `user totp disable` clear
+  recovery codes; federated users and users without confirmed TOTP cannot
+  generate them. Count defaults to `JAMBU_OAUTH_RECOVERY_CODE_COUNT` (8).
+- **Per-account login throttling/lockout:** failed local password attempts and
+  failed MFA (TOTP/recovery) attempts increment a durable per-account counter
+  in `oauth_login_throttle`. After `JAMBU_OAUTH_LOGIN_MAX_ATTEMPTS` failures
+  (default 5) within `JAMBU_OAUTH_LOGIN_WINDOW_SECONDS` (default 300 s), the
+  account is locked for `JAMBU_OAUTH_LOGIN_LOCKOUT_SECONDS` (default 900 s):
+  password and MFA verification are rejected before checking credentials (even
+  with a valid password/code or an existing MFA challenge), no session cookie
+  is issued, and the response says too many failed attempts. Window expiry
+  resets the failure count; successful full login clears throttle state; other
+  accounts remain unaffected; state persists in SQLite across workers/restarts.
+  `user unlock --username` (or `set_user_password`, `disable`, `delete`)
+  clears lockout; `status` reports `locked_accounts`.
 - **Identity scope:** built-in local accounts have no self-signup UI,
-  password-reset email or MFA recovery/backup codes; TOTP MFA is available for
-  local accounts and enterprise SSO/MFA via upstream OIDC federation above.
-  Multi-tenant deployments can still delegate wholly to an external issuer with
-  `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation active.
+  password-reset email, WebAuthn/passkeys or centralized identity federation
+  beyond upstream OIDC; TOTP MFA with hashed single-use recovery codes and
+  per-account lockout is available for local accounts, while enterprise
+  SSO/MFA via upstream OIDC federation is above. Multi-tenant deployments can
+  still delegate wholly to an external issuer with `JAMBU_MCP_ISSUER` while
+  keeping resource-server JWT validation active.
 
 ## Environment variables
 
@@ -367,6 +396,10 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_TOTP_WINDOW` | Accepted TOTP time steps on either side of now (default 1, capped at 5) |
 | `JAMBU_OAUTH_MFA_CHALLENGE_TTL` | Pending TOTP login challenge lifetime seconds (default 300) |
 | `JAMBU_OAUTH_MFA_MAX_ATTEMPTS` | Wrong OTP attempts before challenge invalidation (default 5) |
+| `JAMBU_OAUTH_RECOVERY_CODE_COUNT` | Default recovery codes per generation (default 8, clamped 1–20) |
+| `JAMBU_OAUTH_LOGIN_MAX_ATTEMPTS` | Failed password/MFA attempts before account lockout (default 5) |
+| `JAMBU_OAUTH_LOGIN_WINDOW_SECONDS` | Failure-count window before reset (default 300) |
+| `JAMBU_OAUTH_LOGIN_LOCKOUT_SECONDS` | Account lockout duration after threshold (default 900) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
@@ -498,4 +531,10 @@ the tool names.
   from pre-TOTP SQLite tables, CLI enroll/confirm/status/disable, password +
   TOTP consent flow through MCP token use, auto-approve after TOTP, challenge
   parameter binding, expiry/attempt limits, password-change invalidation and
-  disabled-user rejection.
+  disabled-user rejection. `tests/test_mcp_oauth_recovery_throttle.py`
+  (5 tests) covers salted-hash storage without plaintext, recovery-code
+  normalization/single-use/regeneration/clear/password-change invalidation,
+  CLI recovery generate/status/clear + unlock, recovery-code login through
+  token issuance, password lockout threshold/window/expiry/per-account
+  isolation/admin reset, MFA-failure lockout blocking existing and new
+  challenges, unlock, and success clearing throttle state.

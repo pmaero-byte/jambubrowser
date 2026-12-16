@@ -1275,12 +1275,88 @@ VM in §24. Real-model `browser_task` pass@1 remains blocked by provider HTTP
   **29 passed**; Linux netns egress run: **9 passed, 1 skipped** as root and as
   non-root. Ruff clean on all changed/new files.
 
-**Remaining limits.** Built-in local accounts still have no self-signup UI,
-password-reset email, TOTP recovery/backup codes, WebAuthn/passkeys or login
-rate limiting beyond the per-challenge attempt cap; TOTP secrets and signing
+**Remaining limits (addressed in §25).** Built-in local accounts still have
+no self-signup UI, password-reset email or WebAuthn/passkeys; TOTP recovery
+codes and per-account login lockout are added in §25. TOTP secrets and signing
 private keys are stored in local SQLite without HSM/KMS encryption; upstream
 ID token `email_verified` is still not enforced beyond optional domain
 allowlist. The GitHub Actions `kernel-isolation-linux` job has not been
 observed remotely (live Linux tests passed on a local Linux VM). Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance.
+
+---
+
+## 25. TOTP recovery codes + per-account login throttling/lockout (16 December 2026)
+
+**What was added.**
+
+- **Hashed single-use recovery codes (`oauth_recovery_codes`).** Confirmed
+  TOTP users can generate/replace recovery codes with `user recovery generate
+  --username … [--count N]`, inspect counts with `user recovery status`, or
+  remove them with `user recovery clear` (Python APIs
+  `generate_recovery_codes`, `recovery_code_status`, `clear_recovery_codes`,
+  `verify_and_consume_recovery_code`). Default count is 8
+  (`JAMBU_OAUTH_RECOVERY_CODE_COUNT`, 1–20). Each code is 80 bits from
+  `secrets.token_bytes(10)` base32-encoded and displayed once as
+  `XXXX-XXXX-XXXX-XXXX`; storage keeps only a per-code random-salt SHA-256 hash
+  (`sha256$salt$digest`), never plaintext. Input normalization accepts
+  lowercase, spaces and omitted hyphens. Consumption matches the normalized
+  code against all unused hashes and atomically flips `used=1` in one
+  conditional UPDATE, so each code succeeds once even across concurrent
+  attempts. Regeneration deletes all old rows first (old codes become invalid);
+  `user totp disable`, `set_user_password` and user deletion also invalidate
+  recovery codes; federated OIDC users and users without confirmed TOTP cannot
+  generate them. Status returns only `total`/`remaining`/`used`/timestamps
+  (and `totp_status` adds `recovery_codes_remaining`).
+- **Recovery-code login.** The MFA form accepts either a 6-digit TOTP code or
+  a recovery code. A recovery code is accepted only after password
+  verification + a valid challenge bound to the original OAuth parameters;
+  wrong/reused recovery codes count toward both the challenge attempt cap and
+  account lockout. Successful recovery login updates `last_login`, clears
+  throttling state, sets the signed session cookie and proceeds through
+  consent/redirect/token issuance; the resulting token `sub` is unchanged.
+- **Persistent per-account login throttling/lockout (`oauth_login_throttle`).**
+  Failed password checks and failed MFA (TOTP/recovery) checks increment a
+  durable per-account failure counter with a sliding window
+  (`JAMBU_OAUTH_LOGIN_WINDOW_SECONDS`, default 300 s). At
+  `JAMBU_OAUTH_LOGIN_MAX_ATTEMPTS` failures (default 5) the account locks for
+  `JAMBU_OAUTH_LOGIN_LOCKOUT_SECONDS` (default 900 s). While locked, password
+  login and any existing/new MFA challenge are rejected before credential/code
+  verification (valid credentials do not bypass lockout), no session cookie is
+  issued, and responses report too many failed attempts. Expiry of the window
+  resets the count; expiry of the lockout allows login; success on the full
+  login clears throttle state. Lockout is per-account (bob can log in while
+  alice is locked), persists in SQLite across workers/restarts, and is cleared
+  by `user unlock --username`, admin password reset, disabling or deletion.
+  `status` reports `locked_accounts`.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_recovery_throttle.py` — **5 passed**: salted-hash
+  storage without plaintext, formatting/normalization/single-use/reuse
+  rejection/regeneration/clear/password-change invalidation/TOTP-disable
+  clearing/federated/unknown/count validation, CLI recovery
+  generate/status/clear + unlock + output redaction, recovery-code login to
+  token `sub` with replay rejected, password lockout threshold/window/expiry/
+  per-account isolation/admin reset, MFA-failure lockout blocking existing and
+  new challenges, unlock, and success clearing throttling state.
+- Targeted OAuth/MCP/totp/recovery suites: **73 passed**.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3192 passed, 15 skipped, 0 failed** (89.48 s).
+- Ruff clean on all modified/new files; code health for
+  `backend/mcp_oauth_server.py` shows 0 long functions/duplicate defs/silent
+  excepts (longest function `authorize`, 130 lines).
+
+**Remaining limits.** No self-signup UI, password-reset email, WebAuthn/
+passkeys or HSM/KMS-backed secret storage; TOTP secrets and signing keys remain
+in local SQLite. Recovery-code storage uses salted SHA-256 (acceptable for
+80-bit random codes; no plaintext redisplay — regenerate if lost). Account
+lockout is keyed only per account, so an attacker who knows a username can
+intentionally lock it for the lockout duration; there is no per-IP/global rate
+limit and no CAPTCHA. Password-change/TOTP-disable clears recovery codes, so
+users must regenerate them via admin/CLI. The remote GitHub Actions
+`kernel-isolation-linux` job has still not been observed from this host (live
+Linux netns tests passed locally on a Linux VM in §24). Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance.
