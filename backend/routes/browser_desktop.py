@@ -419,9 +419,29 @@ async def desktop_audit(req: DesktopAuditRequest) -> dict[str, Any]:
             pass
 
     if not page_text and target_url:
-        session = await _ensure_desktop_session(target_url)
-        await session.navigate(_normalize_url(target_url))
-        state = await session.snapshot()
+        from backend.core.security import is_engine_url
+
+        normalized = _normalize_url(target_url)
+        if is_engine_url(normalized):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "reason": "blocked_domain",
+                    "message": (
+                        "the engine's own HTTP surface is not reachable from "
+                        "an agent session"
+                    ),
+                },
+            )
+        try:
+            session = await _ensure_desktop_session(target_url)
+            await session.navigate(normalized)
+            state = await session.snapshot()
+        except SessionRefused as ref:
+            raise HTTPException(
+                status_code=403,
+                detail={"reason": ref.reason, "message": ref.detail},
+            )
         page_text = state.get("text") or ""
         elements = state.get("elements") or []
         title = state.get("title") or ""
@@ -571,9 +591,29 @@ async def desktop_research(req: DesktopResearchRequest) -> dict[str, Any]:
             pass
 
     if not page_text and target_url:
-        session = await _ensure_desktop_session(target_url)
-        await session.navigate(_normalize_url(target_url))
-        state = await session.snapshot()
+        from backend.core.security import is_engine_url
+
+        normalized = _normalize_url(target_url)
+        if is_engine_url(normalized):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "reason": "blocked_domain",
+                    "message": (
+                        "the engine's own HTTP surface is not reachable from "
+                        "an agent session"
+                    ),
+                },
+            )
+        try:
+            session = await _ensure_desktop_session(target_url)
+            await session.navigate(normalized)
+            state = await session.snapshot()
+        except SessionRefused as ref:
+            raise HTTPException(
+                status_code=403,
+                detail={"reason": ref.reason, "message": ref.detail},
+            )
         page_text = state.get("text") or ""
         title = state.get("title") or ""
         ax_tree = session.ax_tree_text(state)

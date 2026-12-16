@@ -34,6 +34,8 @@ from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse, urlsplit
 
+from backend.core.html_semantics import is_declarative_shadow_template_attrs
+
 __all__ = [
     "estimate_tokens",
     "extract_web_page",
@@ -305,7 +307,7 @@ def scan_prompt_injections(text: str) -> Tuple[List[Dict[str, str]], List[str], 
 # HTML parsing: markdown + metadata + AX tree in one deterministic pass
 # ---------------------------------------------------------------------------
 
-_SKIP_TAGS = {"script", "style", "noscript", "template", "svg", "nav", "iframe"}
+_SKIP_TAGS = {"script", "style", "noscript", "svg", "nav", "iframe"}
 _BLOCK_TAGS = {
     "p", "div", "section", "article", "main", "header", "footer", "figure",
     "figcaption", "form", "fieldset", "address", "details", "summary",
@@ -516,6 +518,10 @@ class _PageParser(HTMLParser):
             self._skip_stack.append(tag)
             return
         if self._skip_stack:
+            if tag not in _VOID_TAGS:
+                self._skip_stack.append(tag)
+            return
+        if tag == "template" and not is_declarative_shadow_template_attrs(attrs):
             if tag not in _VOID_TAGS:
                 self._skip_stack.append(tag)
             return

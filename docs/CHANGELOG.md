@@ -4,6 +4,35 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — P2 closure: visible shadow templates, render=auto Playwright fallback/benchmark, green suite (2026-12-16)
+
+- **Declarative shadow-DOM `<template>` visibility.** New
+  `backend/core/html_semantics.py` recognizes `<template shadowrootmode="open|closed">`
+  / `shadowroot` as rendered content while inert `<template>` stays skipped.
+  Wired through `web_extract.py` (markdown + AX), `main_content.py`
+  (`main_only`), `fetcher.readable_text()` (shell detection doesn't false-positive
+  on shadow pages) and `untrusted.strip_hidden_html()`.
+- **`render=auto` Playwright fallback + default.** `fetcher._default_browser_get`
+  falls back to the engine's shared Playwright Chromium (isolated context,
+  egress-policy route guard, bounded networkidle wait) when Crawl4AI is absent.
+  Default render is now `auto` for `/v1/web/extract`, `/v1/web/batch`,
+  `/v1/web/tool-schema`, and MCP `web_extract_*` tools: static pages keep the
+  zero-browser HTTP path; shell-looking responses escalate automatically.
+- **Benchmark (`scripts/bench_render_auto.py` + `backend/bench/render_auto.py`).**
+  Loopback static-article + JS-only SPA fixture; measured 3 iterations:
+  static `auto` HTTP ~3.9 ms (marker ✓), SPA `never` ~3.8 ms (marker ✗, 0
+  markdown tokens), SPA `auto` browser ~553.8 ms (marker ✓, 54 tokens),
+  static `always` wastes ~550.9 ms. Default MCP docs regenerated
+  (`docs/MCP_TOOLS.md`), `docs/API.md` and benchmark report §18 updated.
+- **Full-suite failure cleanup.** Fixed stale environment/security assumptions:
+  `test_bench` now monkeypatches unavailable `sentence_transformers`; desktop
+  audit/research pre-flight `is_engine_url()` and return 403 plus `SessionRefused`
+  handling; `test_vpn` asserts the egress-guarded transport shape.
+- **Tests.** New `tests/test_render_auto.py` (7 tests: visible/inert templates,
+  sanitizer/shell parity, default auto wiring, live Chromium SPA fallback,
+  benchmark summary/report). Full backend suite (excl. live e2e/real-LLM/
+  search/socks): **3135 passed, 12 skipped, 0 failed**.
+
 ### Added — durable MCP tasks/events, JWKS OAuth and MCP Apps UI (2026-12-16)
 
 - **Durable MCP task store (`backend/mcp_protocol.py`).** `mcp_tasks` SQLite

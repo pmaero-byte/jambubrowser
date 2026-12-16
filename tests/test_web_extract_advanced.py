@@ -418,6 +418,7 @@ class TestWebExtractApiAdvanced:
         body = web_client.get("/v1/web/tool-schema").json()
         props = body["openai_tools"][0]["function"]["parameters"]["properties"]
         assert props["main_only"]["type"] == "boolean"
+        assert props["render"]["default"] == "auto"
         assert props["link_style"]["enum"] == ["inline", "reference", "plain"]
         batch_props = body["openai_tools"][1]["function"]["parameters"]["properties"]
         assert "main_only" in batch_props and "link_style" in batch_props

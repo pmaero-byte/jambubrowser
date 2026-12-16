@@ -316,13 +316,19 @@ class TestSemanticFactory:
         with pytest.raises(ValueError):
             build_embedder("magic", ["a"])
 
-    def test_missing_model_degrades_to_lexical(self):
-        """sentence-transformers is not installed here, so the dense side must
-        report unavailability and the hybrid must fall back — not crash."""
+    def test_missing_model_degrades_to_lexical(self, monkeypatch):
+        """When the dense backend is unavailable, hybrid must degrade to
+        lexical rather than crash (deterministic even if sentence-transformers
+        happens to be installed in the test venv)."""
+        import sys
+
         from backend.modules.semantic import build_index
+
+        monkeypatch.setitem(sys.modules, "sentence_transformers", None)
         docs = [{"id": "a", "url": "https://a.test", "title": "T", "content": "body"}]
         built = build_index(docs, retriever="hybrid", embedder_kind="sentence-transformers")
         assert built.available is False
+        assert "sentence-transformers" in built.semantic.unavailable_reason
         assert built.search("body")
 
     def test_unknown_retriever_raises(self):

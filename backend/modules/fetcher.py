@@ -29,6 +29,8 @@ import logging
 import re
 from typing import Awaitable, Callable, Dict, Optional, Tuple
 
+from backend.core.html_semantics import attrs_text_has_declarative_shadow
+
 log = logging.getLogger("jambu.fetcher")
 
 RenderMode = str  # "never" | "auto" | "always"
@@ -48,23 +50,40 @@ _SPA_MOUNT_MARKERS = (
     'id="___gatsby"',
 )
 
+_TEMPLATE_BLOCK_RE = re.compile(
+    r"<template\b([^>]*)>(.*?)</template\s*>", re.S | re.I
+)
 _STRIP_BLOCKS_RE = re.compile(
-    r"<(script|style|noscript|template|svg)\b[^>]*>.*?</\1\s*>", re.S | re.I
+    r"<(script|style|noscript|svg)\b[^>]*>.*?</\1\s*>", re.S | re.I
 )
 _STRIP_TAGS_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
 
+def _visible_template_text(html: str) -> str:
+    """Drop inert templates; unwrap declarative shadow-DOM templates so their
+    rendered children remain part of the visible-text estimate."""
+
+    def _replace(match: "re.Match[str]") -> str:
+        attrs = match.group(1) or ""
+        inner = match.group(2) or ""
+        return inner if attrs_text_has_declarative_shadow(attrs) else " "
+
+    return _TEMPLATE_BLOCK_RE.sub(_replace, html or "")
+
+
 def readable_text(html: str) -> str:
     """The human-visible text of a document, roughly.
 
-    Mirrors the sanitiser's approach (drop script/style/noscript/template, then
-    tags) without pulling in a parser, because this only needs to answer "is
-    there anything here to read".
+    Mirrors the sanitiser's approach (drop script/style/noscript/inert
+    templates, unwrap declarative shadow templates, then tags) without pulling
+    in a parser, because this only needs to answer "is there anything here to
+    read".
     """
     if not html:
         return ""
-    text = _STRIP_BLOCKS_RE.sub(" ", html)
+    text = _visible_template_text(html)
+    text = _STRIP_BLOCKS_RE.sub(" ", text)
     text = _STRIP_TAGS_RE.sub(" ", text)
     return _WS_RE.sub(" ", text).strip()
 
@@ -159,22 +178,65 @@ async def _default_http_get(url: str, max_age: float = 0.0) -> Tuple[int, str]:
     return await _http_fetch(url, max_age)
 
 
+async def _playwright_browser_get(url: str) -> Optional[str]:
+    """Render *url* with the engine's shared Playwright Chromium.
+
+    Used when Crawl4AI is not installed (it is optional; Playwright is a core
+    dependency). Each fetch gets a fresh isolated context, routes obey the same
+    egress policy as HTTP fetches, and the shared browser itself stays alive so
+    repeated auto-escalations do not pay a cold Chromium launch every time.
+    """
+    from backend.core.egress import get_egress
+    from backend.modules.browser import get_shared_browser
+
+    browser = await get_shared_browser()
+    context = await browser.new_context()
+    try:
+        page = await context.new_page()
+
+        async def _route(route):
+            request_url = route.request.url
+            if request_url.startswith(("http://", "https://")):
+                try:
+                    decision = get_egress().check_url(request_url)
+                except Exception:  # noqa: BLE001 - fail closed on guard errors
+                    await route.abort()
+                    return
+                if not decision.allowed:
+                    await route.abort()
+                    return
+            await route.continue_()
+
+        await page.route("**/*", _route)
+        await page.goto(url, wait_until="load", timeout=15000)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=3000)
+        except Exception:  # noqa: BLE001 - long-polling pages never go idle
+            log.debug("networkidle wait skipped for %s", url)
+        html = await page.content()
+        return html or None
+    finally:
+        try:
+            await context.close()
+        except Exception:  # noqa: BLE001 - cleanup must not mask fetch result
+            log.debug("render context close failed", exc_info=True)
+
+
 async def _default_browser_get(url: str) -> Optional[str]:
     """Render with the engine's browser. Raises when the browser is unavailable.
 
+    Crawl4AI is used when installed (it bundles its own browser management);
+    otherwise the engine's Playwright Chromium fallback renders the page.
     Deliberately does **not** call ``backend.modules.scraper.scrape_url``: that
-    function catches every exception — including "crawl4ai is not installed" —
-    and silently falls back to a plain HTTP fetch. Using it here made a missing
-    browser look like a successful render, so ``render="always"`` reported
-    ``transport: "browser", rendered: true`` for a page that was never rendered
-    and whose receipt therefore described the wrong bytes.
-
-    This path goes straight to the crawl4ai browser, so a missing browser raises
-    and the caller reports an honest HTTP fallback instead.
+    function catches every exception — including missing browser deps — and
+    silently falls back to plain HTTP, hiding failed renders.
     """
-    from backend.modules.scraper import get_sovereign_crawler
+    try:
+        from backend.modules.scraper import get_sovereign_crawler
 
-    crawler = await get_sovereign_crawler()
+        crawler = await get_sovereign_crawler()
+    except ImportError:
+        return await _playwright_browser_get(url)
     result = await crawler.arun(url=url)
     if not getattr(result, "success", False):
         error = getattr(result, "error", "unknown error")

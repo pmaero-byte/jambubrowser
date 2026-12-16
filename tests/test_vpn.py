@@ -608,10 +608,14 @@ class TestSocksSeam:
         import httpx
 
         from backend.core import socks
+        from backend.core.egress import GuardedAsyncTransport
 
         client = socks.make_async_client()
         assert isinstance(client, httpx.AsyncClient)
-        assert type(client._transport).__name__ == "AsyncHTTPTransport"
+        # No SOCKS tunnel is installed; the transport is the plain httpx
+        # transport wrapped by the single egress guard.
+        assert isinstance(client._transport, GuardedAsyncTransport)
+        assert type(client._transport._inner).__name__ == "AsyncHTTPTransport"
 
     def test_configured_pool_is_consulted(self):
         from backend.core import socks

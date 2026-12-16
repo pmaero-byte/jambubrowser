@@ -193,8 +193,10 @@ work before anyone gates hard on `high`.
 1. **Article extraction quality** (Trafilatura F1 0.84–0.96 independent;
    our whole-document conversion carries ~2× the tokens on articles).
 2. **JS-heavy/anti-bot pages** — Crawl4AI/Firecrawl render in Chromium
-   (650 ms–2 s/page) and pass challenges plain HTTP cannot; our default is
-   no-render (`render=auto` exists but is opt-in and unbenchmarked here).
+   (650 ms–2 s/page) and pass challenges plain HTTP cannot; `render=auto` is
+   now the default for extraction and uses a Playwright fallback (benchmarked
+   in §18: static pages stay HTTP at ~4 ms; SPA shells recover content at
+   ~554 ms).
 3. **Vision grounding** (Skyvern, Anthropic/OpenAI CUA) — canvas/custom-widget
    pages where DOM/AX observation fails; we are DOM-only.
 4. **Managed scale** — concurrency, proxy rotation, stealth (Browserbase,
@@ -211,12 +213,12 @@ work before anyone gates hard on `high`.
 |---|---|---|---|
 | 1 | **P0** | Reject/normalise integer, hex, octal and shorthand IP hosts in `is_public_url`; refuse loopback resolution on the webdata surface in all egress modes; block CGNAT `100.64/10`; reject embedded URL credentials. Add §4.1 corpus as regression tests. | §4.1 (verified bypass) |
 | 2 | **P1** | Publish a task-success number: run WebGames (hermetic, fast) and a WebArena-Verified subset against `browser_task`; report pass@1 + tokens + wall time vs the HAL protocol. Until then every capability claim is ungraded. *16 Dec follow-up:* local hermetic harness built + scripted-oracle harness validation 20/20 (not a model score; expanded verbs/pointer/navigate/tabs/popup/SSO/computed AX/CDP/fallbacks); real provider blocked by HTTP 402 insufficient balance — see §10–§16. | §3, repo RQ2 |
-| 3 | **P1** | Main-content mode for extraction: prefer `<main>`/`<article>`, density-prune boilerplate (Trafilatura-style) as an opt-in `main_only` flag, keeping whole-document as default for listings. Target: Wikipedia tokens halved at ≤0.03 recall cost on articles. | §2 findings 1, 5 |
-| 4 | **P1** | Injection-scanner precision: require verb/context for `role_reassignment` ("you are now subscribed" FP) and add negative-context rules for benign "system prompt" mentions; re-run §4.3 corpus. | §4.3 |
-| 5 | **P1** | International phone formats in the PII scrubber (`+44`, `+91`, …) with validation, not just regex breadth. | §4.2 |
-| 6 | P2 | Benchmark `render=auto` extraction on SPA/JS-shell pages vs Crawl4AI-class latency/quality; consider making it MCP-default for shell-looking pages. | §6.2 |
-| 7 | P2 | Link-token diet: reference-style links or URL dedup on link-dense pages. | §2 finding 5 |
-| 8 | P2 | Investigate `<template>` content loss (MDN) — render template text when it is the visible content, skip when inert. | §2 finding 4 |
+| 3 | **P1** | Main-content mode for extraction: prefer `<main>`/`<article>`, density-prune boilerplate (Trafilatura-style) as an opt-in `main_only` flag, keeping whole-document as default for listings. Target: Wikipedia tokens halved at ≤0.03 recall cost on articles. *Done §9.* | §2 findings 1, 5, §9 |
+| 4 | **P1** | Injection-scanner precision: require verb/context for `role_reassignment` ("you are now subscribed" FP) and add negative-context rules for benign "system prompt" mentions; re-run §4.3 corpus. *Done §9.* | §4.3, §9 |
+| 5 | **P1** | International phone formats in the PII scrubber (`+44`, `+91`, …) with validation, not just regex breadth. *Done §9.* | §4.2, §9 |
+| 6 | P2 | Benchmark `render=auto` extraction on SPA/JS-shell pages vs Crawl4AI-class latency/quality; consider making it MCP-default for shell-looking pages. *Done §18: Playwright fallback + default `auto`; static ~3.9 ms HTTP, SPA shell `auto` ~554 ms recovers marker.* | §6.2, §18 |
+| 7 | P2 | Link-token diet: reference-style links or URL dedup on link-dense pages. *Done §9.* | §2 finding 5, §9 |
+| 8 | P2 | Investigate `<template>` content loss (MDN) — render template text when it is the visible content, skip when inert. *Done §9 + §18: inert templates skipped; declarative shadow-DOM templates rendered/extracted.* | §2 finding 4, §18 |
 | 9 | P3 | Kernel/network-namespace egress enforcement option (current policy is application-layer only, documented honest limit). | README M6 |
 | 10 | P3 | Cost/latency comparison vs Playwright MCP on identical local tasks (session overhead, snapshot tokens). | §3 gaps |
 
@@ -815,3 +817,86 @@ blocked by the configured provider's HTTP 402 insufficient balance.
      expects a bare `AsyncHTTPTransport`; `make_async_client()` now wraps it
      in `GuardedAsyncTransport` to enforce the egress policy.
 - Scripted benchmark unchanged: **20/20 core, 3/3 safety, 2/2 probes**.
+
+---
+
+## 18. P2 closure: declarative-template visibility, render=auto Playwright benchmark, and green full suite (16 December 2026)
+
+**Full-suite failure closure.**
+
+- `tests/test_bench.py::TestSemanticFactory::test_missing_model_degrades_to_lexical`
+  now deterministically monkeypatches `sys.modules["sentence_transformers"] = None`
+  instead of assuming the dense backend is absent from the venv; it asserts the
+  hybrid index reports unavailable with the reason and still searches lexically.
+- `browser_desktop.py` audit/research now pre-flight `is_engine_url()` and
+  return structured HTTP 403 (`blocked_domain`) before opening a browser session
+  (also catching `SessionRefused` on navigation). `test_desktop_endpoints.py`
+  tests PII/tracker scoring through an injected session and separately asserts
+  the engine-own-URL 403 security boundary.
+- `tests/test_vpn.py::TestSocksSeam::test_unconfigured_vpn_leaves_httpx_untouched`
+  now matches the intended egress contract: no SOCKS transport, plain
+  `AsyncHTTPTransport` wrapped by `GuardedAsyncTransport`.
+
+**Visible `<template>` semantics.**
+
+- New `backend/core/html_semantics.py` recognizes declarative shadow DOM
+  templates (`<template shadowrootmode="open|closed">` and the earlier
+  `shadowroot` spelling). Their rendered children are now extracted by
+  `web_extract.py`, counted by `main_content.py`, included in
+  `fetcher.readable_text()` (so a shadow-content page is not misclassified as a
+  JS shell), and preserved by `untrusted.strip_hidden_html()`. Inert
+  `<template>` elements remain skipped per HTML semantics and the §9
+  investigation (MDN's 23 inert templates are 8 words, not the recall gap).
+  Tests confirm inert payloads stay hidden, declarative template content +
+  AX button + injection findings are extracted, the sanitizer agrees, and an
+  inert-template-only page still looks like a JS shell.
+
+**`render=auto` Playwright fallback + benchmark.**
+
+- `fetcher._default_browser_get` now falls back to the engine's shared
+  Playwright Chromium (`_playwright_browser_get`: isolated context per fetch,
+  egress-policy route guard, `load` + bounded `networkidle` wait) when Crawl4AI
+  is not installed. `render=auto` becomes the default for `/v1/web/extract`,
+  `/v1/web/batch`, `/v1/web/tool-schema`, and the MCP `web_extract_*` tools:
+  static pages remain one-pass HTTP; only JS-shell-looking responses pay for
+  Chromium. `main_only` and `link_style` are unchanged.
+- New hermetic benchmark `scripts/bench_render_auto.py` +
+  `backend/bench/render_auto.py` serves a static article control and a
+  JS-only SPA shell on loopback and compares `never|auto|always` over real
+  fetcher + deterministic extractor. Measured (`--iterations 3`, `--json
+  /tmp/render-auto-2026.json`):
+
+| Case | Mode | Transport | Rendered | Marker | Tokens | p50 ms | p95 ms |
+|---|---|---|---|---|---|---|---|
+| static_article | never | http | no | ✓ | 102 | 4.4 | 41.1 |
+| static_article | auto | http | no | ✓ | 102 | 3.9 | 4.0 |
+| static_article | always | browser | yes | ✓ | 102 | 550.9 | 782.4 |
+| spa_shell | never | http | no | ✗ | 0 | 3.8 | 4.7 |
+| spa_shell | auto | browser | yes | ✓ | 54 | 553.8 | 556.0 |
+| spa_shell | always | browser | yes | ✓ | 54 | 554.9 | 560.5 |
+
+  Interpretation: `auto` preserves the ~4 ms static fast path (no browser
+  overhead vs `never`), while recovering SPA content that `never` loses
+  completely (0 tokens / marker missing) for roughly the same ~554 ms cost as
+  `always`; forcing `always` on static pages wastes ~551 ms per page.
+
+**Tests + suite evidence.**
+
+- New `tests/test_render_auto.py` (7 tests) covers declarative/inert template
+  handling, sanitizer/shell-detector parity, REST/MCP default `auto`, real
+  Playwright fallback on the loopback SPA fixture, and benchmark summary/report.
+- Targeted regression run (`test_render_auto`, `test_fetcher_render`,
+  `test_web_extract`, `test_web_extract_advanced`, `test_mcp_web_extract`,
+  `test_mcp_2026`, `test_mcp_remote`, `test_mcp_docs_generator`,
+  `test_browser_task_bench`, `test_engine_lifespan`, `test_code_health`):
+  all green after fixing one swallowed-exception handler in the new benchmark.
+- Full backend suite (excluding live e2e/real-LLM/search/socks):
+  **3135 passed, 12 skipped, 0 failed** (the three §17 environment/security
+  failures are fixed above; skips are optional/live/env-gated tests).
+
+**Remaining limits (not claimed).** Real-model `browser_task` pass@1 remains
+blocked by the configured provider's HTTP 402 insufficient balance; the repo
+still provides resource-server OAuth/JWKS validation but no authorization
+server/token endpoint; subscription filters remain request-scoped by spec;
+P3 items (kernel/netns egress enforcement, Playwright MCP local cost/latency
+comparison) remain open.

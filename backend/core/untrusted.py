@@ -94,7 +94,10 @@ _HIDDEN_VOID_RE = re.compile(
     re.I,
 )
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-_SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript|template)\b[^>]*>.*?</\1\s*>", re.S | re.I)
+_TEMPLATE_BLOCK_RE = re.compile(
+    r"<template\b([^>]*)>(.*?)</template\s*>", re.S | re.I
+)
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript)\b[^>]*>.*?</\1\s*>", re.S | re.I)
 
 # ---------------------------------------------------------------------------
 # Injection markers
@@ -199,6 +202,14 @@ def strip_hidden_html(text: str) -> tuple:
             break
 
     text, n_comments = _COMMENT_RE.subn(" ", text)
+    # Preserve rendered declarative shadow-DOM children; inert templates drop.
+    from backend.core.html_semantics import attrs_text_has_declarative_shadow
+
+    text = _TEMPLATE_BLOCK_RE.sub(
+        lambda m: (m.group(2) or "") if attrs_text_has_declarative_shadow(
+            m.group(1) or "") else " ",
+        text,
+    )
     text = _SCRIPT_STYLE_RE.sub(" ", text)
     return text, hidden, n_comments
 

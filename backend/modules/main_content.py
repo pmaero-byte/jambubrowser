@@ -31,6 +31,8 @@ import re
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Set, Tuple
 
+from backend.core.html_semantics import is_declarative_shadow_template_attrs
+
 __all__ = ["select_main_content"]
 
 _VOID_TAGS = {
@@ -38,8 +40,14 @@ _VOID_TAGS = {
     "meta", "param", "source", "track", "wbr",
 }
 _SKIP_TEXT_TAGS = {
-    "script", "style", "noscript", "template", "svg", "head", "title",
+    "script", "style", "noscript", "svg", "head", "title",
 }
+
+
+def _is_skipped_text_node(node: "_Node") -> bool:
+    if node.tag == "template":
+        return not is_declarative_shadow_template_attrs(node.attrs)
+    return node.tag in _SKIP_TEXT_TAGS
 _BLOCK_CLOSES_P = {
     "address", "article", "aside", "blockquote", "details", "dialog", "dd",
     "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
@@ -254,7 +262,7 @@ def _node_text(node: _Node, *, limit: int = 200) -> str:
 
     def walk(n: _Node) -> None:
         nonlocal total
-        if total >= limit or n.tag in _SKIP_TEXT_TAGS:
+        if total >= limit or _is_skipped_text_node(n):
             return
         for chunk in n.data:
             if chunk:
@@ -271,7 +279,7 @@ def _node_text(node: _Node, *, limit: int = 200) -> str:
 
 def _compute_stats(node: _Node, hidden_ancestor: bool = False) -> None:
     """Post-order visible-text / link-density stats."""
-    hidden = hidden_ancestor or _hidden(node.attrs) or node.tag in _SKIP_TEXT_TAGS
+    hidden = hidden_ancestor or _hidden(node.attrs) or _is_skipped_text_node(node)
     node.text_len = 0 if hidden else node.own_text_len
     node.link_text = 0
     node.link_count = 0
@@ -331,7 +339,7 @@ def _prune_node(node: _Node, is_root: bool, removed_ranges: List[Tuple[int, int]
     Recomputes effective stats from children that survived so a wrapper with a
     removed language dropdown is judged on what remains.
     """
-    if node.tag in _SKIP_TEXT_TAGS or _hidden(node.attrs):
+    if _is_skipped_text_node(node) or _hidden(node.attrs):
         return True  # parser skips it anyway; leave its bytes alone
 
     kept_children: List[_Node] = []
@@ -341,7 +349,7 @@ def _prune_node(node: _Node, is_root: bool, removed_ranges: List[Tuple[int, int]
     node.children = kept_children
 
     # Recompute effective visible/link stats after child removals.
-    hidden = _hidden(node.attrs) or node.tag in _SKIP_TEXT_TAGS
+    hidden = _hidden(node.attrs) or _is_skipped_text_node(node)
     node.text_len = 0 if hidden else node.own_text_len
     node.link_text = 0
     node.link_count = 0

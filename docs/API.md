@@ -350,8 +350,10 @@ applies (`Authorization: Bearer <jambu_...>` from non-loopback peers).
 `max_tokens` optional. Private/loopback/link-local and non-HTTP URLs are
 refused (400) by the same SSRF guard as `/v1/scrape`, and the guarded
 transport re-checks every redirect hop against the egress policy.
-Optional `render`: `"never"` (default, deterministic fast path), `"auto"`
-or `"always"` to reuse the fetcher's JS-shell browser escalation.
+Optional `render`: `"auto"` (default — plain HTTP for static pages, escalate
+to the browser only when the response looks like a JavaScript shell), `"never"`
+(force deterministic HTTP), or `"always"` (always render). The Playwright
+Chromium fallback is used when Crawl4AI is not installed.
 
 Optional `main_only` (default `false`): isolate the semantic content root
 (`<main>`, `role="main"`, or `<article>`) and deterministically prune

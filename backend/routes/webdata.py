@@ -22,7 +22,8 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field as PField
+from pydantic import BaseModel
+from pydantic import Field as PField
 
 from backend.core.api_guard import require_api_key
 from backend.core.security import is_public_url
@@ -597,8 +598,8 @@ async def extract_structured(req: ExtractRequest):
 
     from backend.core.observations import registry_chat
     from backend.core.quarantine import quarantine_extract
-    from backend.modules.webgraph import make_receipt
     from backend.core.untrusted import sanitize_untrusted
+    from backend.modules.webgraph import make_receipt
 
     cleaned = sanitize_untrusted(body or "", max_chars=50000)
     receipt = make_receipt(seed, status, body or "", cleaned)
@@ -637,9 +638,9 @@ class WebExtractRequest(BaseModel):
     url: Optional[str] = None
     scrub_pii: bool = True
     max_tokens: Optional[int] = None
-    # "never" preserves the deterministic fast path. "auto"/"always" reuse
-    # the fetcher's existing JS-shell escalation for client-rendered pages.
-    render: str = PField("never", pattern="^(never|auto|always)$")
+    # "auto" is the default: static pages stay on deterministic zero-browser
+    # HTTP, while JS-shell pages escalate to the real browser automatically.
+    render: str = PField("auto", pattern="^(never|auto|always)$")
     # Opt-in article mode: isolate <main>/<article> and prune boilerplate.
     main_only: bool = False
     # Markdown link verbosity: inline (default), reference (dedup) or plain.
@@ -650,7 +651,7 @@ class WebBatchExtractRequest(BaseModel):
     urls: Optional[List[str]] = None
     scrub_pii: bool = True
     max_tokens: Optional[int] = None
-    render: str = PField("never", pattern="^(never|auto|always)$")
+    render: str = PField("auto", pattern="^(never|auto|always)$")
     main_only: bool = False
     link_style: str = PField("inline", pattern="^(inline|reference|plain)$")
 
@@ -775,6 +776,9 @@ async def web_tool_schema(request: Request):
                           "description": "Redact emails, phones, SSNs, cards and common API keys/tokens."},
             "max_tokens": {"type": "integer", "minimum": 1,
                            "description": "Optional cap on returned Markdown tokens; omit for the full page."},
+            "render": {"type": "string", "enum": ["never", "auto", "always"],
+                       "default": "auto",
+                       "description": "Fetch policy: auto (HTTP, escalate shell pages to the browser), never, or always."},
             "main_only": {"type": "boolean", "default": False,
                           "description": "Opt-in article mode: isolate <main>/<article> and prune link-dense boilerplate."},
             "link_style": {"type": "string", "enum": ["inline", "reference", "plain"],
@@ -792,6 +796,8 @@ async def web_tool_schema(request: Request):
                      "description": "Public URLs to extract in parallel (max 5)."},
             "scrub_pii": {"type": "boolean", "default": True},
             "max_tokens": {"type": "integer", "minimum": 1},
+            "render": {"type": "string", "enum": ["never", "auto", "always"],
+                       "default": "auto"},
             "main_only": {"type": "boolean", "default": False},
             "link_style": {"type": "string", "enum": ["inline", "reference", "plain"],
                            "default": "inline"},

@@ -74,9 +74,30 @@ def test_yaadhum_alias_status_endpoint(client):
     assert data["engine"]["version"] == "3.4.0"
 
 
-def test_desktop_audit_pii_and_scoring(client):
+def test_desktop_audit_pii_and_scoring(client, monkeypatch):
+    from backend.routes import browser_desktop as desktop
+
+    class _FakeSession:
+        async def navigate(self, url):
+            self.url = url
+
+        async def snapshot(self):
+            return {
+                "url": "http://localhost:3000/preview",
+                "title": "Preview",
+                "text": (
+                    "Contact alice@example.test or call 415-555-0199. "
+                    "Tracking pixel analytics.example/p.gif"
+                ),
+                "elements": [{"href": "https://www.googletagmanager.com/gtm.js"}],
+            }
+
+    async def _fake_ensure(url, session_id=None):
+        return _FakeSession()
+
+    monkeypatch.setattr(desktop, "_ensure_desktop_session", _fake_ensure)
     payload = {
-        "url": "http://127.0.0.1:8001/health",
+        "url": "http://localhost:3000/preview",
         "sync_memory": False,
     }
     res = client.post("/browser/desktop/audit", json=payload)
@@ -84,9 +105,21 @@ def test_desktop_audit_pii_and_scoring(client):
     data = res.json()
     assert data["ok"] is True
     assert "score" in data
-    assert 0 <= data["score"] <= 100
-    assert "findings" in data
-    assert "summary" in data
+    assert 0 <= data["score"] < 100
+    assert "findings" in data and data["findings"]
+    assert any(f["category"] == "PII" for f in data["findings"])
+    assert any(f["category"] == "PRIVACY" for f in data["findings"])
+    assert "PII detected" in data["summary"]
+
+
+def test_desktop_audit_rejects_engine_own_url(client):
+    res = client.post("/browser/desktop/audit", json={
+        "url": "http://127.0.0.1:8001/health",
+        "sync_memory": False,
+    })
+    assert res.status_code == 403
+    assert "blocked_domain" in res.text
+    assert "engine" in res.text.lower()
 
 
 def test_desktop_act_validation(client):

@@ -1048,7 +1048,7 @@ is empty and resolution falls through to a direct connection.
 **Signature**
 
 ```python
-web_extract_batch(urls: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never', main_only: bool = False, link_style: str = 'inline')
+web_extract_batch(urls: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'auto', main_only: bool = False, link_style: str = 'inline')
 ```
 
 **Description**
@@ -1065,7 +1065,7 @@ Args:
         "https://a.test/, https://b.test/"
     scrub_pii: Redact emails/phones/SSNs/cards/common secrets per page
     max_tokens: Per-page Markdown token cap (0 = no cap)
-    render: "never" (default), "auto" or "always" — see web_extract_page
+    render: "auto" (default), "never" or "always" — see web_extract_page
     main_only: Opt-in article mode (see web_extract_page)
     link_style: "inline" (default), "reference" or "plain" — see web_extract_page
 
@@ -1074,7 +1074,7 @@ Args:
 **Signature**
 
 ```python
-web_extract_page(url: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'never', main_only: bool = False, link_style: str = 'inline')
+web_extract_page(url: str, scrub_pii: bool = True, max_tokens: int = 0, render: str = 'auto', main_only: bool = False, link_style: str = 'inline')
 ```
 
 **Description**
@@ -1095,9 +1095,9 @@ Args:
         API keys/tokens from the Markdown before returning it
     max_tokens: Cap the returned Markdown at ~this many tokens
         (0 = no cap; the engine estimates at ~4 chars/token)
-    render: "never" (default, plain HTTP — the deterministic fast
-        path), "auto" (escalate to the real browser only if the page
-        looks like a JavaScript shell), or "always" (always render)
+    render: "auto" (default — plain HTTP for static pages, escalate to
+        the real browser only if the page looks like a JavaScript
+        shell), "never" (force HTTP), or "always" (always render)
     main_only: Opt-in article mode — isolate <main>/<article> content
         and prune link-dense/boilerplate subtrees (falls back to the
         whole document when the page has no semantic content root)

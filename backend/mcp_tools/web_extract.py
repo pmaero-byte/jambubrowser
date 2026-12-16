@@ -104,7 +104,7 @@ def _render_extract(result: dict, *, markdown_cap: int | None = None) -> str:
 
 
 async def web_extract_page(url: str, scrub_pii: bool = True,
-                           max_tokens: int = 0, render: str = "never",
+                           max_tokens: int = 0, render: str = "auto",
                            main_only: bool = False,
                            link_style: str = "inline") -> str:
     """
@@ -124,9 +124,9 @@ async def web_extract_page(url: str, scrub_pii: bool = True,
             API keys/tokens from the Markdown before returning it
         max_tokens: Cap the returned Markdown at ~this many tokens
             (0 = no cap; the engine estimates at ~4 chars/token)
-        render: "never" (default, plain HTTP — the deterministic fast
-            path), "auto" (escalate to the real browser only if the page
-            looks like a JavaScript shell), or "always" (always render)
+        render: "auto" (default — plain HTTP for static pages, escalate to
+            the real browser only if the page looks like a JavaScript
+            shell), "never" (force HTTP), or "always" (always render)
         main_only: Opt-in article mode — isolate <main>/<article> content
             and prune link-dense/boilerplate subtrees (falls back to the
             whole document when the page has no semantic content root)
@@ -136,7 +136,7 @@ async def web_extract_page(url: str, scrub_pii: bool = True,
     """
     if not (url or "").strip():
         return "url is required."
-    mode = (render or "never").strip().lower()
+    mode = (render or "auto").strip().lower()
     if mode not in ("never", "auto", "always"):
         return f'render must be "never", "auto" or "always", got {render!r}.'
     style = (link_style or "inline").strip().lower()
@@ -157,7 +157,7 @@ async def web_extract_page(url: str, scrub_pii: bool = True,
 
 
 async def web_extract_batch(urls: str, scrub_pii: bool = True,
-                            max_tokens: int = 0, render: str = "never",
+                            max_tokens: int = 0, render: str = "auto",
                             main_only: bool = False,
                             link_style: str = "inline") -> str:
     """
@@ -173,7 +173,7 @@ async def web_extract_batch(urls: str, scrub_pii: bool = True,
             "https://a.test/, https://b.test/"
         scrub_pii: Redact emails/phones/SSNs/cards/common secrets per page
         max_tokens: Per-page Markdown token cap (0 = no cap)
-        render: "never" (default), "auto" or "always" — see web_extract_page
+        render: "auto" (default), "never" or "always" — see web_extract_page
         main_only: Opt-in article mode (see web_extract_page)
         link_style: "inline" (default), "reference" or "plain" — see web_extract_page
     """
@@ -182,7 +182,7 @@ async def web_extract_batch(urls: str, scrub_pii: bool = True,
         return "urls is required (1-5 comma-separated URLs)."
     if len(parsed) > _BATCH_MAX:
         return f"at most {_BATCH_MAX} URLs per batch (got {len(parsed)})."
-    mode = (render or "never").strip().lower()
+    mode = (render or "auto").strip().lower()
     if mode not in ("never", "auto", "always"):
         return f'render must be "never", "auto" or "always", got {render!r}.'
     style = (link_style or "inline").strip().lower()
