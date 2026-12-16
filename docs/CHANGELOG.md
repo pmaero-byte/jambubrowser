@@ -4,6 +4,34 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — TOTP MFA + live Linux netns validation (2026-12-16)
+
+- **TOTP MFA (`backend/mcp_oauth_server.py`).** Per-user RFC 6238 TOTP
+  (HMAC-SHA1, 30 s, 6 digits, configurable ±window capped at 5) with atomic
+  last-used-step replay guard. New SQLite columns (`totp_secret`,
+  `totp_confirmed_at`, `totp_last_step`, migrated on existing DBs) and
+  `oauth_mfa_challenges` table. CLI/API: `user totp
+  enroll|confirm|disable|status`; enrollment returns secret + `otpauth://` URI
+  and requires confirmation; federated OIDC users cannot enroll. MFA-enabled
+  password login returns a 6-digit OTP form backed by a hashed single-use
+  challenge bound to the original OAuth parameters (TTL default 300 s, max
+  attempts 5) and issues no session cookie until a valid non-replayed code;
+  auto-approve still requires TOTP; password changes/disable delete pending
+  challenges. User/status output exposes only `mfa_enabled`/`mfa_pending` and
+  `mfa_user_count`, never secrets.
+- **Live Linux netns validation.** Ran `tests/test_egress_isolation.py` on an
+  actual Linux kernel (Colima Ubuntu 24.04 VM / Linux 6.8.0-117-generic,
+  Ubuntu 22.04 container): root **9 passed, 1 skipped**; non-root **9 passed,
+  1 skipped** after `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`
+  (before the sysctl, `unshare --net --map-root-user` failed with uid_map
+  EPERM due to Ubuntu 24.04 AppArmor userns restriction, matching the CI job's
+  sysctl workaround). OAuth/OIDC/TOTP tests inside the same Linux container:
+  **29 passed**.
+- **Tests + docs.** New `tests/test_mcp_oauth_totp.py` (6 tests); full backend
+  suite **3187 passed, 15 skipped, 0 failed**; docs updated in
+  `docs/MCP_REMOTE.md`, `docs/EGRESS.md`, `README.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §24.
+
 ### Added — upstream OIDC federation, Linux netns live tests/CI lane and key-lock fix (2026-12-16)
 
 - **Upstream OIDC federation (`backend/mcp_oauth_server.py`, `backend/mcp_http.py`).**

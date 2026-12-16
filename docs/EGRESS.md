@@ -181,13 +181,20 @@ and a live macOS test proving loopback works while external `connect()` is
 denied by the kernel. It also defines two live Linux tests
 (`test_linux_netns_kernel_blocks_external_keeps_loopback` and
 `test_linux_netns_strict_mode_denies_loopback`) that run `unshare --net` with
-`lo` up / no loopback and assert external `connect()` fails. On this macOS host
-those two are skipped (local run: 8 passed, 2 skipped); a dedicated
-`kernel-isolation-linux` GitHub Actions job (`ubuntu-22.04`, `iproute2`,
-unprivileged-userns sysctl workaround) runs them live alongside the OIDC
-federation tests, but that CI job has not been observed from this macOS host.
-`sandbox-exec` is the platform tool present on macOS. Default `off` keeps
-existing behavior unchanged.
+`lo` up / no loopback and assert external `connect()` fails. The Linux
+`unshare --net` tests were also executed live on an actual Linux kernel
+(Colima VM: Ubuntu 24.04 / Linux 6.8.0-117-generic aarch64, running an
+Ubuntu 22.04 container): as root **9 passed, 1 skipped** (macOS-only test
+skipped); as a non-root user after `sysctl -w
+kernel.apparmor_restrict_unprivileged_userns=0` **9 passed, 1 skipped**.
+Before that sysctl, non-root `unshare --net --map-root-user` failed with
+`write failed /proc/self/uid_map: Operation not permitted` because Ubuntu
+24.04's AppArmor restriction blocks unprivileged user namespaces; the CI job
+uses `ubuntu-22.04` plus the same sysctl workaround. The dedicated
+`kernel-isolation-linux` GitHub Actions job was not observed from this host,
+but the same two netns tests pass live on Linux. On macOS they remain skipped
+(local macOS run: 8 passed, 2 skipped). `sandbox-exec` is the platform tool
+present on macOS. Default `off` keeps existing behavior unchanged.
 
 ---
 

@@ -304,11 +304,30 @@ optional upstream OIDC federation):
   session cookie and resumes consent; IdP and token errors redirect back to
   the OAuth client with its original `state` where possible. OIDC URLs must be
   HTTPS except loopback (`127.0.0.1`/`localhost`/`::1`) for local testing.
+- **TOTP multi-factor authentication:** per-user RFC 6238 TOTP (SHA1, 30 s,
+  6 digits, ±1 step window, replay guard via last-used step) is managed with
+  `python -m backend.mcp_oauth_server user totp enroll|confirm|disable|status
+  --username …` (or `enroll_totp`/`confirm_totp`/`disable_totp`). Enrollment
+  generates a 160-bit base32 secret and `otpauth://totp/...` URI and stays
+  pending until a valid code confirms it. Once confirmed, password login does
+  **not** create a session: `/oauth/authorize` returns an OTP form backed by a
+  hashed single-use challenge in `oauth_mfa_challenges`
+  (`JAMBU_OAUTH_MFA_CHALLENGE_TTL`, default 300 s) bound to the original OAuth
+  client/redirect/PKCE/scope/resource/state parameters and limited to
+  `JAMBU_OAUTH_MFA_MAX_ATTEMPTS` wrong codes (default 5). Only a valid,
+  never-reused code consumes the challenge, updates `last_login`, sets the
+  session cookie and continues to consent/redirect. Tampered parameters,
+  expired/consumed challenges, replay of an already-used time step, password
+  changes, disabling/deleting users and disabling TOTP mid-challenge all
+  reject; no session cookie is issued before OTP verification. `JAMBU_OAUTH_AUTO_APPROVE=1`
+  still requires the TOTP step. Federated OIDC users cannot enroll (their IdP
+  owns MFA). User/status JSON exposes only `mfa_enabled`/`mfa_pending` (never
+  secrets); `/oauth/authorize` and token `sub` behavior is unchanged.
 - **Identity scope:** built-in local accounts have no self-signup UI,
-  password-reset email or MFA; enterprise SSO is available via upstream OIDC
-  federation above. Multi-tenant deployments can still delegate wholly to an
-  external issuer with `JAMBU_MCP_ISSUER` while keeping resource-server JWT
-  validation active.
+  password-reset email or MFA recovery/backup codes; TOTP MFA is available for
+  local accounts and enterprise SSO/MFA via upstream OIDC federation above.
+  Multi-tenant deployments can still delegate wholly to an external issuer with
+  `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation active.
 
 ## Environment variables
 
@@ -344,6 +363,10 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_OIDC_ROLE` / `JAMBU_OAUTH_OIDC_LABEL` | Provisioned role (default `user`) / SSO link label |
 | `JAMBU_OAUTH_OIDC_AUTHORIZATION_ENDPOINT` / `JAMBU_OAUTH_OIDC_TOKEN_ENDPOINT` / `JAMBU_OAUTH_OIDC_JWKS_URI` | Optional upstream endpoint overrides (skip discovery) |
 | `JAMBU_OAUTH_OIDC_STATE_TTL` / `JAMBU_OAUTH_OIDC_HTTP_TIMEOUT` | Pending login TTL (default 600 s) / upstream HTTP timeout (default 5 s) |
+| `JAMBU_OAUTH_TOTP_ISSUER` | Issuer/label shown in `otpauth://` enrollment URIs (default `Jambubrowser`) |
+| `JAMBU_OAUTH_TOTP_WINDOW` | Accepted TOTP time steps on either side of now (default 1, capped at 5) |
+| `JAMBU_OAUTH_MFA_CHALLENGE_TTL` | Pending TOTP login challenge lifetime seconds (default 300) |
+| `JAMBU_OAUTH_MFA_MAX_ATTEMPTS` | Wrong OTP attempts before challenge invalidation (default 5) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
@@ -470,3 +493,9 @@ the tool names.
   replay/expiry, upstream error redirects, token failure 502, domain allowlist,
   disabled federated user, `client_secret_basic`, discovery mismatch/URL
   policy, CLI status redaction and engine route mounting.
+  `tests/test_mcp_oauth_totp.py` (6 tests) covers RFC 6238 vectors, TOTP
+  enrollment/confirmation/disable/replay-protection lifecycle, schema migration
+  from pre-TOTP SQLite tables, CLI enroll/confirm/status/disable, password +
+  TOTP consent flow through MCP token use, auto-approve after TOTP, challenge
+  parameter binding, expiry/attempt limits, password-change invalidation and
+  disabled-user rejection.

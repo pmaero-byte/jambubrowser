@@ -1193,11 +1193,94 @@ real-model `browser_task` pass@1 remains blocked by provider HTTP 402.
   **3181 passed, 15 skipped, 0 failed** (98.93 s).
 - Ruff clean on all modified/new backend, HTTP and test files.
 
-**Remaining limits.** Local built-in accounts still have no self-signup UI,
-password-reset email or MFA (upstream IdP handles those when OIDC is enabled);
-ID token `email_verified` is not enforced (only optional domain allowlist);
-provider tokens are not introspected/revoked upstream; federated accounts rely
-on the IdP's `(iss, sub)` stability. SQLite still stores signing private keys
-on disk (no HSM/KMS). Linux netns live tests are added and wired to CI but were
-not executed on a Linux host during this session. Real-model `browser_task`
-pass@1 remains blocked by provider HTTP 402 insufficient balance.
+**Remaining limits.** Local built-in accounts still lack self-signup UI,
+password-reset email and backup-code/passkey MFA recovery (TOTP MFA added in
+§24; upstream IdP handles MFA/SSO when OIDC is enabled); ID token
+`email_verified` is not enforced (only optional domain allowlist); provider
+tokens are not introspected/revoked upstream; federated accounts rely on the
+IdP's `(iss, sub)` stability. SQLite still stores signing private keys on disk
+(no HSM/KMS). The Linux netns live tests were executed live on a local Linux
+VM in §24. Real-model `browser_task` pass@1 remains blocked by provider HTTP
+402 insufficient balance.
+
+---
+
+## 24. Live Linux netns validation + TOTP MFA (16 December 2026)
+
+**Live Linux kernel isolation run (actual Linux host/kernel).**
+
+- Provisioned a Linux VM with Colima (Ubuntu 24.04.4 LTS guest, Linux
+  `6.8.0-117-generic` aarch64) and ran an Ubuntu 22.04 container
+  (Python 3.10.12, util-linux `unshare` 2.37.2, iproute2 5.15.0) with the repo
+  mounted read-only.
+- **Root path** (`unshare --net`, `lo` brought up): `tests/test_egress_isolation.py`
+  → **9 passed, 1 skipped** (the skipped test is the macOS-only Seatbelt live
+  test). Both Linux netns tests passed:
+  `test_linux_netns_kernel_blocks_external_keeps_loopback` and
+  `test_linux_netns_strict_mode_denies_loopback`.
+- **Non-root path** (matching CI: `unshare --net --map-root-user`): initially
+  both Linux tests failed with
+  `unshare: write failed /proc/self/uid_map: Operation not permitted` because
+  the Ubuntu 24.04 VM had `kernel.apparmor_restrict_unprivileged_userns=1`.
+  After `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, the full
+  file ran **9 passed, 1 skipped** as a non-root user. This is the exact
+  restriction the `kernel-isolation-linux` workflow job's sysctl step guards
+  against on `ubuntu-22.04`.
+- Inside the same Linux container, OAuth tests passed: **23 passed**
+  (OIDC/multiuser/built-in AS) before TOTP, and **29 passed** across
+  OIDC/multiuser/built-in AS/TOTP after the TOTP tranche.
+- The GitHub Actions `kernel-isolation-linux` job itself was not observed
+  remotely from this host; the equivalent live tests were executed locally on
+  the Linux kernel instead.
+
+**TOTP multi-factor authentication (`backend/mcp_oauth_server.py`).**
+
+- Per-user RFC 6238 TOTP (HMAC-SHA1, 30 s period, 6 digits, ±1 step default,
+  configurable `JAMBU_OAUTH_TOTP_WINDOW` capped at 5). Replay protection stores
+  `totp_last_step` and atomically rejects any matched time step `<=` last used.
+  Secret storage is 160-bit random base32 in SQLite columns
+  `totp_secret`/`totp_confirmed_at`/`totp_last_step` (schema migration adds
+  columns to existing DBs).
+- CLI/API lifecycle: `user totp enroll` returns the secret + `otpauth://` URI
+  (issuer `JAMBU_OAUTH_TOTP_ISSUER`, default `Jambubrowser`) but stays pending
+  until `user totp confirm --code` verifies a code; `user totp disable` clears
+  TOTP; `user totp status` reports only booleans/timestamp, never the secret.
+  `user list` and `status` expose `mfa_enabled`/`mfa_pending` (status adds
+  `mfa_user_count`). Federated OIDC accounts cannot enroll locally.
+- Login flow: password verification for an MFA-enabled account does not issue a
+  session cookie. It creates a hashed single-use challenge row in
+  `oauth_mfa_challenges` (TTL `JAMBU_OAUTH_MFA_CHALLENGE_TTL` default 300 s,
+  max attempts `JAMBU_OAUTH_MFA_MAX_ATTEMPTS` default 5) bound to the original
+  client/redirect/PKCE/scope/resource/state, and renders a 6-digit OTP form.
+  Only a valid non-replayed OTP consumes the challenge, updates `last_login`,
+  sets the signed HttpOnly session cookie and continues to consent or
+  auto-approve redirect. Parameter tamper, expired/consumed/over-attempted
+  challenges, password changes (challenges cleared), disabled/deleted users and
+  disabling TOTP mid-challenge are rejected; `JAMBU_OAUTH_AUTO_APPROVE=1` still
+  requires the TOTP step.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_totp.py` — **6 passed**: RFC 6238 SHA1 vectors
+  (8-digit, plus 6-digit derivation), enrollment/confirm/disable/re-enroll
+  errors, federated-user rejection, pre-TOTP schema migration, CLI
+  enroll/confirm/list/status/disable and error exit, password+TOTP consent →
+  token `sub` → MCP `tools/list`, wrong-code retry page/no cookie, TOTP replay
+  rejection, parameter-binding tamper, challenge expiry, attempt limit,
+  password-change invalidation, disabled-user rejection, auto-approve still
+  requiring TOTP.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3187 passed, 15 skipped, 0 failed** (88.91 s).
+- Targeted OAuth/MCP run: **68 passed**; Linux container OAuth/TOTP run:
+  **29 passed**; Linux netns egress run: **9 passed, 1 skipped** as root and as
+  non-root. Ruff clean on all changed/new files.
+
+**Remaining limits.** Built-in local accounts still have no self-signup UI,
+password-reset email, TOTP recovery/backup codes, WebAuthn/passkeys or login
+rate limiting beyond the per-challenge attempt cap; TOTP secrets and signing
+private keys are stored in local SQLite without HSM/KMS encryption; upstream
+ID token `email_verified` is still not enforced beyond optional domain
+allowlist. The GitHub Actions `kernel-isolation-linux` job has not been
+observed remotely (live Linux tests passed on a local Linux VM). Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance.

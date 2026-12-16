@@ -51,7 +51,7 @@ import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Optional
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -127,6 +127,9 @@ _SCHEMA = (
         disabled INTEGER NOT NULL DEFAULT 0,
         created_at REAL NOT NULL,
         last_login REAL,
+        totp_secret TEXT,
+        totp_confirmed_at REAL,
+        totp_last_step INTEGER,
         oidc_issuer TEXT,
         oidc_subject TEXT
     )
@@ -139,6 +142,17 @@ _SCHEMA = (
         nonce TEXT NOT NULL,
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_mfa_challenges (
+        token_hash TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
         used INTEGER NOT NULL DEFAULT 0
     )
     """,
@@ -190,9 +204,22 @@ def _ensure_oauth_schema(conn: sqlite3.Connection) -> None:
     columns = {
         str(row[1]) for row in conn.execute("PRAGMA table_info(oauth_users)").fetchall()
     }
-    for column in ("oidc_issuer", "oidc_subject"):
+    migrations = (
+        ("oidc_issuer", "TEXT"),
+        ("oidc_subject", "TEXT"),
+        ("totp_secret", "TEXT"),
+        ("totp_confirmed_at", "REAL"),
+        ("totp_last_step", "INTEGER"),
+    )
+    for column, sql_type in migrations:
         if column not in columns:
-            conn.execute(f"ALTER TABLE oauth_users ADD COLUMN {column} TEXT")
+            try:
+                conn.execute(
+                    f"ALTER TABLE oauth_users ADD COLUMN {column} {sql_type}"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_users_oidc "
         "ON oauth_users(oidc_issuer, oidc_subject) "
@@ -239,6 +266,7 @@ def reset_oauth_store() -> None:
             conn.execute("DELETE FROM oauth_signing_keys")
             conn.execute("DELETE FROM oauth_users")
             conn.execute("DELETE FROM oauth_oidc_states")
+            conn.execute("DELETE FROM oauth_mfa_challenges")
         _BOOTSTRAP_CACHE.clear()
         _KEY_CACHE.clear()
         _DB_ACTIVE_CACHE.clear()
@@ -939,6 +967,8 @@ def _public_user(row: sqlite3.Row) -> dict[str, Any]:
         "last_login": float(row["last_login"]) if row["last_login"] is not None else None,
         "federated": bool(row["oidc_subject"]),
         "oidc_issuer": str(row["oidc_issuer"]) if row["oidc_issuer"] else None,
+        "mfa_enabled": bool(row["totp_secret"] and row["totp_confirmed_at"]),
+        "mfa_pending": bool(row["totp_secret"] and not row["totp_confirmed_at"]),
     }
 
 
@@ -975,6 +1005,11 @@ def set_user_password(username: str, password: str) -> bool:
             "UPDATE oauth_users SET password_hash = ? WHERE username = ?",
             (_hash_password(password), username),
         )
+        if cur.rowcount:
+            conn.execute(
+                "DELETE FROM oauth_mfa_challenges WHERE username = ?",
+                (username,),
+            )
         return cur.rowcount > 0
 
 
@@ -984,11 +1019,19 @@ def disable_user(username: str, disabled: bool = True) -> bool:
             "UPDATE oauth_users SET disabled = ? WHERE username = ?",
             (1 if disabled else 0, username),
         )
+        if disabled and cur.rowcount:
+            conn.execute(
+                "DELETE FROM oauth_mfa_challenges WHERE username = ?",
+                (username,),
+            )
         return cur.rowcount > 0
 
 
 def delete_user(username: str) -> bool:
     with _connect() as conn:
+        conn.execute(
+            "DELETE FROM oauth_mfa_challenges WHERE username = ?", (username,),
+        )
         cur = conn.execute("DELETE FROM oauth_users WHERE username = ?", (username,))
         return cur.rowcount > 0
 
@@ -1017,7 +1060,9 @@ def get_user(username: str) -> Optional[dict[str, Any]]:
     return _public_user(row) if row is not None else None
 
 
-def verify_user_password(username: str, password: str) -> Optional[dict[str, Any]]:
+def verify_user_password(
+    username: str, password: str, *, update_last_login: bool = True,
+) -> Optional[dict[str, Any]]:
     if not isinstance(username, str) or not isinstance(password, str):
         return None
     with _connect() as conn:
@@ -1030,15 +1075,311 @@ def verify_user_password(username: str, password: str) -> Optional[dict[str, Any
             return None
         if not _verify_password(password, str(row["password_hash"])):
             return None
-        now = time.time()
+        if update_last_login:
+            now = time.time()
+            conn.execute(
+                "UPDATE oauth_users SET last_login = ? WHERE username = ?",
+                (now, username),
+            )
+            row = conn.execute(
+                "SELECT * FROM oauth_users WHERE username = ?", (username,),
+            ).fetchone()
+    return _public_user(row)
+
+
+def _mark_last_login(username: str) -> None:
+    with _connect() as conn:
         conn.execute(
             "UPDATE oauth_users SET last_login = ? WHERE username = ?",
-            (now, username),
+            (time.time(), username),
         )
+
+
+# ---------------------------------------------------------------------------
+# TOTP multi-factor authentication (RFC 6238, SHA1, 30 s, 6 digits)
+# ---------------------------------------------------------------------------
+
+def _totp_window() -> int:
+    return max(0, min(5, _int_env("JAMBU_OAUTH_TOTP_WINDOW", 1)))
+
+
+def _mfa_challenge_ttl() -> int:
+    return _int_env("JAMBU_OAUTH_MFA_CHALLENGE_TTL", 300)
+
+
+def _mfa_max_attempts() -> int:
+    return _int_env("JAMBU_OAUTH_MFA_MAX_ATTEMPTS", 5)
+
+
+def _totp_encode_secret(raw: bytes) -> str:
+    return base64.b32encode(raw).decode("ascii").rstrip("=")
+
+
+def _totp_decode_secret(secret: str) -> bytes:
+    text = str(secret or "").strip().replace(" ", "").upper()
+    text += "=" * (-len(text) % 8)
+    return base64.b32decode(text, casefold=True)
+
+
+def _totp_code(
+    secret: str, *, at: float, digits: int = 6, period: int = 30,
+) -> str:
+    key = _totp_decode_secret(secret)
+    counter = int(at // period)
+    digest = hmac.new(
+        key, counter.to_bytes(8, "big"), hashlib.sha1,
+    ).digest()
+    offset = digest[-1] & 0x0F
+    value = (
+        int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    ) % (10 ** digits)
+    return str(value).zfill(digits)
+
+
+def _match_totp_step(secret: str, code: str, at: float) -> Optional[int]:
+    raw = str(code or "").strip().replace(" ", "").replace("-", "")
+    if not re.match(r"^\d{6}$", raw):
+        return None
+    try:
+        current = int(at // 30)
+        window = _totp_window()
+        for step in range(current - window, current + window + 1):
+            expected = _totp_code(secret, at=step * 30)
+            if hmac.compare_digest(raw, expected):
+                return step
+    except Exception:  # noqa: BLE001 - malformed secret/input
+        return None
+    return None
+
+
+def enroll_totp(username: str) -> dict[str, Any]:
+    """Generate a pending TOTP secret and otpauth URI for *username*."""
+    with _connect() as conn:
         row = conn.execute(
             "SELECT * FROM oauth_users WHERE username = ?", (username,),
         ).fetchone()
-    return _public_user(row)
+        if row is None:
+            raise ValueError(f"unknown user: {username}")
+        if row["disabled"]:
+            raise ValueError("user is disabled")
+        if row["oidc_subject"]:
+            raise ValueError("federated users authenticate via their OIDC provider")
+        if row["totp_confirmed_at"]:
+            raise ValueError("TOTP is already enabled; disable it first")
+        secret = _totp_encode_secret(secrets.token_bytes(20))
+        conn.execute(
+            "UPDATE oauth_users SET totp_secret = ?, totp_confirmed_at = NULL, "
+            "totp_last_step = NULL WHERE username = ?",
+            (secret, username),
+        )
+        conn.execute(
+            "DELETE FROM oauth_mfa_challenges WHERE username = ?", (username,),
+        )
+    issuer = (os.environ.get("JAMBU_OAUTH_TOTP_ISSUER") or "Jambubrowser").strip()
+    issuer = issuer or "Jambubrowser"
+    label = f"{quote(issuer, safe='')}:{quote(username, safe='')}"
+    uri = (
+        f"otpauth://totp/{label}?secret={secret}"
+        f"&issuer={quote(issuer, safe='')}"
+        "&algorithm=SHA1&digits=6&period=30"
+    )
+    return {
+        "username": username,
+        "secret": secret,
+        "provisioning_uri": uri,
+        "confirmed": False,
+        "mfa_enabled": False,
+    }
+
+
+def confirm_totp(
+    username: str, code: str, *, at: Optional[float] = None,
+) -> dict[str, Any]:
+    """Confirm a pending TOTP secret with a valid code (one-time step)."""
+    now = time.time() if at is None else float(at)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"unknown user: {username}")
+        if row["disabled"]:
+            raise ValueError("user is disabled")
+        secret = row["totp_secret"]
+        if not secret:
+            raise ValueError("no pending TOTP enrollment")
+        if row["totp_confirmed_at"]:
+            raise ValueError("TOTP is already confirmed")
+        step = _match_totp_step(str(secret), code, now)
+        if step is None:
+            raise ValueError("invalid authenticator code")
+        conn.execute(
+            "UPDATE oauth_users SET totp_confirmed_at = ?, totp_last_step = ? "
+            "WHERE username = ?",
+            (now, step, username),
+        )
+    return {"username": username, "confirmed": True, "mfa_enabled": True}
+
+
+def disable_totp(username: str) -> bool:
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE oauth_users SET totp_secret = NULL, totp_confirmed_at = NULL, "
+            "totp_last_step = NULL WHERE username = ? "
+            "AND (totp_secret IS NOT NULL OR totp_confirmed_at IS NOT NULL)",
+            (username,),
+        )
+        conn.execute(
+            "DELETE FROM oauth_mfa_challenges WHERE username = ?", (username,),
+        )
+        return cur.rowcount > 0
+
+
+def totp_status(username: str) -> dict[str, Any]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+    if row is None:
+        return {
+            "username": username, "exists": False,
+            "mfa_enabled": False, "mfa_pending": False,
+        }
+    return {
+        "username": username,
+        "exists": True,
+        "mfa_enabled": bool(row["totp_secret"] and row["totp_confirmed_at"]),
+        "mfa_pending": bool(row["totp_secret"] and not row["totp_confirmed_at"]),
+        "confirmed_at": (
+            float(row["totp_confirmed_at"])
+            if row["totp_confirmed_at"] is not None else None
+        ),
+    }
+
+
+def _canonical_auth_params(
+    params: dict[str, str], *, client_id: str, redirect_uri: str,
+    challenge: str, scopes: list[str], resource: str,
+) -> dict[str, str]:
+    return {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "scope": " ".join(scopes),
+        "resource": resource,
+        "state": params.get("state", ""),
+    }
+
+
+def _create_mfa_challenge(
+    conn: sqlite3.Connection, username: str, canonical: dict[str, str],
+    now: float,
+) -> str:
+    token = secrets.token_urlsafe(32)
+    conn.execute(
+        "DELETE FROM oauth_mfa_challenges WHERE expires_at <= ? OR used = 1",
+        (now,),
+    )
+    conn.execute(
+        "INSERT INTO oauth_mfa_challenges "
+        "(token_hash, username, params_json, created_at, expires_at, attempts, used) "
+        "VALUES (?, ?, ?, ?, ?, 0, 0)",
+        (
+            _hash_token(token), username,
+            json.dumps(canonical, separators=(",", ":")),
+            now, now + _mfa_challenge_ttl(),
+        ),
+    )
+    return token
+
+
+def _verify_totp_for_user(
+    conn: sqlite3.Connection, row: sqlite3.Row, code: str, now: float,
+) -> bool:
+    secret = row["totp_secret"]
+    if not secret or not row["totp_confirmed_at"]:
+        return False
+    step = _match_totp_step(str(secret), code, now)
+    if step is None:
+        return False
+    last_step = row["totp_last_step"]
+    if last_step is not None and step <= int(last_step):
+        return False
+    updated = conn.execute(
+        "UPDATE oauth_users SET totp_last_step = ? WHERE username = ? "
+        "AND (totp_last_step IS NULL OR totp_last_step < ?)",
+        (step, row["username"], step),
+    )
+    return updated.rowcount == 1
+
+
+def _consume_mfa_challenge(
+    token: str, otp: str, canonical: dict[str, str], now: float,
+) -> tuple[Optional[dict[str, Any]], str, bool]:
+    """Verify an OTP against a pending challenge.
+
+    Returns ``(user, error, retryable)``. Success consumes the challenge and
+    updates last_login; wrong codes increment attempts up to the configured max.
+    """
+    token_hash = _hash_token(token)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM oauth_mfa_challenges WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+        if (
+            row is None or row["used"]
+            or float(row["expires_at"]) <= now
+            or int(row["attempts"]) >= _mfa_max_attempts()
+        ):
+            return None, "Sign-in expired or too many attempts; sign in again", False
+        try:
+            stored = json.loads(str(row["params_json"]))
+        except json.JSONDecodeError:
+            stored = None
+        if stored != canonical:
+            conn.execute(
+                "UPDATE oauth_mfa_challenges SET used = 1 WHERE token_hash = ?",
+                (token_hash,),
+            )
+            return None, "Sign-in expired; sign in again", False
+        user = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (row["username"],),
+        ).fetchone()
+        if user is None or user["disabled"]:
+            conn.execute(
+                "UPDATE oauth_mfa_challenges SET used = 1 WHERE token_hash = ?",
+                (token_hash,),
+            )
+            return None, "Invalid username or password", False
+        if _verify_totp_for_user(conn, user, otp, now):
+            updated = conn.execute(
+                "UPDATE oauth_mfa_challenges SET used = 1 "
+                "WHERE token_hash = ? AND used = 0",
+                (token_hash,),
+            )
+            if updated.rowcount != 1:
+                return None, "Sign-in expired; sign in again", False
+            conn.execute(
+                "UPDATE oauth_users SET last_login = ? WHERE username = ?",
+                (now, user["username"]),
+            )
+            user = conn.execute(
+                "SELECT * FROM oauth_users WHERE username = ?", (user["username"],),
+            ).fetchone()
+            return _public_user(user), "", False
+        attempts = int(row["attempts"]) + 1
+        exhausted = attempts >= _mfa_max_attempts()
+        conn.execute(
+            "UPDATE oauth_mfa_challenges SET attempts = ?, used = ? "
+            "WHERE token_hash = ?",
+            (attempts, 1 if exhausted else 0, token_hash),
+        )
+        if exhausted:
+            return None, "Too many invalid codes; sign in again", False
+        return None, "Invalid authenticator code", True
 
 
 def sync_bootstrap_users() -> None:
@@ -1782,6 +2123,42 @@ def _login_page(
     )
 
 
+def _mfa_page(
+    *, params: dict[str, str], client_name: str, challenge: str,
+    scopes: list[str], resource: str, mfa_token: str, subject: str,
+    error: str = "",
+) -> HTMLResponse:
+    fields = _auth_hidden_fields(
+        params, challenge=challenge, scopes=scopes, resource=resource,
+    )
+    err = (
+        f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
+    )
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Verify sign-in · {html.escape(client_name)}</title>
+<style>{_PAGE_STYLE}</style></head><body>
+<h1>Two-factor verification</h1>
+<p class="subject">Signing in as <strong>{html.escape(subject)}</strong></p>
+<p>Enter the 6-digit code from your authenticator app to authorize
+{html.escape(client_name)}.</p>
+{err}
+<form method="post" action="/oauth/authorize">
+{fields}
+<input type="hidden" name="action" value="login">
+<input type="hidden" name="mfa_token" value="{html.escape(mfa_token, quote=True)}">
+<label for="oauth-otp">Authenticator code</label>
+<input id="oauth-otp" type="text" name="otp" inputmode="numeric"
+ autocomplete="one-time-code" maxlength="8" required autofocus>
+<button type="submit">Verify</button>
+</form>
+</body></html>"""
+    return HTMLResponse(
+        page, status_code=401 if error else 200,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _consent_page(
     *, client_name: str, scopes: list[str], subject: str, fields: str,
 ) -> HTMLResponse:
@@ -1801,6 +2178,65 @@ def _consent_page(
 <button type="submit">Deny</button></form>
 </body></html>"""
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+
+def _handle_login_post(
+    request: Request,
+    *,
+    params: dict[str, str],
+    client_id: str,
+    redirect_uri: str,
+    challenge: str,
+    scopes: list[str],
+    resource: str,
+    client_name: str,
+) -> tuple[Optional[dict[str, Any]], Optional[Response]]:
+    """Process password or TOTP verification POST; return (user, early_response)."""
+    canonical = _canonical_auth_params(
+        params, client_id=client_id, redirect_uri=redirect_uri,
+        challenge=challenge, scopes=scopes, resource=resource,
+    )
+    mfa_token = params.get("mfa_token", "").strip()
+    if mfa_token:
+        candidate, mfa_error, retry = _consume_mfa_challenge(
+            mfa_token, params.get("otp", ""), canonical, time.time(),
+        )
+        if candidate is None:
+            if retry:
+                return None, _mfa_page(
+                    params=params, client_name=client_name,
+                    challenge=challenge, scopes=scopes, resource=resource,
+                    mfa_token=mfa_token, subject="", error=mfa_error,
+                )
+            return None, _login_page(
+                params=params, client_name=client_name,
+                challenge=challenge, scopes=scopes, resource=resource,
+                error=mfa_error,
+            )
+        return candidate, None
+    candidate = verify_user_password(
+        params.get("username", "").strip(),
+        params.get("password", ""),
+        update_last_login=False,
+    )
+    if candidate is None:
+        return None, _login_page(
+            params=params, client_name=client_name,
+            challenge=challenge, scopes=scopes, resource=resource,
+            error="Invalid username or password",
+        )
+    if candidate.get("mfa_enabled"):
+        with _connect() as conn:
+            token = _create_mfa_challenge(
+                conn, str(candidate["username"]), canonical, time.time(),
+            )
+        return None, _mfa_page(
+            params=params, client_name=client_name,
+            challenge=challenge, scopes=scopes, resource=resource,
+            mfa_token=token, subject=str(candidate["username"]),
+        )
+    _mark_last_login(str(candidate["username"]))
+    return candidate, None
 
 
 async def authorize(request: Request) -> Response:
@@ -1868,16 +2304,13 @@ async def authorize(request: Request) -> Response:
     if login_required():
         user = _session_user(request)
         if request.method == "POST" and action == "login":
-            candidate = verify_user_password(
-                params.get("username", "").strip(),
-                params.get("password", ""),
+            candidate, early_response = _handle_login_post(
+                request, params=params, client_id=client_id,
+                redirect_uri=redirect_uri, challenge=challenge,
+                scopes=scopes, resource=resource, client_name=client_name,
             )
-            if candidate is None:
-                return _login_page(
-                    params=params, client_name=client_name, challenge=challenge,
-                    scopes=scopes, resource=resource,
-                    error="Invalid username or password",
-                )
+            if early_response is not None:
+                return early_response
             user = candidate
             logged_in_now = True
         if user is None:
@@ -2166,13 +2599,15 @@ def auth_server_status() -> dict[str, Any]:
             "token_auth_method": oidc["token_auth_method"],
             "label": oidc["label"],
         })
+    users = list_users()
     return {
         "db_path": _db_path(),
         "signing_algorithm": _signing_algorithm(),
         "signing_key_pinned_by_env": env_pinned,
         "jwks_kids": [str(k.get("kid")) for k in jwks_keys],
-        "users": list_users(),
-        "user_count": user_count(),
+        "users": users,
+        "user_count": len(users),
+        "mfa_user_count": sum(1 for u in users if u.get("mfa_enabled")),
         "login_required": login_required(),
         "oidc": oidc_status,
         "auto_approve": (os.environ.get("JAMBU_OAUTH_AUTO_APPROVE") or "").strip(),
@@ -2210,6 +2645,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     pass_p.add_argument("--password", default="")
     pass_p.add_argument("--password-env", default="")
     user_sub.add_parser("list", help="list users without password hashes")
+    totp_p = user_sub.add_parser("totp", help="manage TOTP MFA")
+    totp_sub = totp_p.add_subparsers(dest="totp_cmd")
+    totp_enroll = totp_sub.add_parser(
+        "enroll", help="generate a pending TOTP secret + otpauth URI",
+    )
+    totp_enroll.add_argument("--username", required=True)
+    totp_confirm = totp_sub.add_parser(
+        "confirm", help="confirm pending TOTP with a valid 6-digit code",
+    )
+    totp_confirm.add_argument("--username", required=True)
+    totp_confirm.add_argument("--code", default="")
+    totp_confirm.add_argument("--code-env", default="")
+    totp_disable = totp_sub.add_parser("disable", help="disable TOTP for a user")
+    totp_disable.add_argument("--username", required=True)
+    totp_stat = totp_sub.add_parser("status", help="print TOTP status for a user")
+    totp_stat.add_argument("--username", required=True)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.cmd == "status":
@@ -2262,6 +2713,46 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return 0
             if args.user_cmd == "list":
                 print(json.dumps(list_users(), indent=2, sort_keys=True))
+                return 0
+            if args.user_cmd == "totp":
+                if not args.totp_cmd:
+                    print(
+                        "usage: user totp {enroll,confirm,disable,status} "
+                        "--username USER",
+                        file=sys.stderr,
+                    )
+                    return 2
+                if args.totp_cmd == "enroll":
+                    print(json.dumps(
+                        enroll_totp(args.username), indent=2, sort_keys=True,
+                    ))
+                    return 0
+                if args.totp_cmd == "confirm":
+                    code = args.code
+                    if not code:
+                        var = args.code_env or "JAMBU_OAUTH_TOTP_CODE"
+                        code = os.environ.get(var, "")
+                    if not code:
+                        import getpass
+                        code = getpass.getpass("Authenticator code: ")
+                    print(json.dumps(
+                        confirm_totp(args.username, code),
+                        indent=2, sort_keys=True,
+                    ))
+                    return 0
+                if args.totp_cmd == "disable":
+                    changed = disable_totp(args.username)
+                    print(json.dumps({"username": args.username,
+                                      "changed": changed}))
+                    return 0
+                if args.totp_cmd == "status":
+                    print(json.dumps(
+                        totp_status(args.username), indent=2, sort_keys=True,
+                    ))
+                    return 0
+                print(json.dumps(
+                    totp_status(args.username), indent=2, sort_keys=True,
+                ))
                 return 0
         except ValueError as exc:
             print(f"user command failed: {exc}", file=sys.stderr)

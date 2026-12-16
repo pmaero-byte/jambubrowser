@@ -105,9 +105,9 @@ refused before the request is issued.
   startup fail-closed check, `GET /egress` `isolation` status).
 - **Honest limit:** the default guarantee is application-layer; enable
   `JAMBU_EGRESS_ISOLATION` + the wrapper for a kernel-level guarantee on macOS
-  Seatbelt or Linux `unshare --net`. Linux netns live tests are defined and
-  wired into a dedicated Linux CI job; they skip on macOS (not executed on this
-  host).
+  Seatbelt or Linux `unshare --net`. The Linux netns tests passed live on a
+  Linux VM/container kernel (root and non-root after the unprivileged-userns
+  sysctl) and are wired into a dedicated Linux CI job; they skip on macOS.
 - **What would falsify it:** a browser or engine path that reaches a public
   address in `offline` mode.
 
