@@ -32,6 +32,9 @@ Two protocol eras are served on the same endpoint:
 | `GET /oauth/verify` | public (token) | Consumes signup verification token and activates the account |
 | `GET/POST /oauth/forgot` | public (when enabled) | Password-reset request form (generic response, emailed token) |
 | `GET/POST /oauth/reset` | public (token) | Password-reset form and single-use token consumption |
+| `GET/POST /oauth/resend` | public (when signup enabled) | Resend signup verification email (generic, per-IP throttled) |
+| `GET/POST /oauth/change-email` | session required | Request email change (confirmation sent to new address) |
+| `GET /oauth/change-email/verify` | public (token) | Confirm email-change token and update account email |
 | `GET /oauth/passkey` | public | Passkey sign-in page (WebAuthn browser JS, preserves OAuth params) |
 | `GET /oauth/passkeys` | session required | Authenticated passkey enrollment/management page |
 | `POST /oauth/webauthn/register/begin` | session required | Starts passkey registration ceremony (creation options) |
@@ -435,6 +438,46 @@ optional upstream OIDC federation):
   origin and display name default from the request origin (or
   `JAMBU_OAUTH_EMAIL_LINK_BASE`) and can be pinned with
   `JAMBU_OAUTH_WEBAUTHN_RP_ID`/`JAMBU_OAUTH_WEBAUTHN_ORIGIN`/`..._RP_NAME`.
+- **Custom email templates + resend verification:** verification, password-reset
+  and change-email messages render from default templates with placeholders
+  `{username}`, `{email}`, `{link}`, `{hours}`/`{expires_hours}`,
+  `{minutes}`/`{expires_minutes}`, `{issuer}`, `{app_name}`. Overrides come from
+  `JAMBU_OAUTH_EMAIL_TEMPLATES` JSON (`{"verify": {"subject": "...", "body": "..."}}`)
+  and/or `JAMBU_OAUTH_EMAIL_TEMPLATES_DIR` files (`verify_subject.txt`,
+  `verify_body.txt`, `reset_*`, `change_email_*`; directory overrides JSON).
+  Invalid override placeholders/formatting log a warning and fall back to the
+  default template. `GET/POST /oauth/resend` accepts username or email and
+  returns a generic non-enumerating response; a matching active/expired pending
+  signup gets a fresh hashed token with the same stored password hash (old
+  link invalidated) and a verify email; verified/unknown accounts are silent.
+  Signup/login/passkeys pages link to resend. Delivery failure deletes the
+  freshly created token and returns 503.
+- **Self-service change email:** authenticated local users use
+  `GET/POST /oauth/change-email` (session required) to request a verified email
+  change. Validates normalized email, rejects unchanged/duplicate emails
+  (409)/disabled/federated accounts; stores a hashed single-use token in
+  `oauth_email_change_tokens` (TTL `JAMBU_OAUTH_EMAIL_CHANGE_TTL` default
+  3600 s), emails a `change_email` link to the **new** address
+  (`/oauth/change-email/verify?token=…`), and keeps the old email until the
+  link is consumed. Confirmation updates `oauth_users.email`, invalidates all
+  email-change tokens for the user, and replay/expiry/disabled/duplicate races
+  return 400; failed delivery removes the token. Password change, password
+  reset, disable and delete clear pending email-change tokens. `/oauth/passkeys`
+  links to the change-email page.
+- **Per-IP abuse throttling:** SQLite `oauth_ip_throttle(scope, ip, ...)`
+  enforces per-IP request budgets with HTTP 429 + `Retry-After` and a
+  no-store "Too many requests" page; GET forms are never throttled. Scopes:
+  signup `POST /oauth/signup`; resend `POST /oauth/resend` (both use
+  `JAMBU_OAUTH_SIGNUP_RATE_LIMIT` default 10 per `..._WINDOW` default 300 s);
+  reset `POST /oauth/forgot` and `POST /oauth/reset` (shared
+  `JAMBU_OAUTH_RESET_RATE_LIMIT` default 10 per `..._WINDOW` default 300 s);
+  change email `POST /oauth/change-email`
+  (`JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` default 5 per `..._WINDOW` 300 s).
+  Client IP is the ASGI peer address by default; setting
+  `JAMBU_OAUTH_TRUST_FORWARDED_FOR=1` trusts the first `X-Forwarded-For` value
+  only when deployed behind a trusted reverse proxy. Windows expire and reset
+  counts; blocked requests include retry seconds; failed signup/reset/change
+  validations still count to deter abuse.
 - **Pluggable key/secret providers (`backend/core/key_provider.py`):** signing
   keys and at-rest secrets (TOTP secrets, WebAuthn credential material) use a
   configurable provider (`JAMBU_OAUTH_KEY_PROVIDER` = `local` default,
@@ -457,23 +500,33 @@ optional upstream OIDC federation):
   switching provider requires `rotate-key` so a new active key is minted
   (retired keys remain in JWKS grace; old tokens continue to validate).
   `status` reports non-secret `key_provider` metadata
-  (`name`/`kind`/`secret_encryption`, no secrets/commands). Password/recovery
-  hashes remain PBKDF2/SHA-256 separately.
+  (`name`/`kind`/`secret_encryption`/`previous_master_key_configured`, no
+  secrets/commands). **Master-key rotation:** set the new
+  `JAMBU_OAUTH_MASTER_KEY` plus `JAMBU_OAUTH_MASTER_KEY_PREVIOUS` (or `_FILE`
+  variants); decryption tries current then previous while new encryptions use
+  the current key. Run `python -m backend.mcp_oauth_server reencrypt-secrets
+  [--dry-run]` (or `reencrypt_oauth_secrets(dry_run=...)`) to decrypt and
+  rewrite TOTP secrets, WebAuthn credential keys and local signing-key PEMs
+  with the new key (legacy plaintext rows are encrypted; non-local provider
+  signing keys are skipped; counts printed); then remove the previous key.
+  Password/recovery hashes remain PBKDF2/SHA-256 separately.
 - **Identity scope:** built-in local accounts support optional self-signup with
   email-token verification, password reset, TOTP MFA with hashed recovery codes,
   per-account lockout and WebAuthn/passkeys; upstream OIDC federation covers
   enterprise SSO/MFA. Secret protection is pluggable (`local` AES-GCM with a
   master key, or `command`/`module` KMS/HSM adapters), though the default local
   mode is unencrypted unless a master key is configured and no vendor-specific
-  KMS SDK is bundled. Still no email templates/change-email flow, separate
-  resend endpoint (repeat signup rotates), CAPTCHA or per-IP signup/reset
-  throttling; passkey login is username-first (not discoverable-credential-only
-  conditional UI), attestation trust is not evaluated for formats other than
-  `none`/`packed`, and local SQLite remains the metadata store. Deployments
-  should keep signup/reset disabled unless email delivery and public URL are
-  configured. Multi-tenant deployments can still delegate wholly to an external
-  issuer with `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation
-  active.
+  KMS SDK is bundled. Email templates, resend and change-email flows plus
+  per-IP signup/reset/change-email throttling are built in; still no CAPTCHA or
+  distributed/edge rate limiter (SQLite per-IP only; forwarded headers trusted
+  only when explicitly enabled), and master-key rotation is an explicit CLI
+  step rather than automatic background re-encryption. Passkey login is
+  username-first (not discoverable-credential-only conditional UI), attestation
+  trust is not evaluated for formats other than `none`/`packed`, and local
+  SQLite remains the metadata store. Deployments should keep signup/reset
+  disabled unless email delivery and public URL are configured. Multi-tenant
+  deployments can still delegate wholly to an external issuer with
+  `JAMBU_MCP_ISSUER` while keeping resource-server JWT validation active.
 
 ## Environment variables
 
@@ -538,6 +591,14 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_KEY_PROVIDER_NAME` | Stable provider tag stored with keys/envelopes (default `command`) |
 | `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT` | Command provider per-operation timeout seconds (default 15) |
 | `JAMBU_OAUTH_MASTER_KEY` / `JAMBU_OAUTH_MASTER_KEY_FILE` | 32-byte base64/base64url or 64-char hex master key (or file) enabling local AES-256-GCM encryption |
+| `JAMBU_OAUTH_MASTER_KEY_PREVIOUS` / `JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE` | Optional previous master key for staged rotation decryption (`reencrypt-secrets`) |
+| `JAMBU_OAUTH_EMAIL_TEMPLATES` | JSON template overrides `{kind: {subject, body}}` for `verify`/`reset`/`change_email` |
+| `JAMBU_OAUTH_EMAIL_TEMPLATES_DIR` | Directory of `<kind>_subject.txt`/`<kind>_body.txt` template overrides (overrides JSON) |
+| `JAMBU_OAUTH_EMAIL_CHANGE_TTL` | Email-change confirmation token lifetime seconds (default 3600) |
+| `JAMBU_OAUTH_SIGNUP_RATE_LIMIT` / `JAMBU_OAUTH_SIGNUP_RATE_WINDOW` | Per-IP signup + resend request budget (default 10 per 300 s) |
+| `JAMBU_OAUTH_RESET_RATE_LIMIT` / `JAMBU_OAUTH_RESET_RATE_WINDOW` | Per-IP forgot/reset request budget (default 10 per 300 s) |
+| `JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` / `JAMBU_OAUTH_EMAIL_CHANGE_RATE_WINDOW` | Per-IP change-email budget (default 5 per 300 s) |
+| `JAMBU_OAUTH_TRUST_FORWARDED_FOR` | `1` to trust first `X-Forwarded-For` as client IP (only behind a trusted proxy) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
@@ -693,11 +754,21 @@ the tool names.
   management page JS hooks, session enforcement/federated rejection/tampered
   attestation, challenge expiry/replay, failed-assertion lockout blocking valid
   assertions, unlock, disabled user, credential DELETE and CLI list/remove +
-  status count. `tests/test_mcp_oauth_key_provider.py` (5 tests) covers local
+  status count. `tests/test_mcp_oauth_key_provider.py` (6 tests) covers local
   AES-256-GCM encrypt/decrypt + context/wrong-key/validation failures, local
   RSA key create/sign/verify, master-key at-rest encryption of signing keys/
   TOTP/passkey material + passkey login/token issuance/CLI status, legacy
   plaintext compatibility after enabling a master key, fake `command` KMS
   plugin end-to-end (KMS-held private key, opaque key_ref stored, RS256 token
   issuance/validation, rotation + JWKS grace, encrypted TOTP/passkey),
-  `module:attr` plugin loading and invalid provider configuration errors.
+  `module:attr` plugin loading and invalid provider configuration errors, and
+  master-key rotation/re-encryption tooling (previous-key decrypt, dry-run vs
+  actual rewrite of TOTP/passkey/signing-key envelopes, CLI dry-run, old-key
+  rejection, post-rotation passkey/token functionality, missing-key/non-local
+  errors). `tests/test_mcp_oauth_email_abuse.py` (4 tests) covers per-IP
+  signup/reset/change-email limits + 429/Retry-After + window reset + per-IP
+  isolation + untrusted X-Forwarded-For ignoring, custom email templates via
+  JSON/directory/fallback, resend verification rotation/single-use/generic
+  silence, change-email auth validation/duplicate/unchanged/rate limit/token
+  hashing/single-use confirmation/expiry/delivery cleanup/federated/disabled
+  rejection.

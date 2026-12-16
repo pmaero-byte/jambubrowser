@@ -4,6 +4,55 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — per-IP abuse throttling, email templates/resend/change-email, master-key rotation tooling (2026-12-17)
+
+- **Per-IP signup/reset/change-email throttling (`backend/mcp_oauth_server.py`).**
+  New SQLite `oauth_ip_throttle(scope, ip, attempt_count, window_started_at,
+  blocked_until, updated_at)` enforces per-IP budgets with HTTP 429 +
+  `Retry-After` and a no-store "Too many requests" page; GET forms are not
+  throttled. Scopes: signup POST + resend POST (`JAMBU_OAUTH_SIGNUP_RATE_LIMIT`
+  default 10 per `JAMBU_OAUTH_SIGNUP_RATE_WINDOW` 300 s), forgot/reset POSTs
+  (`JAMBU_OAUTH_RESET_RATE_LIMIT` default 10 per 300 s), change-email POST
+  (`JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` default 5 per 300 s). Client IP is the
+  ASGI peer address; `JAMBU_OAUTH_TRUST_FORWARDED_FOR=1` trusts the first
+  `X-Forwarded-For` behind a trusted proxy only. Window expiry resets counts;
+  blocked requests report retry seconds; throttled requests create no tokens.
+- **Email templates + resend + change-email flows.**
+  - Templated `verify`/`reset`/`change_email` emails with placeholders
+    `{username}`, `{email}`, `{link}`, `{hours}`/`{expires_hours}`,
+    `{minutes}`/`{expires_minutes}`, `{issuer}`, `{app_name}`; overrides via
+    `JAMBU_OAUTH_EMAIL_TEMPLATES` JSON and/or `JAMBU_OAUTH_EMAIL_TEMPLATES_DIR`
+    `<kind>_subject.txt`/`<kind>_body.txt` (directory overrides JSON); invalid
+    override templates log a warning and fall back to defaults.
+  - `GET/POST /oauth/resend`: generic non-enumerating verification resend;
+    matching pending (active or expired) signup gets a fresh hashed token with
+    same password hash (old link invalidated) and a verify email; unknown or
+    verified accounts are silent; delivery failure cleans token; resend links
+    on signup/login/passkeys pages.
+  - Authenticated `GET/POST /oauth/change-email` + `GET
+    /oauth/change-email/verify?token=…`: validates normalized email, rejects
+    unchanged/duplicate (409)/disabled/federated; stores hashed single-use
+    token in `oauth_email_change_tokens` (TTL `JAMBU_OAUTH_EMAIL_CHANGE_TTL`
+    default 3600 s), emails confirmation to the new address, leaves old email
+    active until confirmation, updates `oauth_users.email` on verify, rejects
+    replay/expiry/duplicate races, cleans token on delivery failure; password
+    change/reset/disable/delete clear pending tokens; `/oauth/passkeys` links
+    to the page.
+- **Master-key rotation/re-encryption tooling.** `LocalKeyProvider` supports
+  `JAMBU_OAUTH_MASTER_KEY_PREVIOUS`/`JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE`:
+  decryption tries current then previous key, encryption always uses current;
+  status includes `previous_master_key_configured`. New
+  `reencrypt_oauth_secrets(dry_run=...)` / CLI `python -m
+  backend.mcp_oauth_server reencrypt-secrets [--dry-run]` decrypts and rewrites
+  TOTP secrets, WebAuthn credential keys and local signing-key PEMs with the
+  current master key (legacy plaintext rows encrypted; non-local provider
+  signing keys skipped), clears active-key caches, and fails closed on missing
+  master key, local-provider requirement violations, or decryption errors.
+- **Tests + docs.** New `tests/test_mcp_oauth_email_abuse.py` (4 tests) and
+  master-key rotation test in `tests/test_mcp_oauth_key_provider.py` (now 6
+  tests); full backend suite **3217 passed, 15 skipped, 0 failed**; docs
+  updated in `docs/MCP_REMOTE.md`; workflow runs the new email/abuse tests.
+
 ### Added — pluggable key/secret providers (local AES-GCM + KMS/HSM plugins) + legacy CI repairs (2026-12-17)
 
 - **Key/secret provider abstraction (`backend/core/key_provider.py`,

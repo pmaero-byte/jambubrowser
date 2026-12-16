@@ -52,6 +52,8 @@ def oauth_env(monkeypatch, tmp_path):
         "JAMBU_OAUTH_KEY_PROVIDER", "JAMBU_OAUTH_KEY_PROVIDER_COMMAND",
         "JAMBU_OAUTH_KEY_PROVIDER_NAME", "JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT",
         "JAMBU_OAUTH_MASTER_KEY", "JAMBU_OAUTH_MASTER_KEY_FILE",
+        "JAMBU_OAUTH_MASTER_KEY_PREVIOUS",
+        "JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE",
     ):
         monkeypatch.delenv(key, raising=False)
     db = tmp_path / "key-provider.db"
@@ -518,6 +520,156 @@ class TestLocalKeyProvider:
             origin="http://testserver", rp_id="testserver",
         )
         assert result["user"]["username"] == "alice"
+
+    def test_master_key_rotation_reencrypt_tooling(
+        self, client, oauth_env, monkeypatch,
+    ):
+        from backend.core.key_provider import (
+            KeyProviderError,
+            reset_key_provider_cache,
+        )
+        from backend.mcp_oauth import validate_jwt_access_token
+        from backend.mcp_oauth_server import (
+            _issue_access_token,
+            _totp_code,
+            _unprotect_secret,
+            auth_server_status,
+            begin_passkey_authentication,
+            confirm_totp,
+            create_user,
+            enroll_totp,
+            finish_passkey_authentication,
+            reencrypt_oauth_secrets,
+        )
+
+        old_key = _master_key_b64()
+        new_key = _master_key_b64()
+        monkeypatch.setenv("JAMBU_OAUTH_MASTER_KEY", old_key)
+        reset_key_provider_cache()
+        create_user("alice", "alice-password-1")
+        enroll = enroll_totp("alice")
+        confirm_totp(
+            "alice", _totp_code(enroll["secret"], at=time.time()),
+            at=time.time(),
+        )
+        _stored_pk, auth = _register_and_login_passkey(oauth_env, create=False)
+        token_old, _, _ = _issue_access_token(
+            subject="alice", client_id="local-agent",
+            scopes=["mcp:read"], resource=RESOURCE, issuer=ISSUER,
+        )
+        assert validate_jwt_access_token(
+            token_old, expected_issuer=ISSUER,
+        )["sub"] == "alice"
+        with sqlite3.connect(oauth_env) as conn:
+            snapshot = {
+                "totp": conn.execute(
+                    "SELECT totp_secret FROM oauth_users WHERE username='alice'"
+                ).fetchone()[0],
+                "webauthn": conn.execute(
+                    "SELECT public_key FROM oauth_webauthn_credentials"
+                ).fetchone()[0],
+                "signing": conn.execute(
+                    "SELECT private_pem FROM oauth_signing_keys WHERE active=1"
+                ).fetchone()[0],
+            }
+        for value in snapshot.values():
+            assert value.startswith("kp1:local:")
+        assert (
+            auth_server_status()["key_provider"]["previous_master_key_configured"]
+            is False
+        )
+
+        monkeypatch.setenv("JAMBU_OAUTH_MASTER_KEY", new_key)
+        monkeypatch.setenv("JAMBU_OAUTH_MASTER_KEY_PREVIOUS", old_key)
+        reset_key_provider_cache()
+        status = auth_server_status()["key_provider"]
+        assert status["previous_master_key_configured"] is True
+        assert status["secret_encryption"] is True
+        dry = reencrypt_oauth_secrets(dry_run=True)
+        assert dry == {
+            "totp_secrets": 1, "webauthn_credentials": 1,
+            "signing_keys": 1, "changed": 3, "dry_run": True,
+            "provider": "local",
+        }
+        with sqlite3.connect(oauth_env) as conn:
+            assert conn.execute(
+                "SELECT totp_secret FROM oauth_users WHERE username='alice'"
+            ).fetchone()[0] == snapshot["totp"]
+            assert conn.execute(
+                "SELECT public_key FROM oauth_webauthn_credentials"
+            ).fetchone()[0] == snapshot["webauthn"]
+            assert conn.execute(
+                "SELECT private_pem FROM oauth_signing_keys WHERE active=1"
+            ).fetchone()[0] == snapshot["signing"]
+
+        env = {
+            **os.environ,
+            "JAMBU_OAUTH_DB": str(oauth_env),
+            "JAMBU_OAUTH_MASTER_KEY": new_key,
+            "JAMBU_OAUTH_MASTER_KEY_PREVIOUS": old_key,
+            "JAMBU_OAUTH_KEY_PROVIDER": "local",
+        }
+        cli = subprocess.run(
+            [sys.executable, "-m", "backend.mcp_oauth_server",
+             "reencrypt-secrets", "--dry-run"],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        assert cli.returncode == 0, cli.stderr
+        assert json.loads(cli.stdout)["changed"] == 3
+
+        result = reencrypt_oauth_secrets()
+        assert result["changed"] == 3 and result["dry_run"] is False
+        with sqlite3.connect(oauth_env) as conn:
+            rotated = {
+                "totp": conn.execute(
+                    "SELECT totp_secret FROM oauth_users WHERE username='alice'"
+                ).fetchone()[0],
+                "webauthn": conn.execute(
+                    "SELECT public_key FROM oauth_webauthn_credentials"
+                ).fetchone()[0],
+                "signing": conn.execute(
+                    "SELECT private_pem FROM oauth_signing_keys WHERE active=1"
+                ).fetchone()[0],
+            }
+        for name, value in rotated.items():
+            assert value.startswith("kp1:local:")
+            assert value != snapshot[name]
+
+        monkeypatch.delenv("JAMBU_OAUTH_MASTER_KEY_PREVIOUS")
+        reset_key_provider_cache()
+        assert _unprotect_secret(
+            rotated["totp"], context="totp:alice",
+        ) == enroll["secret"]
+        login = begin_passkey_authentication("alice", rp_id="testserver")
+        finish = finish_passkey_authentication(
+            auth.assertion(login["challenge"], counter=2),
+            origin="http://testserver", rp_id="testserver",
+        )
+        assert finish["user"]["username"] == "alice"
+        token_new, _, _ = _issue_access_token(
+            subject="alice", client_id="local-agent",
+            scopes=["mcp:read"], resource=RESOURCE, issuer=ISSUER,
+        )
+        assert validate_jwt_access_token(
+            token_new, expected_issuer=ISSUER,
+        )["sub"] == "alice"
+
+        monkeypatch.setenv("JAMBU_OAUTH_MASTER_KEY", old_key)
+        reset_key_provider_cache()
+        with pytest.raises(KeyProviderError):
+            _unprotect_secret(rotated["totp"], context="totp:alice")
+
+        monkeypatch.setenv("JAMBU_OAUTH_MASTER_KEY", new_key)
+        monkeypatch.delenv("JAMBU_OAUTH_MASTER_KEY")
+        reset_key_provider_cache()
+        with pytest.raises(KeyProviderError, match="configure current"):
+            reencrypt_oauth_secrets()
+        monkeypatch.setenv("JAMBU_OAUTH_MASTER_KEY", new_key)
+        monkeypatch.setenv("JAMBU_OAUTH_KEY_PROVIDER", "command")
+        monkeypatch.setenv("JAMBU_OAUTH_KEY_PROVIDER_COMMAND", "true")
+        reset_key_provider_cache()
+        with pytest.raises(KeyProviderError, match="requires the local"):
+            reencrypt_oauth_secrets()
 
 
 def pyjwt_rsa_public(jwk: dict):

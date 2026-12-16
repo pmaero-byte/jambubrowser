@@ -255,6 +255,27 @@ _SCHEMA = (
         used INTEGER NOT NULL DEFAULT 0
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_ip_throttle (
+        scope TEXT NOT NULL,
+        ip TEXT NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        window_started_at REAL NOT NULL,
+        blocked_until REAL,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (scope, ip)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_email_change_tokens (
+        token_hash TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        new_email TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0
+    )
+    """,
 )
 
 _MEM_CONN: Optional[sqlite3.Connection] = None
@@ -391,6 +412,8 @@ def reset_oauth_store() -> None:
             conn.execute("DELETE FROM oauth_password_reset_tokens")
             conn.execute("DELETE FROM oauth_webauthn_credentials")
             conn.execute("DELETE FROM oauth_webauthn_challenges")
+            conn.execute("DELETE FROM oauth_ip_throttle")
+            conn.execute("DELETE FROM oauth_email_change_tokens")
         _BOOTSTRAP_CACHE.clear()
         _KEY_CACHE.clear()
         _DB_ACTIVE_CACHE.clear()
@@ -427,6 +450,139 @@ def _unprotect_secret(stored: str, *, context: str) -> str:
             f"{provider.name!r}"
         )
     return str(provider.decrypt_secret(token, context=context))
+
+
+def _reencrypt_stored_secret(
+    stored: str, *, context: str, provider: Any,
+) -> str:
+    if not getattr(provider, "encrypts_secrets", True):
+        raise KeyProviderError("active key provider does not encrypt secrets")
+    name, token = unwrap_secret(stored)
+    if name is None:
+        new_token = provider.encrypt_secret(stored, context=context)
+        if not isinstance(new_token, str) or not new_token:
+            raise KeyProviderError("key provider returned empty ciphertext")
+        return wrap_secret(str(provider.name), new_token)
+    if name != str(provider.name):
+        raise KeyProviderError(
+            f"secret belongs to provider {name!r}, active provider is "
+            f"{provider.name!r}"
+        )
+    reencrypt = getattr(provider, "reencrypt_secret", None)
+    if callable(reencrypt):
+        new_token = reencrypt(token, context=context)
+    else:
+        plaintext = provider.decrypt_secret(token, context=context)
+        new_token = provider.encrypt_secret(plaintext, context=context)
+    if not isinstance(new_token, str) or not new_token:
+        raise KeyProviderError("key provider returned empty ciphertext")
+    return wrap_secret(str(provider.name), str(new_token))
+
+
+def reencrypt_oauth_secrets(*, dry_run: bool = False) -> dict[str, Any]:
+    """Re-encrypt TOTP/passkey/signing-key secrets with the current local key.
+
+    With ``JAMBU_OAUTH_MASTER_KEY_PREVIOUS`` (or previous file) set alongside
+    the new current master key, existing ciphertext is decrypted with the old
+    key and rewritten with the new key. Legacy plaintext rows are encrypted.
+    Signing keys created by non-local providers are left untouched.
+    """
+    provider = get_key_provider()
+    if getattr(provider, "kind", "") != "local":
+        raise KeyProviderError(
+            "master-key re-encryption requires the local key provider"
+        )
+    if not getattr(provider, "encrypts_secrets", True):
+        raise KeyProviderError(
+            "configure current JAMBU_OAUTH_MASTER_KEY before re-encrypting"
+        )
+    counts = {
+        "totp_secrets": 0,
+        "webauthn_credentials": 0,
+        "signing_keys": 0,
+    }
+    with _connect() as conn:
+        totp_rows = conn.execute(
+            "SELECT username, totp_secret FROM oauth_users "
+            "WHERE totp_secret IS NOT NULL"
+        ).fetchall()
+        for row in totp_rows:
+            value = str(row["totp_secret"])
+            context = f"totp:{row['username']}"
+            try:
+                new_value = _reencrypt_stored_secret(
+                    value, context=context, provider=provider,
+                )
+            except KeyProviderError as exc:
+                raise KeyProviderError(
+                    f"could not re-encrypt TOTP secret for {row['username']}: {exc}"
+                ) from exc
+            if new_value != value:
+                counts["totp_secrets"] += 1
+                if not dry_run:
+                    conn.execute(
+                        "UPDATE oauth_users SET totp_secret = ? "
+                        "WHERE username = ?",
+                        (new_value, row["username"]),
+                    )
+        webauthn_rows = conn.execute(
+            "SELECT credential_id, username, public_key "
+            "FROM oauth_webauthn_credentials"
+        ).fetchall()
+        for row in webauthn_rows:
+            value = str(row["public_key"])
+            context = f"webauthn:{row['username']}:{row['credential_id']}"
+            try:
+                new_value = _reencrypt_stored_secret(
+                    value, context=context, provider=provider,
+                )
+            except KeyProviderError as exc:
+                raise KeyProviderError(
+                    "could not re-encrypt WebAuthn credential "
+                    f"{row['credential_id']}: {exc}"
+                ) from exc
+            if new_value != value:
+                counts["webauthn_credentials"] += 1
+                if not dry_run:
+                    conn.execute(
+                        "UPDATE oauth_webauthn_credentials SET public_key = ? "
+                        "WHERE credential_id = ?",
+                        (new_value, row["credential_id"]),
+                    )
+        signing_rows = conn.execute(
+            "SELECT kid, private_pem FROM oauth_signing_keys "
+            "WHERE provider = 'local'"
+        ).fetchall()
+        for row in signing_rows:
+            value = str(row["private_pem"])
+            context = f"oauth-signing-key:{row['kid']}"
+            try:
+                new_value = _reencrypt_stored_secret(
+                    value, context=context, provider=provider,
+                )
+            except KeyProviderError as exc:
+                raise KeyProviderError(
+                    f"could not re-encrypt signing key {row['kid']}: {exc}"
+                ) from exc
+            if new_value != value:
+                counts["signing_keys"] += 1
+                if not dry_run:
+                    conn.execute(
+                        "UPDATE oauth_signing_keys SET private_pem = ? "
+                        "WHERE kid = ?",
+                        (new_value, row["kid"]),
+                    )
+    if not dry_run:
+        _DB_ACTIVE_CACHE.clear()
+        _KEY_CACHE.clear()
+    counts["changed"] = (
+        counts["totp_secrets"]
+        + counts["webauthn_credentials"]
+        + counts["signing_keys"]
+    )
+    counts["dry_run"] = bool(dry_run)
+    counts["provider"] = str(provider.name)
+    return counts
 
 
 def is_token_revoked(jti: str) -> bool:
@@ -1199,7 +1355,7 @@ def set_user_password(username: str, password: str) -> bool:
             for table in (
                 "oauth_mfa_challenges", "oauth_recovery_codes",
                 "oauth_login_throttle", "oauth_password_reset_tokens",
-                "oauth_webauthn_challenges",
+                "oauth_webauthn_challenges", "oauth_email_change_tokens",
             ):
                 conn.execute(
                     f"DELETE FROM {table} WHERE username = ?", (username,),
@@ -1253,6 +1409,7 @@ def disable_user(username: str, disabled: bool = True) -> bool:
             for table in (
                 "oauth_mfa_challenges", "oauth_login_throttle",
                 "oauth_password_reset_tokens", "oauth_webauthn_challenges",
+                "oauth_email_change_tokens",
             ):
                 conn.execute(
                     f"DELETE FROM {table} WHERE username = ?", (username,),
@@ -1266,7 +1423,7 @@ def delete_user(username: str) -> bool:
             "oauth_mfa_challenges", "oauth_recovery_codes",
             "oauth_login_throttle", "oauth_signup_tokens",
             "oauth_password_reset_tokens", "oauth_webauthn_credentials",
-            "oauth_webauthn_challenges",
+            "oauth_webauthn_challenges", "oauth_email_change_tokens",
         ):
             conn.execute(f"DELETE FROM {table} WHERE username = ?", (username,))
         cur = conn.execute("DELETE FROM oauth_users WHERE username = ?", (username,))
@@ -2126,6 +2283,202 @@ def _email_link_base(request: Request) -> str:
     return request_base_url(request.scope).rstrip("/")
 
 
+_DEFAULT_EMAIL_TEMPLATES: dict[str, dict[str, str]] = {
+    "verify": {
+        "subject": "Verify your Jambubrowser account",
+        "body": (
+            "Verify your Jambubrowser account by opening:\n\n"
+            "{link}\n\nThis link expires in {hours} hour(s)."
+        ),
+    },
+    "reset": {
+        "subject": "Reset your Jambubrowser password",
+        "body": (
+            "Reset your Jambubrowser password by opening:\n\n"
+            "{link}\n\nThis link expires in {minutes} minute(s). "
+            "If you did not request this, ignore this email."
+        ),
+    },
+    "change_email": {
+        "subject": "Confirm your new Jambubrowser email",
+        "body": (
+            "Confirm the email change for {username} by opening:\n\n"
+            "{link}\n\nThis link expires in {minutes} minute(s)."
+        ),
+    },
+}
+
+
+def _email_template_overrides(kind: str) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    raw = (os.environ.get("JAMBU_OAUTH_EMAIL_TEMPLATES") or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            log.warning("JAMBU_OAUTH_EMAIL_TEMPLATES is not valid JSON")
+            parsed = None
+        if isinstance(parsed, dict):
+            entry = parsed.get(kind)
+            if isinstance(entry, dict):
+                for field in ("subject", "body"):
+                    if isinstance(entry.get(field), str):
+                        overrides[field] = entry[field]
+    directory = (os.environ.get("JAMBU_OAUTH_EMAIL_TEMPLATES_DIR") or "").strip()
+    if directory:
+        for field in ("subject", "body"):
+            path = os.path.join(directory, f"{kind}_{field}.txt")
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as handle:
+                        overrides[field] = handle.read().rstrip("\n")
+                except OSError as exc:
+                    log.warning("cannot read email template %s: %s", path, exc)
+    return overrides
+
+
+def _render_email_template(
+    kind: str, fields: dict[str, Any],
+) -> tuple[str, str]:
+    defaults = _DEFAULT_EMAIL_TEMPLATES[kind]
+    overrides = _email_template_overrides(kind)
+    values = dict(fields)
+    if "hours" in values:
+        values.setdefault("expires_hours", values["hours"])
+    if "minutes" in values:
+        values.setdefault("expires_minutes", values["minutes"])
+    values.setdefault("app_name", "Jambubrowser")
+    try:
+        subject = overrides.get("subject", defaults["subject"]).format(**values)
+        body = overrides.get("body", defaults["body"]).format(**values)
+        return subject, body
+    except Exception as exc:  # noqa: BLE001 - invalid custom template
+        log.warning(
+            "OAuth email template %s is invalid (%s); using defaults",
+            kind, exc,
+        )
+        return (
+            defaults["subject"].format(**values),
+            defaults["body"].format(**values),
+        )
+
+
+def _render_and_deliver_email(
+    kind: str, to_address: str, fields: dict[str, Any],
+) -> None:
+    subject, body = _render_email_template(kind, fields)
+    _deliver_email(to_address, subject, body)
+
+
+def _base_email_fields(
+    *, username: str, email: str, link: str, minutes: int = 0,
+    hours: int = 0,
+) -> dict[str, Any]:
+    return {
+        "username": username,
+        "email": email,
+        "link": link,
+        "hours": hours,
+        "minutes": minutes,
+        "expires_hours": hours,
+        "expires_minutes": minutes,
+        "issuer": _webauthn_rp_name(),
+        "app_name": "Jambubrowser",
+    }
+
+
+def _client_ip(request: Request) -> str:
+    if _truthy_env("JAMBU_OAUTH_TRUST_FORWARDED_FOR"):
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0]
+        if forwarded.strip():
+            return forwarded.strip()[:64]
+    client = request.client
+    host = getattr(client, "host", None) if client is not None else None
+    return str(host or "unknown")[:64]
+
+
+def _ip_rate_config(scope: str) -> tuple[int, int]:
+    if scope in ("signup", "resend"):
+        return (
+            max(1, _int_env("JAMBU_OAUTH_SIGNUP_RATE_LIMIT", 10)),
+            max(1, _int_env("JAMBU_OAUTH_SIGNUP_RATE_WINDOW", 300)),
+        )
+    if scope == "reset":
+        return (
+            max(1, _int_env("JAMBU_OAUTH_RESET_RATE_LIMIT", 10)),
+            max(1, _int_env("JAMBU_OAUTH_RESET_RATE_WINDOW", 300)),
+        )
+    return (
+        max(1, _int_env("JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT", 5)),
+        max(1, _int_env("JAMBU_OAUTH_EMAIL_CHANGE_RATE_WINDOW", 300)),
+    )
+
+
+def _check_ip_rate_limit(
+    scope: str, ip: str, *, now: Optional[float] = None,
+) -> tuple[bool, int]:
+    """Record an attempt for (scope, ip); return (allowed, retry_after_s)."""
+    now_val = time.time() if now is None else float(now)
+    max_attempts, window = _ip_rate_config(scope)
+    with _connect() as conn:
+        conn.execute(
+            "DELETE FROM oauth_ip_throttle WHERE scope = ? "
+            "AND window_started_at + ? <= ? "
+            "AND (blocked_until IS NULL OR blocked_until <= ?)",
+            (scope, window, now_val, now_val),
+        )
+        row = conn.execute(
+            "SELECT * FROM oauth_ip_throttle WHERE scope = ? AND ip = ?",
+            (scope, ip),
+        ).fetchone()
+        if row is not None and row["blocked_until"] is not None:
+            blocked_until = float(row["blocked_until"])
+            if blocked_until > now_val:
+                return False, max(1, int(math.ceil(blocked_until - now_val)))
+        window_expired = (
+            row is None
+            or now_val - float(row["window_started_at"]) > window
+            or (
+                row["blocked_until"] is not None
+                and float(row["blocked_until"]) <= now_val
+            )
+        )
+        if window_expired:
+            count = 1
+            window_start = now_val
+        else:
+            count = int(row["attempt_count"]) + 1
+            window_start = float(row["window_started_at"])
+        blocked_until = None
+        if count > max_attempts:
+            blocked_until = max(now_val + 1.0, window_start + window)
+            retry_after = max(1, int(math.ceil(blocked_until - now_val)))
+        else:
+            retry_after = 0
+        conn.execute(
+            "INSERT INTO oauth_ip_throttle "
+            "(scope, ip, attempt_count, window_started_at, blocked_until, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(scope, ip) DO UPDATE SET "
+            "attempt_count = excluded.attempt_count, "
+            "window_started_at = excluded.window_started_at, "
+            "blocked_until = excluded.blocked_until, "
+            "updated_at = excluded.updated_at",
+            (scope, ip, count, window_start, blocked_until, now_val),
+        )
+    return blocked_until is None, retry_after
+
+
+def _rate_limited_page(retry_after: int) -> HTMLResponse:
+    response = _account_page(
+        "Too many requests",
+        "<p>Too many requests from this address. Please try again later.</p>",
+        status_code=429,
+    )
+    response.headers["Retry-After"] = str(max(1, int(retry_after)))
+    return response
+
+
 def _deliver_email(to_address: str, subject: str, body: str) -> None:
     """Send an email via the configured console or SMTP backend."""
     backend = _email_backend()
@@ -2362,11 +2715,163 @@ def consume_password_reset(token: str, password: str) -> dict[str, Any]:
         for table in (
             "oauth_mfa_challenges", "oauth_recovery_codes",
             "oauth_login_throttle", "oauth_password_reset_tokens",
-            "oauth_webauthn_challenges",
+            "oauth_webauthn_challenges", "oauth_email_change_tokens",
         ):
             conn.execute(
                 f"DELETE FROM {table} WHERE username = ?", (row["username"],),
             )
+        user = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (row["username"],),
+        ).fetchone()
+    return _public_user(user)
+
+
+def resend_signup_verification(identifier: str) -> Optional[dict[str, Any]]:
+    """Rotate a pending signup token and return its new plaintext token."""
+    raw = str(identifier or "").strip()
+    if not raw:
+        return None
+    now = time.time()
+    with _connect() as conn:
+        if "@" in raw:
+            row = conn.execute(
+                "SELECT * FROM oauth_signup_tokens "
+                "WHERE lower(email) = ? AND used = 0 "
+                "ORDER BY created_at DESC LIMIT 1",
+                (raw.lower(),),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM oauth_signup_tokens "
+                "WHERE username = ? AND used = 0 "
+                "ORDER BY created_at DESC LIMIT 1",
+                (raw,),
+            ).fetchone()
+        if row is None:
+            return None
+        existing = conn.execute(
+            "SELECT username FROM oauth_users WHERE username = ? "
+            "OR lower(email) = ?",
+            (row["username"], str(row["email"]).lower()),
+        ).fetchone()
+        if existing is not None:
+            return None
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "DELETE FROM oauth_signup_tokens WHERE username = ? "
+            "OR lower(email) = ?",
+            (row["username"], str(row["email"]).lower()),
+        )
+        conn.execute(
+            "INSERT INTO oauth_signup_tokens "
+            "(token_hash, username, email, password_hash, created_at, expires_at, used) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0)",
+            (
+                _hash_token(token), row["username"], str(row["email"]),
+                row["password_hash"], now, now + _verify_ttl(),
+            ),
+        )
+    return {
+        "username": str(row["username"]),
+        "email": str(row["email"]),
+        "token": token,
+        "expires_at": now + _verify_ttl(),
+    }
+
+
+def _email_change_ttl() -> int:
+    return _int_env("JAMBU_OAUTH_EMAIL_CHANGE_TTL", 3600)
+
+
+def request_email_change(username: str, new_email: str) -> dict[str, Any]:
+    """Create a single-use token to confirm a new email for a local user."""
+    clean = _normalize_email(new_email)
+    now = time.time()
+    token = secrets.token_urlsafe(32)
+    with _connect() as conn:
+        user = conn.execute(
+            "SELECT * FROM oauth_users WHERE username = ?", (username,),
+        ).fetchone()
+        if user is None:
+            raise ValueError(f"unknown user: {username}")
+        if user["disabled"]:
+            raise ValueError("user is disabled")
+        if user["oidc_subject"]:
+            raise ValueError("federated users manage email at their identity provider")
+        if user["email"] and str(user["email"]).lower() == clean:
+            raise ValueError("email address is unchanged")
+        taken = conn.execute(
+            "SELECT username FROM oauth_users WHERE lower(email) = ? "
+            "AND username != ?",
+            (clean, username),
+        ).fetchone()
+        if taken is not None:
+            raise ValueError("email address is already registered")
+        conn.execute(
+            "DELETE FROM oauth_email_change_tokens WHERE username = ? "
+            "OR expires_at <= ? OR used = 1",
+            (username, now),
+        )
+        conn.execute(
+            "INSERT INTO oauth_email_change_tokens "
+            "(token_hash, username, new_email, created_at, expires_at, used) "
+            "VALUES (?, ?, ?, ?, ?, 0)",
+            (
+                _hash_token(token), username, clean, now,
+                now + _email_change_ttl(),
+            ),
+        )
+        old_email = str(user["email"]) if user["email"] else ""
+    return {
+        "username": username,
+        "old_email": old_email,
+        "email": clean,
+        "token": token,
+        "expires_at": now + _email_change_ttl(),
+    }
+
+
+def confirm_email_change(
+    token: str, *, at: Optional[float] = None,
+) -> dict[str, Any]:
+    """Consume an email-change token and update the user's verified email."""
+    raw = str(token or "").strip()
+    if not raw:
+        raise ValueError("email change link is invalid or expired")
+    now = time.time() if at is None else float(at)
+    token_hash = _hash_token(raw)
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT t.username, t.new_email, u.disabled, u.oidc_subject "
+            "FROM oauth_email_change_tokens t "
+            "JOIN oauth_users u ON u.username = t.username "
+            "WHERE t.token_hash = ? AND t.used = 0 AND t.expires_at > ?",
+            (token_hash, now),
+        ).fetchone()
+        if row is None or row["disabled"] or row["oidc_subject"]:
+            raise ValueError("email change link is invalid or expired")
+        taken = conn.execute(
+            "SELECT username FROM oauth_users WHERE lower(email) = ? "
+            "AND username != ?",
+            (str(row["new_email"]).lower(), row["username"]),
+        ).fetchone()
+        if taken is not None:
+            raise ValueError("email address is already registered")
+        updated = conn.execute(
+            "UPDATE oauth_email_change_tokens SET used = 1 "
+            "WHERE token_hash = ? AND used = 0",
+            (token_hash,),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("email change link is invalid or expired")
+        conn.execute(
+            "UPDATE oauth_users SET email = ? WHERE username = ?",
+            (str(row["new_email"]), row["username"]),
+        )
+        conn.execute(
+            "DELETE FROM oauth_email_change_tokens WHERE username = ?",
+            (row["username"],),
+        )
         user = conn.execute(
             "SELECT * FROM oauth_users WHERE username = ?", (row["username"],),
         ).fetchone()
@@ -3429,6 +3934,9 @@ def _login_page(
     links = []
     if signup_enabled():
         links.append('<a id="signup-link" href="/oauth/signup">Create account</a>')
+        links.append(
+            '<a id="resend-link" href="/oauth/resend">Resend verification</a>'
+        )
     if password_reset_enabled():
         links.append(
             '<a id="forgot-link" href="/oauth/forgot">Forgot password?</a>'
@@ -3752,7 +4260,8 @@ def _signup_page(
  autocomplete="new-password" required>
 <button type="submit">Create account</button>
 </form>
-<p class="subject">Already have an account? Sign in from your MCP client.</p>"""
+<p class="subject">Already have an account? Sign in from your MCP client.
+<a href="/oauth/resend">Resend verification email</a></p>"""
     return _account_page("Create account", body, status_code=status_code)
 
 
@@ -3800,6 +4309,41 @@ def _invalid_reset_page(status_code: int = 400) -> HTMLResponse:
     )
 
 
+def _resend_page(
+    *, error: str = "", identifier: str = "", status_code: int = 200,
+) -> HTMLResponse:
+    err = (
+        f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
+    )
+    body = f"""{err}
+<form method="post" action="/oauth/resend">
+<label for="resend-identifier">Username or email</label>
+<input id="resend-identifier" type="text" name="identifier"
+ value="{html.escape(identifier, quote=True)}" autocomplete="username" required>
+<button type="submit">Resend verification email</button>
+</form>"""
+    return _account_page("Resend verification", body, status_code=status_code)
+
+
+def _change_email_page(
+    user: dict[str, Any], *, new_email: str = "", error: str = "",
+    status_code: int = 200,
+) -> HTMLResponse:
+    err = (
+        f'<p class="error" role="alert">{html.escape(error)}</p>' if error else ""
+    )
+    current = str(user.get("email") or "not set")
+    body = f"""{err}
+<p class="subject">Current email: <strong>{html.escape(current)}</strong></p>
+<form method="post" action="/oauth/change-email">
+<label for="change-email-new">New email</label>
+<input id="change-email-new" type="email" name="new_email"
+ value="{html.escape(new_email, quote=True)}" autocomplete="email" required>
+<button type="submit">Send confirmation link</button>
+</form>"""
+    return _account_page("Change email", body, status_code=status_code)
+
+
 async def signup(request: Request) -> Response:
     """Local self-signup (GET form, POST creates pending verified-email account)."""
     if not signup_enabled():
@@ -3808,6 +4352,11 @@ async def signup(request: Request) -> Response:
         )
     if request.method == "GET":
         return _signup_page()
+    allowed, retry_after = _check_ip_rate_limit(
+        "signup", _client_ip(request),
+    )
+    if not allowed:
+        return _rate_limited_page(retry_after)
     try:
         params = await _request_params(request)
     except OAuthServerError as exc:
@@ -3853,14 +4402,13 @@ async def signup(request: Request) -> Response:
         + "/oauth/verify?token=" + quote(pending["token"], safe="")
     )
     hours = max(1, _verify_ttl() // 3600)
-    body = (
-        "Verify your Jambubrowser account by opening:\n\n"
-        f"{link}\n\nThis link expires in {hours} hour(s)."
+    fields = _base_email_fields(
+        username=pending["username"], email=pending["email"], link=link,
+        hours=hours, minutes=max(1, _verify_ttl() // 60),
     )
     try:
         await asyncio.to_thread(
-            _deliver_email, pending["email"],
-            "Verify your Jambubrowser account", body,
+            _render_and_deliver_email, "verify", pending["email"], fields,
         )
     except RuntimeError as exc:
         with _connect() as conn:
@@ -3878,7 +4426,9 @@ async def signup(request: Request) -> Response:
         "Check your email",
         "<p>We sent a verification link to "
         f"<strong>{html.escape(pending['email'])}</strong>. "
-        f"It expires in {hours} hour(s).</p>",
+        f"It expires in {hours} hour(s).</p>"
+        '<p class="subject"><a href="/oauth/resend">Resend verification '
+        "email</a></p>",
     )
 
 
@@ -3909,6 +4459,9 @@ async def forgot_password(request: Request) -> Response:
         )
     if request.method == "GET":
         return _forgot_page()
+    allowed, retry_after = _check_ip_rate_limit("reset", _client_ip(request))
+    if not allowed:
+        return _rate_limited_page(retry_after)
     try:
         params = await _request_params(request)
     except OAuthServerError as exc:
@@ -3932,15 +4485,13 @@ async def forgot_password(request: Request) -> Response:
         _email_link_base(request)
         + "/oauth/reset?token=" + quote(reset["token"], safe="")
     )
-    body = (
-        "Reset your Jambubrowser password by opening:\n\n"
-        f"{link}\n\nThis link expires in {minutes} minute(s). "
-        "If you did not request this, ignore this email."
+    fields = _base_email_fields(
+        username=reset["username"], email=reset["email"], link=link,
+        minutes=minutes, hours=max(1, _reset_ttl() // 3600),
     )
     try:
         await asyncio.to_thread(
-            _deliver_email, reset["email"],
-            "Reset your Jambubrowser password", body,
+            _render_and_deliver_email, "reset", reset["email"], fields,
         )
     except RuntimeError as exc:
         with _connect() as conn:
@@ -3969,6 +4520,9 @@ async def reset_password(request: Request) -> Response:
         if validate_password_reset_token(token) is None:
             return _invalid_reset_page()
         return _reset_page(token)
+    allowed, retry_after = _check_ip_rate_limit("reset", _client_ip(request))
+    if not allowed:
+        return _rate_limited_page(retry_after)
     try:
         params = await _request_params(request)
     except OAuthServerError as exc:
@@ -3995,6 +4549,151 @@ async def reset_password(request: Request) -> Response:
         "Password updated",
         "<p>Your password has been updated and existing sessions were signed "
         "out. You can now sign in with your new password.</p>",
+    )
+
+
+async def resend_verification(request: Request) -> Response:
+    """Resend a signup verification email (generic, per-IP throttled)."""
+    if not signup_enabled():
+        return _account_page(
+            "Signup disabled", "<p>Self-signup is disabled.</p>", status_code=404,
+        )
+    if request.method == "GET":
+        return _resend_page()
+    allowed, retry_after = _check_ip_rate_limit(
+        "resend", _client_ip(request),
+    )
+    if not allowed:
+        return _rate_limited_page(retry_after)
+    if _email_backend() == "unconfigured":
+        return _account_page(
+            "Email unavailable", "<p>Email delivery is not configured.</p>",
+            status_code=503,
+        )
+    try:
+        params = await _request_params(request)
+    except OAuthServerError as exc:
+        return _resend_page(error=exc.description, status_code=400)
+    identifier = params.get("identifier", "").strip()
+    generic = _account_page(
+        "Check your email",
+        "<p>If a pending signup matches that username or email, a new "
+        "verification link has been sent.</p>",
+    )
+    pending = resend_signup_verification(identifier)
+    if pending is None:
+        return generic
+    link = (
+        _email_link_base(request)
+        + "/oauth/verify?token=" + quote(pending["token"], safe="")
+    )
+    hours = max(1, _verify_ttl() // 3600)
+    fields = _base_email_fields(
+        username=pending["username"], email=pending["email"], link=link,
+        hours=hours, minutes=max(1, _verify_ttl() // 60),
+    )
+    try:
+        await asyncio.to_thread(
+            _render_and_deliver_email, "verify", pending["email"], fields,
+        )
+    except RuntimeError as exc:
+        with _connect() as conn:
+            conn.execute(
+                "DELETE FROM oauth_signup_tokens WHERE token_hash = ?",
+                (_hash_token(pending["token"]),),
+            )
+        log.warning("Verification resend delivery failed: %s", exc)
+        return _account_page(
+            "Email unavailable",
+            "<p>Email delivery failed; please try again later.</p>",
+            status_code=503,
+        )
+    return generic
+
+
+async def change_email(request: Request) -> Response:
+    """Authenticated email-change request; confirmation is emailed to new address."""
+    user = _session_user(request)
+    if user is None:
+        return _account_page(
+            "Sign in required",
+            "<p>Sign in first to change your account email.</p>",
+            status_code=401,
+        )
+    if request.method == "GET":
+        return _change_email_page(user)
+    allowed, retry_after = _check_ip_rate_limit(
+        "change_email", _client_ip(request),
+    )
+    if not allowed:
+        return _rate_limited_page(retry_after)
+    if _email_backend() == "unconfigured":
+        return _account_page(
+            "Email unavailable", "<p>Email delivery is not configured.</p>",
+            status_code=503,
+        )
+    try:
+        params = await _request_params(request)
+    except OAuthServerError as exc:
+        return _change_email_page(user, error=exc.description, status_code=400)
+    new_email = params.get("new_email", "").strip()
+    username = str(user["username"])
+    try:
+        pending = request_email_change(username, new_email)
+    except ValueError as exc:
+        message = str(exc)
+        status_code = 409 if "already registered" in message else 400
+        return _change_email_page(
+            user, new_email=new_email, error=message, status_code=status_code,
+        )
+    minutes = max(1, _email_change_ttl() // 60)
+    link = (
+        _email_link_base(request)
+        + "/oauth/change-email/verify?token=" + quote(pending["token"], safe="")
+    )
+    fields = _base_email_fields(
+        username=username, email=pending["email"], link=link, minutes=minutes,
+        hours=max(1, _email_change_ttl() // 3600),
+    )
+    try:
+        await asyncio.to_thread(
+            _render_and_deliver_email, "change_email", pending["email"], fields,
+        )
+    except RuntimeError as exc:
+        with _connect() as conn:
+            conn.execute(
+                "DELETE FROM oauth_email_change_tokens WHERE token_hash = ?",
+                (_hash_token(pending["token"]),),
+            )
+        log.warning("Change-email delivery failed: %s", exc)
+        return _account_page(
+            "Email unavailable",
+            "<p>Email delivery failed; please try again later.</p>",
+            status_code=503,
+        )
+    return _account_page(
+        "Check your new email",
+        "<p>We sent a confirmation link to "
+        f"<strong>{html.escape(pending['email'])}</strong>. Your email changes "
+        "only after you open the link.</p>",
+    )
+
+
+async def verify_change_email(request: Request) -> Response:
+    """Consume an email-change confirmation token and update the account email."""
+    token = request.query_params.get("token", "").strip()
+    try:
+        user = confirm_email_change(token)
+    except ValueError as exc:
+        return _account_page(
+            "Email change failed",
+            f'<p class="error" role="alert">{html.escape(str(exc))}</p>',
+            status_code=400,
+        )
+    return _account_page(
+        "Email updated",
+        f"<p>Email updated to <strong>{html.escape(str(user.get('email') or ''))}"
+        "</strong>.</p>",
     )
 
 
@@ -4125,7 +4824,8 @@ password (user verification is required).</p>
 <input id="passkey-name" type="text" name="name" value="My passkey" maxlength="64">
 <button type="submit">Add a passkey</button>
 </form>
-<p class="subject"><a href="/oauth/forgot">Reset password</a></p>
+<p class="subject"><a href="/oauth/forgot">Reset password</a> ·
+<a href="/oauth/change-email">Change email</a></p>
 """
         + """<script>
 function b64urlToBytes(value) {
@@ -4805,6 +5505,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("status", help="print key/user/client status JSON")
     rot = sub.add_parser("rotate-key", help="rotate the RS256 signing key")
     rot.add_argument("--grace-seconds", type=float, default=None)
+    reenc = sub.add_parser(
+        "reencrypt-secrets",
+        help="re-encrypt stored secrets with current local master key",
+    )
+    reenc.add_argument("--dry-run", action="store_true")
 
     user_p = sub.add_parser("user", help="manage local OAuth users")
     user_sub = user_p.add_subparsers(dest="user_cmd")
@@ -4876,6 +5581,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             result = rotate_signing_key(grace_seconds=args.grace_seconds)
         except OAuthServerError as exc:
             print(f"rotate-key failed: {exc.description}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    if args.cmd == "reencrypt-secrets":
+        try:
+            result = reencrypt_oauth_secrets(dry_run=args.dry_run)
+        except KeyProviderError as exc:
+            print(f"reencrypt-secrets failed: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0

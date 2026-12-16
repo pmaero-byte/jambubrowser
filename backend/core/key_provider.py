@@ -113,6 +113,11 @@ class KeyProvider(ABC):
     def decrypt_secret(self, ciphertext: str, *, context: str) -> str:
         """Decrypt opaque *ciphertext* bound to *context*."""
 
+    def reencrypt_secret(self, ciphertext: str, *, context: str) -> str:
+        """Decrypt with current/previous key material and re-encrypt with current."""
+        plaintext = self.decrypt_secret(ciphertext, context=context)
+        return self.encrypt_secret(plaintext, context=context)
+
     def status(self) -> dict[str, Any]:
         """Return non-secret status details for /oauth status/CLI."""
         return {
@@ -129,7 +134,7 @@ class LocalKeyProvider(KeyProvider):
     kind = "local"
 
     @staticmethod
-    def _decode_master_key(raw: str) -> bytes:
+    def _decode_master_key(raw: str, *, label: str = "master key") -> bytes:
         text = raw.strip()
         try:
             if len(text) == 64 and all(c in "0123456789abcdefABCDEF" for c in text):
@@ -138,10 +143,10 @@ class LocalKeyProvider(KeyProvider):
                 key = _b64url_decode(text)
         except KeyProviderError as exc:
             raise KeyProviderError(
-                "master key must be 32-byte base64/base64url or 64-char hex"
+                f"{label} must be 32-byte base64/base64url or 64-char hex"
             ) from exc
         if len(key) != 32:
-            raise KeyProviderError("master key must decode to exactly 32 bytes")
+            raise KeyProviderError(f"{label} must decode to exactly 32 bytes")
         return key
 
     def _master_key(self) -> Optional[bytes]:
@@ -157,6 +162,24 @@ class LocalKeyProvider(KeyProvider):
         except OSError as exc:
             raise KeyProviderError(f"cannot read master key file: {exc}") from exc
         return self._decode_master_key(content)
+
+    def _previous_master_key(self) -> Optional[bytes]:
+        raw = (os.environ.get("JAMBU_OAUTH_MASTER_KEY_PREVIOUS") or "").strip()
+        if raw:
+            return self._decode_master_key(raw, label="previous master key")
+        path = (
+            os.environ.get("JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE") or ""
+        ).strip()
+        if not path:
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                content = handle.read().strip()
+        except OSError as exc:
+            raise KeyProviderError(
+                f"cannot read previous master key file: {exc}"
+            ) from exc
+        return self._decode_master_key(content, label="previous master key")
 
     @property
     def encrypts_secrets(self) -> bool:
@@ -174,22 +197,35 @@ class LocalKeyProvider(KeyProvider):
         return _b64url_encode(nonce + ciphertext)
 
     def decrypt_secret(self, ciphertext: str, *, context: str) -> str:
-        """Decrypt AES-256-GCM ciphertext bound to the context."""
-        key = self._master_key()
-        if key is None:
+        """Decrypt AES-256-GCM ciphertext bound to the context.
+
+        Tries the current master key first and, if configured, the previous
+        master key (for staged master-key rotation). New encryptions always use
+        the current key.
+        """
+        current = self._master_key()
+        if current is None:
             raise KeyProviderError("local master key is not configured")
         try:
             raw = _b64url_decode(ciphertext)
             if len(raw) < 12 + 16:
                 raise ValueError("ciphertext too short")
-            plain = AESGCM(key).decrypt(
-                raw[:12], raw[12:], context.encode("utf-8"),
-            )
-            return plain.decode("utf-8")
-        except KeyProviderError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - decrypt/UTF8 failure
+        except Exception as exc:  # noqa: BLE001 - malformed token
             raise KeyProviderError("secret decryption failed") from exc
+        keys: list[tuple[str, bytes]] = [("current", current)]
+        previous = self._previous_master_key()
+        if previous is not None:
+            keys.append(("previous", previous))
+        last_exc: Exception | None = None
+        for _label, key in keys:
+            try:
+                plain = AESGCM(key).decrypt(
+                    raw[:12], raw[12:], context.encode("utf-8"),
+                )
+                return plain.decode("utf-8")
+            except Exception as exc:  # noqa: BLE001 - try next key
+                last_exc = exc
+        raise KeyProviderError("secret decryption failed") from last_exc
 
     def create_rsa_signing_key(self) -> tuple[str, str, dict[str, Any]]:
         """Generate an RSA key, returning kid, stored key ref and public JWK."""
@@ -242,6 +278,10 @@ class LocalKeyProvider(KeyProvider):
             "kind": self.kind,
             "secret_encryption": enabled,
             "master_key_configured": enabled,
+            "previous_master_key_configured": bool(
+                (os.environ.get("JAMBU_OAUTH_MASTER_KEY_PREVIOUS") or "").strip()
+                or (os.environ.get("JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE") or "").strip()
+            ),
         }
 
 

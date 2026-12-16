@@ -50,6 +50,7 @@ from backend.mcp_oauth import (
     supported_scopes,
 )
 from backend.mcp_oauth_server import authorize as oauth_authorize
+from backend.mcp_oauth_server import change_email as oauth_change_email
 from backend.mcp_oauth_server import forgot_password as oauth_forgot_password
 from backend.mcp_oauth_server import jwks as oauth_jwks
 from backend.mcp_oauth_server import logout as oauth_logout
@@ -57,10 +58,12 @@ from backend.mcp_oauth_server import oidc_callback as oauth_oidc_callback
 from backend.mcp_oauth_server import oidc_start as oauth_oidc_start
 from backend.mcp_oauth_server import passkey_page as oauth_passkey_page
 from backend.mcp_oauth_server import passkeys_page as oauth_passkeys_page
+from backend.mcp_oauth_server import resend_verification as oauth_resend_verification
 from backend.mcp_oauth_server import reset_password as oauth_reset_password
 from backend.mcp_oauth_server import revoke as oauth_revoke
 from backend.mcp_oauth_server import signup as oauth_signup
 from backend.mcp_oauth_server import token as oauth_token
+from backend.mcp_oauth_server import verify_change_email as oauth_verify_change_email
 from backend.mcp_oauth_server import verify_email as oauth_verify_email
 from backend.mcp_oauth_server import webauthn_credential_delete as oauth_webauthn_credential_delete
 from backend.mcp_oauth_server import webauthn_credentials as oauth_webauthn_credentials
@@ -400,9 +403,12 @@ def build_app() -> Starlette:
             Route("/.well-known/openid-configuration", oauth_authorization_server),
             Route("/oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
             Route("/oauth/signup", oauth_signup, methods=["GET", "POST"]),
+            Route("/oauth/resend", oauth_resend_verification, methods=["GET", "POST"]),
             Route("/oauth/verify", oauth_verify_email, methods=["GET"]),
             Route("/oauth/forgot", oauth_forgot_password, methods=["GET", "POST"]),
             Route("/oauth/reset", oauth_reset_password, methods=["GET", "POST"]),
+            Route("/oauth/change-email", oauth_change_email, methods=["GET", "POST"]),
+            Route("/oauth/change-email/verify", oauth_verify_change_email, methods=["GET"]),
             Route("/oauth/passkey", oauth_passkey_page, methods=["GET"]),
             Route("/oauth/passkeys", oauth_passkeys_page, methods=["GET"]),
             Route("/oauth/webauthn/register/begin", oauth_webauthn_register_begin, methods=["POST"]),
@@ -467,6 +473,14 @@ def card_routes():
     async def _oauth_signup_post(request: Request):
         return await oauth_signup(request)
 
+    @router.get("/oauth/resend")
+    async def _oauth_resend_get(request: Request):
+        return await oauth_resend_verification(request)
+
+    @router.post("/oauth/resend")
+    async def _oauth_resend_post(request: Request):
+        return await oauth_resend_verification(request)
+
     @router.get("/oauth/verify")
     async def _oauth_verify(request: Request):
         return await oauth_verify_email(request)
@@ -486,6 +500,18 @@ def card_routes():
     @router.post("/oauth/reset")
     async def _oauth_reset_post(request: Request):
         return await oauth_reset_password(request)
+
+    @router.get("/oauth/change-email")
+    async def _oauth_change_email_get(request: Request):
+        return await oauth_change_email(request)
+
+    @router.post("/oauth/change-email")
+    async def _oauth_change_email_post(request: Request):
+        return await oauth_change_email(request)
+
+    @router.get("/oauth/change-email/verify")
+    async def _oauth_change_email_verify(request: Request):
+        return await oauth_verify_change_email(request)
 
     @router.get("/oauth/passkey")
     async def _oauth_passkey_page(request: Request):
