@@ -37,7 +37,10 @@ All notable changes to Jambubrowser.
   user removes credentials/challenges.
 - **Tests + docs.** New `tests/test_mcp_oauth_webauthn.py` (6 tests); full
   backend suite **3206 passed, 15 skipped, 0 failed**; docs updated in
-  `docs/MCP_REMOTE.md`; workflow includes WebAuthn tests.
+  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §27. Remote GitHub
+  Actions `kernel-isolation-linux` job (PR #4 run 49877706660, job 153704641076,
+  ubuntu-22.04, commit 1173fac) passed: egress **9 passed, 1 skipped** and
+  OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn **36 passed**.
 
 ### Added — local self-signup with email verification + password reset (2026-12-17)
 

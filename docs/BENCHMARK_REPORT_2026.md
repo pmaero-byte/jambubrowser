@@ -1276,14 +1276,15 @@ remains blocked by provider HTTP 402 insufficient balance.
   **29 passed**; Linux netns egress run: **9 passed, 1 skipped** as root and as
   non-root. Ruff clean on all changed/new files.
 
-**Remaining limits (partly addressed in §25/§26).** Local built-in accounts
-still lack WebAuthn/passkeys and HSM/KMS-backed secret storage (TOTP MFA added
-in §24, recovery codes/lockout in §25, self-signup/password reset in §26, the
-latter using SQLite/email tokens); ID token `email_verified` is not enforced
-beyond optional domain allowlist; provider tokens are not introspected/revoked
-upstream; federated accounts rely on the IdP's `(iss, sub)` stability. SQLite
-stores signing private keys on disk (no HSM/KMS). The Linux netns live tests
-were executed live on a local Linux VM in §24 and remotely in §25. Real-model
+**Remaining limits (partly addressed in §25/§26/§27).** Local built-in accounts
+lacked WebAuthn/passkeys and HSM/KMS-backed secret storage (TOTP MFA added in
+§24, recovery codes/lockout in §25, self-signup/password reset in §26,
+WebAuthn/passkeys in §27; HSM/KMS remains unimplemented); the latter use
+SQLite/email tokens. ID token `email_verified` is not enforced beyond optional
+domain allowlist; provider tokens are not introspected/revoked upstream;
+federated accounts rely on the IdP's `(iss, sub)` stability. SQLite stores
+signing private keys on disk (no HSM/KMS). The Linux netns live tests were
+executed live on a local Linux VM in §24 and remotely in §25+. Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance.
 
@@ -1358,8 +1359,8 @@ balance.
   excepts (longest function `authorize`, 130 lines).
 
 **Remaining limits.** Self-signup with email verification and password reset
-are added in §26; WebAuthn/passkeys and HSM/KMS-backed secret storage remain
-unimplemented; TOTP secrets and signing keys remain in local SQLite.
+are added in §26, WebAuthn/passkeys in §27; HSM/KMS-backed secret storage
+remains unimplemented; TOTP secrets and signing keys remain in local SQLite.
 Recovery-code storage uses salted SHA-256 (acceptable for 80-bit random codes;
 no plaintext redisplay — regenerate if lost). Account lockout is keyed only per
 account, so an attacker who knows a username can intentionally lock it for the
@@ -1449,13 +1450,118 @@ remains blocked by provider HTTP 402 insufficient balance.
   Frontend job passed; legacy backend-matrix/lint jobs remain red (pre-existing
   repo/CI drift). Draft PR closed after recording evidence.
 
-**Remaining limits.** Still no WebAuthn/passkeys, email template customization,
-change-email flow, dedicated resend endpoint (resubmit signup rotates token),
-CAPTCHA or per-IP rate limiting for signup/forgot (login lockout remains
-per-account); email delivery depends on local `console` logging (tokens in
-logs — dev only) or a configured SMTP relay; verification/reset tokens rely on
-SHA-256 hashing of 256-bit random tokens (fine without PBKDF2 stretching).
-TOTP secrets/signing keys and emails remain in local SQLite without HSM/KMS.
-The GitHub Actions `kernel-isolation-linux` job is green remotely at `8255d08`;
+**Remaining limits.** WebAuthn/passkeys are added in §27; still no HSM/KMS
+secret storage, email template customization, change-email flow, dedicated
+resend endpoint (resubmit signup rotates token), CAPTCHA or per-IP rate
+limiting for signup/forgot (login lockout remains per-account); email delivery
+depends on local `console` logging (tokens in logs — dev only) or a configured
+SMTP relay; verification/reset tokens rely on SHA-256 hashing of 256-bit random
+tokens (fine without PBKDF2 stretching). TOTP secrets/signing keys and emails
+remain in local SQLite without HSM/KMS. The GitHub Actions
+`kernel-isolation-linux` job is green remotely at `8255d08` and later commits;
 other legacy CI jobs remain red. Real-model `browser_task` pass@1 remains
+blocked by provider HTTP 402 insufficient balance.
+
+---
+
+## 27. WebAuthn/passkeys for built-in OAuth accounts (17 December 2026)
+
+**What was added (`backend/mcp_webauthn.py`, `backend/mcp_oauth_server.py`,
+`backend/mcp_http.py`).**
+
+- **Self-contained WebAuthn verification (no new runtime dependency).**
+  Pure-Python CBOR decoder (definite lengths, maps/arrays/bytes/text/ints/
+  simple/float values, duplicate-key and trailing-byte rejection), COSE public
+  key conversion for EC2 (ES256/ES384/ES512), RSA (RS256/RS384/RS512) and OKP
+  EdDSA, and authData parsing (rpIdHash, UP/UV/BE/BS/AT/ED flags, sign counter,
+  AAGUID, credentialId, COSE key, extensions). Registration validates
+  `webauthn.create` clientData (type/challenge/origin/crossOrigin), rpIdHash,
+  credentialId equality, UP/UV flags, COSE key; `none` attestation requires
+  empty attStmt, `packed` verifies self or x5c leaf signatures over
+  authData||clientDataHash, other formats are accepted after authData/
+  credential integrity validation without attestation trust (attestation
+  conveyance effectively `none`). Assertions validate `webauthn.get`
+  clientData, rpIdHash, UP/UV, AT-not-set, signature over authenticatorData||
+  SHA-256(clientDataJSON), and sign counters (both-zero counters allowed;
+  regression rejected). Strict unpadded base64url validation and bounded CBOR
+  nesting protect parsing.
+- **Passkey storage + challenges.** New `oauth_webauthn_credentials`
+  (credential id PK, username index, base64url CBOR public key, algorithm,
+  sign counter, AAGUID, transports, name, created/last-used timestamps,
+  backup flags) and `oauth_webauthn_challenges` (hashed single-use challenge
+  keyed by challenge hash, username, `register`/`authenticate` purpose, bound
+  canonical OAuth params JSON, TTL `JAMBU_OAUTH_WEBAUTHN_CHALLENGE_TTL` default
+  300 s). Registration challenges are tied to the authenticated session
+  username; challenges are consumed even when verification fails; expired/used
+  challenges return clean 400/401 errors. Pending WebAuthn challenges are
+  cleared on password change/reset/disable/delete; deleting a user removes
+  credentials too.
+- **Registration/login/API/UI.** Registration requires a signed-in local
+  (non-federated) session: `POST /oauth/webauthn/register/begin` returns
+  creation options (ES256/ES384/ES512/RS256/RS384/RS512/EdDSA,
+  excludeCredentials, UV required by default) and `finish` stores the verified
+  credential (duplicate credential id → 409 `credential_exists`). Passkey login
+  is username-first: `login/begin` returns assertion options and an
+  `allowCredentials` list — unknown/disabled users get a random challenge with
+  an empty list and no stored challenge (no enumeration at begin); `login/
+  finish` verifies the assertion, rejects locked accounts before verification,
+  records failed lookups/signatures into the existing per-account login
+  throttle/lockout (locked error surfaced when threshold reached), updates
+  credential sign counter/last_used, user `last_login`, clears throttle, sets
+  the signed HttpOnly session cookie and returns a redirect to
+  `/oauth/authorize?...` carrying the stored OAuth params (consent/PKCE token
+  issuance proceeds normally). Passkeys satisfy login fully (password/TOTP
+  remain available); UV required by default (`JAMBU_OAUTH_WEBAUTHN_REQUIRE_UV=0`
+  permits UV-less authenticators). RP ID/origin/name default from the
+  request/link origin or `JAMBU_OAUTH_WEBAUTHN_RP_ID`/`..._ORIGIN`/`..._RP_NAME`.
+  Added browser pages `/oauth/passkey` (login JS using
+  `navigator.credentials.get`) and authenticated `/oauth/passkeys`
+  (enrollment/list JS using `navigator.credentials.create`); login form shows a
+  passkey link preserving OAuth params once a credential exists. JSON APIs for
+  registration begin/finish, credential list/`DELETE
+  /oauth/webauthn/credentials/{id}`, and login begin/finish; CLI
+  `user passkey list|remove --username ...`; status reports
+  `passkey_credentials`.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_webauthn.py` — **6 passed** with a software ES256
+  authenticator and CBOR/COSE encoder: unit verification of none/packed/other
+  attestation, bad packed signature, challenge/origin/rpId/UP/UV tampering,
+  credential-id mismatch, assertion signature/counter/UV checks, zero-counter
+  allowance, base64url/CBOR malformed rejection; in-process registration
+  begin/finish + hashed challenge storage + credential metadata/list +
+  duplicate 409; passkey login → JSON redirect + session cookie → consent →
+  PKCE token exchange → JWT `sub` → MCP `tools/list`; login page link/passkey
+  JS page/management page hooks; second login counter increment; unauth
+  registration/session enforcement; federated rejection; tampered attestation;
+  challenge expiry/replay; wrong-origin/wrong-key assertion failure counting to
+  per-account lockout; locked valid assertion rejected; unlock; disabled user;
+  credential DELETE; CLI list/remove and status count.
+- Targeted OAuth/MCP tests: **86 passed** across 8 suites.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3206 passed, 15 skipped, 0 failed** (94.98 s).
+- Ruff clean; `backend/mcp_webauthn.py` / `backend/mcp_oauth_server.py` /
+  `backend/mcp_http.py` show 0 long functions / duplicate definitions / silent
+  excepts (longest `authorize`, 130 lines).
+- **Remote CI evidence:** draft PR #4 run
+  [49877706660](https://github.com/pmaero-byte/jambubrowser/actions/runs/49877706660)
+  (commit `1173fac`, job `153704641076`, `ubuntu-22.04`) passed **success**:
+  egress **9 passed, 1 skipped** (both live Linux netns tests passed) and
+  OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn **36 passed** in 19.22 s.
+  Frontend job passed; legacy backend-matrix/lint jobs remain red (pre-existing
+  repo drift). Draft PR closed after recording evidence.
+
+**Remaining limits.** Passkey login uses username-first flow (not discoverable
+credential-only conditional UI / empty-allowCredentials autofill); attestation
+trust chains are not evaluated for formats beyond `none`/`packed` (passkey
+possession/UV is still verified on every assertion); no credential rename or
+backup/account recovery for lost passkeys beyond password/TOTP/recovery codes;
+credential public keys and metadata remain in local SQLite without HSM/KMS.
+Malformed credential envelopes fail before challenge lookup and do not count as
+account failures (only valid-shaped assertions with wrong credential id or
+signature do). Sign-counter regression/hardware-clone detection follows WebAuthn
+zero-counter allowances (authenticators that always report zero are accepted).
+No HSM/KMS, email template/change-email/resend/CAPTCHA/per-IP throttling yet.
+Other legacy CI jobs remain red; real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance.
