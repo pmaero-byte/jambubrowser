@@ -106,7 +106,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install fastapi uvicorn[standard] pydantic httpx requests psutil pycryptodome pytest pytest-asyncio sqlite-vec cryptography PyJWT python-dotenv python-multipart httpx-socks "mcp<2"
+          pip install fastapi uvicorn[standard] pydantic httpx requests psutil pycryptodome pytest pytest-asyncio sqlite-vec cryptography PyJWT python-dotenv python-multipart httpx-socks "mcp<2" markdownify
 
       - name: Run integration tests
         env:

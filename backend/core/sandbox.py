@@ -10,14 +10,12 @@ Supports:
 """
 
 import asyncio
-import subprocess
-import tempfile
-import os
-import time
-import shutil
 import hashlib
-from typing import Optional
 import logging
+import os
+import shutil
+import tempfile
+import time
 
 log = logging.getLogger("jambu.sandbox")
 
@@ -255,11 +253,15 @@ class DockerSandbox:
 
         # Write code to temp file
         tmpdir = tempfile.mkdtemp(prefix="jambu_docker_")
+        # The container runs as uid/gid 1000; mkdtemp defaults to 0700 and
+        # would make the bind-mounted /code directory unreadable there.
+        os.chmod(tmpdir, 0o755)
         code_file = os.path.join(tmpdir, "code.py")
 
         try:
             with open(code_file, "w") as f:
                 f.write(code)
+            os.chmod(code_file, 0o644)
 
             start_time = time.time()
 
