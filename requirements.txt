@@ -2,7 +2,7 @@
 # Jambubrowser — Python dependencies
 # ─────────────────────────────────────────────────────────────
 # Install with:  pip install -r requirements.txt
-# Python 3.9+ required.
+# Python 3.10+ required.
 # Canonical source: pyproject.toml ([project].dependencies) — this file
 # mirrors it exactly for runtime deps only. Keep both in sync; dev tools
 # (pytest/ruff/mypy/...) live in pyproject [project.optional-dependencies].dev.

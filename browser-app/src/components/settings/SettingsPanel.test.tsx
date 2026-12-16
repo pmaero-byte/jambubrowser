@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 
 // Mock localFetch
 const mockLocalFetch = vi.hoisted(() => vi.fn());
@@ -130,6 +130,8 @@ describe("SettingsPanel", () => {
     const { SettingsPanel } = await import("./SettingsPanel");
     render(<SettingsPanel />);
     const editor = await screen.findByTestId("moa-presets-editor");
-    expect(editor.getAttribute("data-providers")).toBe("ollama,anthropic");
+    await waitFor(() =>
+      expect(editor.getAttribute("data-providers")).toBe("ollama,anthropic")
+    );
   });
 });

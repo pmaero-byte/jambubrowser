@@ -27,7 +27,6 @@ import sys
 from pathlib import Path
 from typing import Any, get_type_hints
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUT = REPO_ROOT / "docs" / "MCP_TOOLS.md"
 
@@ -92,8 +91,17 @@ def _format_signature(func) -> str:
     for pname, param in sig.parameters.items():
         if pname == "self":
             continue
-        ann = hints.get(pname, param.annotation)
-        ann_s = getattr(ann, "__name__", str(ann)) if ann is not inspect.Parameter.empty else "Any"
+        ann = param.annotation
+        if ann is inspect.Parameter.empty:
+            ann_s = "Any"
+        elif isinstance(ann, str):
+            # Modules use ``from __future__ import annotations``; raw source
+            # annotations are stable across Python versions (get_type_hints on
+            # 3.10 synthesizes Optional[...] for ``x: str = None``).
+            ann_s = ann
+        else:
+            resolved = hints.get(pname, ann)
+            ann_s = getattr(resolved, "__name__", str(resolved))
         if param.default is inspect.Parameter.empty:
             parts.append(f"{pname}: {ann_s}")
         else:
@@ -164,7 +172,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(doc)
-    print(f"wrote {args.out} ({len(tools := _iter_tools(mcp_server_module))} tools)")
+    print(
+        f"wrote {args.out} ({len(_iter_tools(mcp_server_module))} tools)"
+    )
     return 0
 
 

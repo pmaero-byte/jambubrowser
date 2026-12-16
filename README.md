@@ -212,7 +212,7 @@ The runtime still contains legacy one-shot browser tools alongside the hardened 
 
 ## Quick start
 
-Requirements: Python 3.9+, Node.js 20+, and Chromium for Playwright.
+Requirements: Python 3.10+, Node.js 20+, and Chromium for Playwright.
 
 ```bash
 git clone https://github.com/pmaero-byte/jambubrowser.git
