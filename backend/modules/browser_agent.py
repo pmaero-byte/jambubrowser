@@ -89,7 +89,10 @@ DEFAULT_REOBSERVE_BUDGET = 3
 
 # Actions the single-primitive verb (``act``) accepts; everything else in the
 # vocabulary is reachable through the flow runner / batch verb.
-_ACT_ACTIONS = ("click", "type", "upload", "drag", "wheel", "dblclick", "set_range")
+_ACT_ACTIONS = (
+    "click", "type", "upload", "drag", "wheel", "dblclick", "set_range",
+    "select", "press", "check", "uncheck", "hover",
+)
 
 # Steps whose failure is worth explaining in DOM terms. A refused ``evaluate``
 # (someone forgot ``approve=true``) needs no diagnosis; a click that timed out
@@ -774,7 +777,8 @@ class BrowserAgentSession:
     async def act(self, action: str, ref: str, *, text: str = "",
                   approve: bool = False, selector: str = "",
                   files: Optional[list] = None, dialog: Any = "",
-                  timeout: Optional[int] = None, **extra) -> dict:
+                  timeout: Optional[int] = None, value: str = "",
+                  key: str = "", **extra) -> dict:
         """One primitive action, with the rails.
 
         ``dialog`` answers the native dialog this action raises (``"accept"`` /
@@ -787,6 +791,13 @@ class BrowserAgentSession:
         ``"timeout": 1500`` to fail fast still burned the full 10s -- the wrong
         trade for a negative assertion ("this must not appear"). It is now
         honoured on every dispatch path below.
+
+        Catalog-ref verbs: ``click``, ``type`` (``text``), ``select`` (option
+        ``value`` or ``text``), ``press`` (``key`` or ``text``, default Enter),
+        ``check``/``uncheck``, ``hover``, and ``upload``. Every one re-checks
+        live ref identity, runs the risk/approval gate and writes a receipt and
+        captured-step entry. For ``select`` the chosen option is part of the
+        risk check; for ``press`` the key name is.
         """
         self.touch()
         if action not in _ACT_ACTIONS:
@@ -803,7 +814,7 @@ class BrowserAgentSession:
         if selector and not ref:
             return await self.act_selector(action, selector, text=text,
                                            approve=approve, timeout=wait_ms,
-                                           **extra)
+                                           value=value, key=key, **extra)
 
         element = self.catalog.get(ref)
         if element is None:
@@ -837,7 +848,54 @@ class BrowserAgentSession:
                     "stale_ref",
                     f"{ref} now points at a different element — snapshot again",
                 )
-        risk = classify_risk(element.get("name") or "", element.get("href") or "")
+
+        # Per-verb target/value validation before any risk or dispatch work.
+        selected_value = value or text
+        pressed_key = key or text or "Enter"
+        tag = (element.get("tag") or "").lower()
+        role = (element.get("role") or "").lower()
+        eltype = (element.get("type") or "").lower()
+        if action == "select":
+            if not (tag == "select" or role == "combobox"):
+                self._record(action, "blocked", ref=ref,
+                             detail=f"select requires a select/combobox, got <{tag}>")
+                raise SessionRefused(
+                    "invalid_target",
+                    f"select requires a <select> element, got <{tag}>",
+                )
+            if not selected_value.strip():
+                self._record(action, "blocked", ref=ref,
+                             detail="select requires a value")
+                raise SessionRefused("invalid_step",
+                                     "select requires a non-empty option value")
+        elif action in ("check", "uncheck"):
+            is_toggle = ((tag == "input" and eltype in ("checkbox", "radio"))
+                         or role in ("checkbox", "radio", "switch"))
+            if not is_toggle:
+                self._record(action, "blocked", ref=ref,
+                             detail=f"{action} requires checkbox/radio, got <{tag}>")
+                raise SessionRefused(
+                    "invalid_target",
+                    f"{action} requires a checkbox or radio, got <{tag}>",
+                )
+        elif action in ("drag", "wheel", "dblclick", "set_range"):
+            # Pointer gestures cannot be expressed as a catalog ref: they need
+            # coordinates or a geometry pair, and a rotation/zoom is defined by
+            # the movement, not by the element. They are dispatched by
+            # ``selector``/coordinates, so reaching here without one means the
+            # caller described the gesture with nothing to aim at.
+            raise SessionRefused(
+                "target_required",
+                f"'{action}' needs a 'selector' or coordinates ({action} "
+                f"is not a catalog-ref action)",
+            )
+
+        risk_parts = [element.get("name") or "", element.get("href") or ""]
+        if action == "select":
+            risk_parts.append(selected_value)
+        elif action == "press":
+            risk_parts.append(pressed_key)
+        risk = classify_risk(*risk_parts)
         if risk and not approve:
             self._record(action, "blocked", ref=ref,
                          detail=f"approval required (risky element: {risk!r})")
@@ -845,7 +903,9 @@ class BrowserAgentSession:
                 "approval_required",
                 f"element looks irreversible ({risk!r}); re-send with approve=true",
             )
-        if self.require_approval and not approve:
+        # Hover is non-mutating; session-wide approval gates apply to actions
+        # that change page/form state.
+        if action != "hover" and self.require_approval and not approve:
             self._record(action, "blocked", ref=ref, detail="session requires approval")
             raise SessionRefused(
                 "approval_required", "session requires approve=true for input actions",
@@ -859,29 +919,37 @@ class BrowserAgentSession:
             # Routed through _call_optional so an adapter whose click() predates
             # the timeout keyword still works (test doubles, older adapters).
             await self._call_optional("click", ref, timeout_ms=wait_ms)
-        elif action in ("drag", "wheel", "dblclick", "set_range"):
-            # Pointer gestures cannot be expressed as a catalog ref: they need
-            # coordinates or a geometry pair, and a rotation/zoom is defined by
-            # the movement, not by the element. They are dispatched by
-            # ``selector``/coordinates, so reaching here without one means the
-            # caller described the gesture with nothing to aim at.
-            raise SessionRefused(
-                "target_required",
-                f"'{action}' needs a 'selector' or coordinates ({action} "
-                f"is not a catalog-ref action)",
-            )
-        else:
+        elif action == "type":
             await self._call_optional("type_text", ref, text, timeout_ms=wait_ms)
+        elif action == "select":
+            await self._call_optional("select_option", ref, selected_value,
+                                      timeout_ms=wait_ms)
+        elif action == "press":
+            await self._call_optional("press", ref, pressed_key, timeout_ms=wait_ms)
+        elif action in ("check", "uncheck"):
+            await self._call_optional("check", ref, action == "check",
+                                      timeout_ms=wait_ms)
+        elif action == "hover":
+            await self._call_optional("hover", ref, timeout_ms=wait_ms)
+        else:
+            raise SessionRefused("target_required", f"'{action}' needs a selector")
         await self._settle_navigation(action, ref, before_url)
 
-        step = self._record(action, "ok", ref=ref,
-                            detail=(f"{len(text)} characters (redacted)"
-                                    if action == "type" and text else ""))
-        if action == "click":
-            self._capture_step({"action": "click",
-                                "target": element.get("name") or ref, "ref": ref})
+        if action == "type" and text:
+            detail = f"{len(text)} characters (redacted)"
+        elif action == "select":
+            detail = f"selected {self._scrub(selected_value)[:60]}"
+        elif action == "press":
+            detail = f"pressed {pressed_key[:40]}"
+        elif action in ("check", "uncheck", "hover"):
+            detail = action
         else:
-            eltype = (element.get("type") or "").lower()
+            detail = ""
+        step = self._record(action, "ok", ref=ref, detail=detail)
+        target = element.get("name") or ref
+        if action == "click":
+            self._capture_step({"action": "click", "target": target, "ref": ref})
+        elif action == "type":
             name = (element.get("name") or "").lower()
             if eltype == "password" or "password" in name:
                 recorded_value = "{{password}}"
@@ -890,9 +958,21 @@ class BrowserAgentSession:
             else:
                 recorded_value = self._scrub(text)
             self._capture_step({
-                "action": "type", "target": element.get("name") or ref,
+                "action": "type", "target": target, "ref": ref,
                 "value": recorded_value,
             })
+        elif action == "select":
+            self._capture_step({
+                "action": "select", "target": target, "ref": ref,
+                "value": self._scrub(selected_value),
+            })
+        elif action == "press":
+            self._capture_step({
+                "action": "press", "target": target, "ref": ref,
+                "key": pressed_key,
+            })
+        elif action in ("check", "uncheck", "hover"):
+            self._capture_step({"action": action, "target": target, "ref": ref})
         return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
 
     async def _settle_navigation(self, action: str, ref: str, before_url: str) -> None:
@@ -912,14 +992,17 @@ class BrowserAgentSession:
         self.last_url = after_url
 
     async def act_selector(self, action: str, selector: str, *, text: str = "",
+                           value: str = "", key: str = "",
                            approve: bool = False, timeout: Optional[int] = None,
                            **extra) -> dict:
-        """Dispatch click/type by CSS/XPath selector (bypasses the catalog).
+        """Dispatch a primitive by CSS/XPath selector (bypasses the catalog).
 
         Selectors address elements the snapshot never catalogs, so the risk
-        classifier cannot see them — they always require explicit approval.
+        classifier cannot see them — every selector action always requires
+        explicit approval. Supports click/type/select/press/check/uncheck/hover.
         """
-        if action not in ("click", "type"):
+        if action not in ("click", "type", "select", "press", "check",
+                          "uncheck", "hover"):
             raise SessionRefused("unknown_action", f"unsupported action: {action}")
         self._require_agent_control(action)
         if not (selector or "").strip():
@@ -930,6 +1013,8 @@ class BrowserAgentSession:
                 "approval_required",
                 "selector actions address unclassified elements; re-send with approve=true",
             )
+        if action == "select" and not (value or text).strip():
+            raise SessionRefused("invalid_step", "select requires a non-empty option value")
         if not self.last_url:
             try:
                 self.last_url = await self.page.current_url()
@@ -940,18 +1025,42 @@ class BrowserAgentSession:
                           exc_info=True)
         wait_ms = self._step_timeout_ms(timeout)
         before_url = self.last_url
+        selected_value = value or text
+        pressed_key = key or text or "Enter"
         if action == "click":
             await self._call_optional("click_selector", selector, timeout_ms=wait_ms)
-        else:
+        elif action == "type":
             await self._call_optional("fill_selector", selector, text,
                                       timeout_ms=wait_ms)
+        elif action == "select":
+            await self._call_optional("select_selector", selector, selected_value,
+                                      timeout_ms=wait_ms)
+        elif action == "press":
+            await self._call_optional("press_selector", selector, pressed_key,
+                                      timeout_ms=wait_ms)
+        elif action in ("check", "uncheck"):
+            await self._call_optional("check_selector", selector,
+                                      action == "check", timeout_ms=wait_ms)
+        else:
+            await self._call_optional("hover_selector", selector, timeout_ms=wait_ms)
         await self._settle_navigation(action, None, before_url)
-        step = self._record(action, "ok",
-                            detail=(f"{selector[:60]} ← {len(text)} characters (redacted)"
-                                    if action == "type" and text else selector[:60]))
-        self._capture_step(
-            {"action": action, "selector": selector, **({"value": self._scrub(text)} if action == "type" else {})}
-        )
+        if action == "type" and text:
+            detail = f"{selector[:60]} ← {len(text)} characters (redacted)"
+        elif action == "select":
+            detail = f"{selector[:60]} ← {self._scrub(selected_value)[:40]}"
+        elif action == "press":
+            detail = f"{selector[:60]} ← {pressed_key[:40]}"
+        else:
+            detail = selector[:60]
+        step = self._record(action, "ok", detail=detail)
+        captured: dict = {"action": action, "selector": selector}
+        if action == "type":
+            captured["value"] = self._scrub(text)
+        elif action == "select":
+            captured["value"] = self._scrub(selected_value)
+        elif action == "press":
+            captured["key"] = pressed_key
+        self._capture_step(captured)
         return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
 
     @staticmethod
@@ -1070,7 +1179,9 @@ class BrowserAgentSession:
                 if action in _ACT_ACTIONS:
                     extra = await self.act(
                         action, ref,
-                        text=str(item.get("text", item.get("value", "")) or ""),
+                        text=str(item.get("text", "") or ""),
+                        value=str(item.get("value", "") or ""),
+                        key=str(item.get("key", "") or ""),
                         approve=wants_approve,
                         selector=str(item.get("selector") or ""),
                         files=item.get("files"),

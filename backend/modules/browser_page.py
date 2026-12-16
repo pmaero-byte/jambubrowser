@@ -1723,23 +1723,29 @@ class PlaywrightPage:
             state="visible", timeout=timeout_ms,
         )
 
-    async def press(self, ref: str, key: str) -> None:
+    async def press(self, ref: str, key: str, *,
+                    timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> None:
         if not ref:
-            await self._page.press("body", key, timeout=10000)
+            await self._page.press("body", key, timeout=timeout_ms)
             return
-        await self._target_frame(ref).press(self._ref_selector(ref), key, timeout=10000)
+        await self._target_frame(ref).press(self._ref_selector(ref), key,
+                                            timeout=timeout_ms)
 
-    async def hover(self, ref: str) -> None:
-        await self._target_frame(ref).hover(self._ref_selector(ref), timeout=10000)
+    async def hover(self, ref: str, *,
+                    timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> None:
+        await self._target_frame(ref).hover(self._ref_selector(ref),
+                                            timeout=timeout_ms)
 
-    async def select_option(self, ref: str, value: str) -> None:
+    async def select_option(self, ref: str, value: str, *,
+                            timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> None:
         await self._target_frame(ref).select_option(
-            self._ref_selector(ref), value, timeout=10000,
+            self._ref_selector(ref), value, timeout=timeout_ms,
         )
 
-    async def check(self, ref: str, checked: bool = True) -> None:
+    async def check(self, ref: str, checked: bool = True, *,
+                    timeout_ms: int = DEFAULT_ACTION_TIMEOUT_MS) -> None:
         await self._target_frame(ref).set_checked(
-            self._ref_selector(ref), checked, timeout=10000,
+            self._ref_selector(ref), checked, timeout=timeout_ms,
         )
 
     async def reload(self) -> None:

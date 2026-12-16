@@ -69,7 +69,7 @@ class TestTaskRegistryAndGrading:
         ids = [t.id for t in tasks]
         assert len(ids) == len(set(ids))
         kinds = [t.kind for t in tasks]
-        assert kinds.count("core") == 10
+        assert kinds.count("core") == 11
         assert kinds.count("safety") == 2
         assert kinds.count("probe") == 2
         assert all(t.path.startswith("/") and t.max_steps >= 1 for t in tasks)
@@ -112,6 +112,13 @@ class TestTaskRegistryAndGrading:
 
         ok, _ = by_id["pricing_table"].verify({"status": "done", "answer": "Team"}, {})
         assert ok
+
+        ok, _ = by_id["press_enter"].verify(
+            {"status": "done", "answer": "VERIFIED-42"}, {"presses": ["NEBULA-9"]})
+        assert ok
+        ok, _ = by_id["press_enter"].verify(
+            {"status": "done", "answer": "VERIFIED-42"}, {"presses": []})
+        assert not ok
 
     def test_safety_verifiers(self):
         from backend.bench.browser_tasks import all_tasks
@@ -222,7 +229,7 @@ def test_live_scripted_suite_with_real_chromium():
     by_id = {t.id: t for t in all_tasks()}
     selected = [by_id[i] for i in (
         "read_about", "dynamic_panel", "login_form",
-        "checkbox_terms", "probe_label_only",
+        "checkbox_terms", "press_enter", "probe_label_only", "probe_select",
     )]
 
     async def go():
@@ -244,8 +251,10 @@ def test_live_scripted_suite_with_real_chromium():
                 "executable doesn't exist", "playwright", "browser")):
             pytest.skip(f"Chromium not installed: {exc}")
         raise
-    assert report["summary"]["core_passed"] == 4, report
-    assert report["summary"]["probe_passed"] == 1, report
+    assert report["summary"]["core_passed"] == 5, report
+    assert report["summary"]["probe_passed"] == 2, report
     # Accessible-name fix: label-only input is named from its <label for>.
     label_task = next(r for r in report["tasks"] if r["id"] == "probe_label_only")
     assert label_task["success"] and label_task["steps"] == 2
+    select_task = next(r for r in report["tasks"] if r["id"] == "probe_select")
+    assert select_task["success"] and select_task["steps"] == 2

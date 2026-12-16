@@ -368,6 +368,11 @@ You receive the current page, a numbered catalog of interactive elements, and th
 Allowed actions:
 {{"action": "click", "ref": "@e3", "reason": "why"}}
 {{"action": "type", "ref": "@e4", "text": "value", "reason": "why"}}
+{{"action": "select", "ref": "@e5", "value": "option value", "reason": "why"}}
+{{"action": "press", "ref": "@e4", "key": "Enter", "reason": "why"}}
+{{"action": "check", "ref": "@e6", "reason": "why"}}
+{{"action": "uncheck", "ref": "@e6", "reason": "why"}}
+{{"action": "hover", "ref": "@e7", "reason": "why"}}
 {{"action": "done", "answer": "what you accomplished or why you stopped"}}
 
 Rules:
@@ -533,6 +538,19 @@ async def browser_task(
             elif kind == "type":
                 await session.act("type", ref, text=str(action.get("text") or ""))
                 history.append(f"#{i + 1} type {ref}: {action.get('reason', '')}")
+            elif kind == "select":
+                chosen = action.get("value")
+                if chosen is None or str(chosen) == "":
+                    chosen = action.get("text") or ""
+                await session.act("select", ref, value=str(chosen))
+                history.append(f"#{i + 1} select {ref}: {action.get('reason', '')}")
+            elif kind == "press":
+                pressed = action.get("key") or action.get("text") or "Enter"
+                await session.act("press", ref, key=str(pressed))
+                history.append(f"#{i + 1} press {ref} {pressed}: {action.get('reason', '')}")
+            elif kind in ("check", "uncheck", "hover"):
+                await session.act(kind, ref)
+                history.append(f"#{i + 1} {kind} {ref}: {action.get('reason', '')}")
             else:
                 history.append(f"#{i + 1} unsupported action {kind!r}")
         return {

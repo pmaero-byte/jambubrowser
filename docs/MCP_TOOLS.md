@@ -158,7 +158,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_act(session_id: str, action: str, ref: str, text: str = '', approve: bool = False, files: str = '', dialog: str = '')
+browser_session_act(session_id: str, action: str, ref: str, text: str = '', approve: bool = False, files: str = '', dialog: str = '', value: str = '', key: str = '')
 ```
 
 **Description**
@@ -169,12 +169,14 @@ as delete/pay/send always require approve=true).
 
 Args:
     session_id: Session id
-    action: "click", "type" or "upload"
+    action: click, type, select, press, check, uncheck, hover or upload
     ref: Element ref from the last snapshot (e.g. @e3)
-    text: Text to type (for action="type")
+    text: Text to type (for action="type"), select value fallback, or press key fallback
     approve: Explicit approval for input/risky actions
     files: Comma-separated local file paths (for action="upload"); must sit inside JAMBU_UPLOAD_ROOTS
     dialog: Answer the dialog this action raises: "accept", "dismiss", or "accept:<text>" for prompt()
+    value: Option value for action="select" (falls back to text)
+    key: Key for action="press" (falls back to text, default Enter)
 
 ### `browser_session_act_batch`
 

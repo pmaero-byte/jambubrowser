@@ -16,7 +16,7 @@ POST /browser/sessions            {allow_domains: ["example.com"], require_appro
 POST /browser/sessions/{id}/navigate   {url}          # allowlist-checked
 GET  /browser/sessions/{id}/snapshot                  # catalog: @e1… + scrubbed text
 GET  /browser/sessions/{id}/snapshot?compact=true     # token-budgeted projection
-POST /browser/sessions/{id}/act        {action, ref, text?, approve?}
+POST /browser/sessions/{id}/act        {action, ref, text?, value?, key?, approve?, timeout?}
 GET  /browser/sessions/{id}/receipts                  # hash chain + Merkle root
 POST /browser/sessions/{id}/evidence                  # signed bundle (E3)
 DELETE /browser/sessions/{id}
@@ -97,7 +97,9 @@ The in-process agent does not have to drive the primitive loop itself. Its
 `browser_task(url, goal, max_steps=8, local=False)` builtin opens a hardened
 session, observes the live page, asks the configured LLM for one action at a
 time, and returns a transcript plus `done`, `max_steps`, `needs_approval` or
-`blocked`. Risky elements stop at `approval_required`; the tool never
+`blocked`. Catalog actions are `click`, `type`, `select`, `press`, `check`,
+`uncheck`, `hover` and `done`; select takes `value`, press takes `key`
+(default Enter). Risky elements stop at `approval_required`; the tool never
 self-approves. The result is quarantined as untrusted data before synthesis,
 using the `browser_task_result` schema (`backend/core/schemas.py`).
 

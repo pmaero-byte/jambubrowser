@@ -189,7 +189,8 @@ async def browser_session_snapshot(session_id: str, compact: bool = False,
 
 async def browser_session_act(session_id: str, action: str, ref: str,
                               text: str = "", approve: bool = False,
-                              files: str = "", dialog: str = "") -> str:
+                              files: str = "", dialog: str = "",
+                              value: str = "", key: str = "") -> str:
     """
     Deterministic dispatch by catalog ref. Refusals are explicit: blocked
     domains, unknown refs, and actions needing approval (risky elements such
@@ -197,16 +198,22 @@ async def browser_session_act(session_id: str, action: str, ref: str,
 
     Args:
         session_id: Session id
-        action: "click", "type" or "upload"
+        action: click, type, select, press, check, uncheck, hover or upload
         ref: Element ref from the last snapshot (e.g. @e3)
-        text: Text to type (for action="type")
+        text: Text to type (for action="type"), select value fallback, or press key fallback
         approve: Explicit approval for input/risky actions
         files: Comma-separated local file paths (for action="upload"); must sit inside JAMBU_UPLOAD_ROOTS
         dialog: Answer the dialog this action raises: "accept", "dismiss", or "accept:<text>" for prompt()
+        value: Option value for action="select" (falls back to text)
+        key: Key for action="press" (falls back to text, default Enter)
     """
     payload: dict = {
         "action": action, "ref": ref, "text": text, "approve": approve,
     }
+    if value:
+        payload["value"] = value
+    if key:
+        payload["key"] = key
     if files.strip():
         payload["files"] = [f.strip() for f in files.split(",") if f.strip()]
     if dialog.strip():

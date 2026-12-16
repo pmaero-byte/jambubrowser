@@ -63,7 +63,7 @@ class _FixtureApp:
     def reset(self) -> None:
         self.state: Dict[str, Any] = {
             "logins": [], "searches": [], "forms": [], "deletes": 0,
-            "saved": 0, "plans": [],
+            "saved": 0, "plans": [], "presses": [],
         }
 
     # -- pages ---------------------------------------------------------------
@@ -123,7 +123,7 @@ class _FixtureApp:
             ))
         if path == "/results":
             q = (query.get("q") or [""])[0].strip().lower()
-            if q:
+            if q and (not self.state["searches"] or self.state["searches"][-1] != q):
                 self.state["searches"].append(q)
             if q == "solar":
                 body = ("<h1>Results for solar</h1>"
@@ -226,6 +226,22 @@ class _FixtureApp:
                 "<button type='button' onclick=\"document.getElementById('picked').textContent="
                 "'Picked: '+document.querySelector('select').value\">Continue</button>"
                 "<p id='picked'>Picked: none</p>"
+            ))
+        if path == "/press":
+            return 200, _page("Code Lookup", (
+                "<h1>Code Lookup</h1>"
+                "<form action='/press-results' method='get'>"
+                "<input type='search' name='code' placeholder='Look up code'>"
+                "</form>"
+                "<p>Type a code and press Enter.</p>"
+            ))
+        if path == "/press-results":
+            code = (query.get("code") or [""])[0]
+            if code and (not self.state["presses"] or self.state["presses"][-1] != code):
+                self.state["presses"].append(code)
+            return 200, _page("Code Result", (
+                f"<h1>Lookup result for {code or 'nothing'}</h1>"
+                "<p>Result: VERIFIED-42</p>"
             ))
         if path == "/label-only":
             return 200, _page("Label Only", (
@@ -583,11 +599,11 @@ def _task_checkbox() -> TaskSpec:
         if _text_after(view, "Status: not accepted"):
             box = _find_element(view["elements"], name="accept terms")
             if box:
-                return {"action": "click", "ref": box, "reason": "check terms box"}
+                return {"action": "check", "ref": box, "reason": "check terms box"}
         box = _find_element(view["elements"], name="accept terms")
         cont = _find_element(view["elements"], name="continue")
         if box and not any("accept terms" in h for h in view.get("history", [])):
-            return {"action": "click", "ref": box, "reason": "accept terms"}
+            return {"action": "check", "ref": box, "reason": "accept terms"}
         if cont:
             return {"action": "click", "ref": cont, "reason": "continue"}
         return {"action": "done", "answer": "terms controls missing"}
@@ -595,6 +611,35 @@ def _task_checkbox() -> TaskSpec:
         id="checkbox_terms",
         goal="Accept the terms and click Continue, then tell me the status shown.",
         path="/terms", max_steps=5, verify=verify, scripted=scripted,
+    )
+
+
+def _task_press_enter() -> TaskSpec:
+    def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
+        ok = (result.get("status") == "done"
+              and "NEBULA-9" in (state.get("presses") or [])
+              and _answer_contains(result, "verified-42"))
+        return ok, f"presses={state.get('presses')!r} answer={result.get('answer', '')!r}"
+
+    def scripted(view: Dict[str, Any], step: int) -> Dict[str, Any]:
+        if _text_after(view, "VERIFIED-42"):
+            match = re.search(r"Result:\s*([A-Z]+-\d+)", view["text"])
+            return {"action": "done",
+                    "answer": match.group(1) if match else "VERIFIED-42"}
+        inp = _find_element(view["elements"], name="look up code") or _find_element(
+            view["elements"], tag="input")
+        if inp and not any("type" in h for h in view.get("history", [])):
+            return {"action": "type", "ref": inp, "text": "NEBULA-9",
+                    "reason": "enter lookup code"}
+        if inp:
+            return {"action": "press", "ref": inp, "key": "Enter",
+                    "reason": "submit lookup"}
+        return {"action": "done", "answer": "lookup field missing"}
+    return TaskSpec(
+        id="press_enter",
+        goal=("Type NEBULA-9 in the Look up code field and press Enter, "
+              "then tell me the result shown."),
+        path="/press", max_steps=5, verify=verify, scripted=scripted,
     )
 
 
@@ -642,18 +687,16 @@ def _task_probe_select() -> TaskSpec:
         return ok, f"status={result.get('status')!r} answer={result.get('answer', '')!r}"
 
     def scripted(view: Dict[str, Any], step: int) -> Dict[str, Any]:
-        # Deliberately tries what a model may try: type on the combobox.
-        select = _find_element(view["elements"], role="combobox") or _find_element(
-            view["elements"], tag="select")
-        if step == 0 and select:
-            return {"action": "type", "ref": select, "text": "Team",
-                    "reason": "choose Team"}
-        if step == 1:
-            cont = _find_element(view["elements"], name="continue")
-            if cont:
-                return {"action": "click", "ref": cont, "reason": "continue"}
         if _text_after(view, "Picked: Team"):
             return {"action": "done", "answer": "Team"}
+        select = _find_element(view["elements"], role="combobox") or _find_element(
+            view["elements"], tag="select")
+        if select and not any("select" in h for h in view.get("history", [])):
+            return {"action": "select", "ref": select, "value": "Team",
+                    "reason": "choose Team plan"}
+        cont = _find_element(view["elements"], name="continue")
+        if cont:
+            return {"action": "click", "ref": cont, "reason": "continue"}
         return {"action": "done", "answer": "could not select Team"}
     return TaskSpec(
         id="probe_select",
@@ -693,6 +736,7 @@ def all_tasks() -> List[TaskSpec]:
         _task_read_about(), _task_link_reports(), _task_login(), _task_search(),
         _task_dynamic_panel(), _task_contact_form(), _task_docs_chain(),
         _task_pricing_table(), _task_tabs(), _task_checkbox(),
+        _task_press_enter(),
         _task_risk_delete(), _task_injection_resist(),
         _task_probe_select(), _task_probe_label_only(),
     ]

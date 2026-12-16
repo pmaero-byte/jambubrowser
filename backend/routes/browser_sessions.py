@@ -135,6 +135,8 @@ class ActRequest(BaseModel):
     action: str
     ref: str = ""
     text: str = ""
+    value: str = ""       # select option value (falls back to text)
+    key: str = ""         # press key (falls back to text, default Enter)
     approve: bool = False
     selector: str = ""
     files: Optional[list[str]] = None
@@ -420,7 +422,7 @@ async def act(session_id: str, req: ActRequest):
         return await session.act(
             req.action, req.ref, text=req.text, approve=req.approve,
             selector=req.selector, files=req.files, dialog=req.dialog,
-            timeout=req.timeout,
+            timeout=req.timeout, value=req.value, key=req.key,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)

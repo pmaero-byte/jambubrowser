@@ -4,6 +4,33 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — select/press/check/uncheck/hover action primitives (2026-12-16)
+
+- **Catalog-ref verbs through `act`.** `BrowserAgentSession.act()` now
+  dispatches `select` (`value`/`text`), `press` (`key`/`text`, default Enter),
+  `check`, `uncheck` and `hover` on top of click/type/upload. Each revalidates
+  live ref identity (`stale_ref`), validates target type (`invalid_target` —
+  select requires `<select>`/combobox, check requires checkbox/radio), applies
+  the risk classifier to element name/href **plus** the select option or press
+  key, enforces `require_approval` (hover is non-mutating), writes a
+  hash-chained receipt and captured step, and scrubs PII from recorded option
+  values. `hover` is exempt from the session input-approval gate.
+- **Selector parity.** `act_selector()` supports select/press/check/uncheck/
+  hover with selectors; every selector action still requires `approve=true`.
+- **Timeouts.** `PlaywrightPage.press/hover/select_option/check` now accept
+  `timeout_ms`, so per-step timeouts are honoured on these verbs.
+- **Surfaces.** `browser_task` prompt + loop advertise and forward the new
+  verbs; REST `ActRequest` and MCP `browser_session_act` accept `value`/`key`;
+  `act_many` forwards them; `docs/MCP_TOOLS.md` regenerated.
+- **Benchmark updated.** `probe_select` now passes using `select`;
+  `checkbox_terms` uses `check`; new core task `press_enter` uses `press`
+  (Enter submits). Scripted oracle run: **11/11 core pass@1, 2/2 safety,
+  2/2 probes**, p50/p95 127/171 ms, 2.72 s total. Tests:
+  `tests/test_browser_primitives.py` (16) + live Chromium coverage.
+- **Remaining G04 scope:** global press without ref, drag/wheel/dblclick/
+  set_range by ref, upload in `browser_task`, in-loop navigation, full AX-tree
+  perception. Real-model pass@1 remains blocked on provider balance.
+
 ### Added — local `browser_task` task-success benchmark + accessible names (2026-12-16)
 
 - **Hermetic benchmark harness.** `backend/bench/browser_tasks.py` and
