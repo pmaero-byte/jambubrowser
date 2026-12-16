@@ -84,6 +84,7 @@ from backend.mcp_webauthn import (
 from backend.mcp_webauthn import (
     credential_id as webauthn_credential_id,
 )
+from backend.mcp_webauthn import parse_crls as parse_attestation_crls
 from backend.mcp_webauthn import (
     verify_authentication as verify_webauthn_authentication,
 )
@@ -240,7 +241,9 @@ _SCHEMA = (
         backup_eligible INTEGER NOT NULL DEFAULT 0,
         backup_state INTEGER NOT NULL DEFAULT 0,
         attestation_format TEXT,
-        attestation_chain_trusted INTEGER NOT NULL DEFAULT 0
+        attestation_chain_trusted INTEGER NOT NULL DEFAULT 0,
+        attestation_revocation_policy TEXT,
+        attestation_revocation_checked INTEGER NOT NULL DEFAULT 0
     )
     """,
     """
@@ -376,6 +379,8 @@ def _ensure_oauth_schema(conn: sqlite3.Connection) -> None:
     webauthn_migrations = (
         ("attestation_format", "TEXT"),
         ("attestation_chain_trusted", "INTEGER NOT NULL DEFAULT 0"),
+        ("attestation_revocation_policy", "TEXT"),
+        ("attestation_revocation_checked", "INTEGER NOT NULL DEFAULT 0"),
     )
     for column, sql_type in webauthn_migrations:
         if column not in webauthn_columns:
@@ -2967,11 +2972,62 @@ def _webauthn_attestation_settings() -> dict[str, Any]:
         ).split(",")
         if part.strip()
     ]
+    revocation_policy = (
+        os.environ.get(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY"
+        ) or "off"
+    ).strip().lower()
+    if revocation_policy not in ("off", "if-present", "required"):
+        raise ValueError(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY must be "
+            "off, if-present or required"
+        )
+    crls: list[bytes] = []
+    crls_file = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE") or ""
+    ).strip()
+    if crls_file:
+        try:
+            with open(crls_file, "rb") as handle:
+                crl_data = handle.read()
+        except OSError as exc:
+            raise ValueError(
+                f"cannot read attestation CRLs file: {exc}"
+            ) from exc
+        try:
+            crls = parse_attestation_crls(crl_data)
+        except WebAuthnError as exc:
+            raise ValueError(str(exc)) from exc
+        if not crls:
+            raise ValueError("attestation CRLs file contains no CRLs")
+    if revocation_policy != "off":
+        if policy == "none":
+            raise ValueError(
+                "attestation revocation policy requires attestation policy "
+                "if-present or required"
+            )
+        if revocation_policy == "required" and policy != "required":
+            raise ValueError(
+                "attestation revocation policy required requires "
+                "attestation policy required"
+            )
+        if not roots:
+            raise ValueError(
+                "attestation revocation checking requires "
+                "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE"
+            )
+        if not crls:
+            raise ValueError(
+                "attestation revocation checking requires "
+                "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE"
+            )
     return {
         "attestation_policy": policy,
         "attestation_roots": roots,
         "allowed_formats": formats or None,
         "allowed_aaguids": aaguids or None,
+        "attestation_crls": crls,
+        "revocation_policy": revocation_policy,
     }
 
 
@@ -3026,6 +3082,10 @@ def _passkey_public_record(row: sqlite3.Row) -> dict[str, Any]:
         "backup_state": bool(row["backup_state"]),
         "attestation_format": row["attestation_format"],
         "attestation_chain_trusted": bool(row["attestation_chain_trusted"]),
+        "attestation_revocation_policy": row["attestation_revocation_policy"],
+        "attestation_revocation_checked": bool(
+            row["attestation_revocation_checked"]
+        ),
     }
 
 
@@ -3207,8 +3267,9 @@ def finish_passkey_registration(
                 "(credential_id, username, public_key, algorithm, sign_count, "
                 "aaguid, transports, name, created_at, last_used_at, "
                 "backup_eligible, backup_state, attestation_format, "
-                "attestation_chain_trusted) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                "attestation_chain_trusted, attestation_revocation_policy, "
+                "attestation_revocation_checked) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)",
                 (
                     cid, username,
                     _protect_secret(
@@ -3220,6 +3281,8 @@ def finish_passkey_registration(
                     clean_name, now, int(result["backup_eligible"]),
                     int(result["backup_state"]), result["attestation_format"],
                     int(bool(result.get("attestation_chain_trusted"))),
+                    result.get("attestation_revocation_policy", "off"),
+                    int(bool(result.get("attestation_revocation_checked"))),
                 ),
             )
         except sqlite3.IntegrityError as exc:
@@ -3235,6 +3298,12 @@ def finish_passkey_registration(
         result.get("attestation_chain_trusted")
     )
     record["attestation_policy"] = result.get("attestation_policy", "none")
+    record["attestation_revocation_policy"] = result.get(
+        "attestation_revocation_policy", "off"
+    )
+    record["attestation_revocation_checked"] = bool(
+        result.get("attestation_revocation_checked")
+    )
     return record
 
 
@@ -5504,6 +5573,8 @@ def auth_server_status() -> dict[str, Any]:
             "roots_configured": len(att["attestation_roots"]),
             "allowed_formats": att["allowed_formats"] or [],
             "allowed_aaguids": att["allowed_aaguids"] or [],
+            "revocation_policy": att["revocation_policy"],
+            "crls_configured": len(att["attestation_crls"]),
         }
     except ValueError as exc:
         webauthn_attestation = {"error": str(exc)}

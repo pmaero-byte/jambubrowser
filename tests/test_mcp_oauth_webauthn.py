@@ -51,6 +51,8 @@ def oauth_env(monkeypatch, tmp_path):
         "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE",
         "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS",
         "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS",
+        "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY",
+        "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE",
     ):
         monkeypatch.delenv(key, raising=False)
     db = tmp_path / "webauthn.db"
@@ -205,6 +207,33 @@ def _make_cert(
         private_key, cert,
         cert.public_bytes(serialization.Encoding.DER),
         cert.public_bytes(serialization.Encoding.PEM),
+    )
+
+
+def _make_crl(
+    issuer_key, issuer_cert, *, revoked_serials=(), last_update=None,
+    next_update=None, signer_key=None, issuer_name=None,
+):
+    now = datetime.now(timezone.utc)
+    builder = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(issuer_name or issuer_cert.subject)
+        .last_update(last_update or (now - timedelta(minutes=5)))
+        .next_update(next_update or (now + timedelta(days=1)))
+    )
+    for serial in revoked_serials:
+        revoked = (
+            x509.RevokedCertificateBuilder()
+            .serial_number(serial)
+            .revocation_date(now)
+            .build()
+        )
+        builder = builder.add_revoked_certificate(revoked)
+    crl = builder.sign(signer_key or issuer_key, hashes.SHA256())
+    return (
+        crl,
+        crl.public_bytes(serialization.Encoding.DER),
+        crl.public_bytes(serialization.Encoding.PEM),
     )
 
 
@@ -795,6 +824,195 @@ class TestWebAuthnVerification:
                 expected_origin="http://testserver", rp_id="testserver",
             )
 
+    def test_attestation_crl_revocation_policy(self):
+        from backend.mcp_webauthn import (
+            WebAuthnError,
+            parse_crls,
+            verify_registration,
+        )
+
+        root_key, root_cert, root_der, root_pem = _make_cert(
+            "Root CA", is_ca=True,
+        )
+        inter_key, inter_cert, inter_der, inter_pem = _make_cert(
+            "Inter CA", issuer_key=root_key,
+            issuer_name=root_cert.subject, is_ca=True,
+        )
+        leaf_key, leaf_cert, leaf_der, leaf_pem = _make_cert(
+            "Leaf", issuer_key=inter_key, issuer_name=inter_cert.subject,
+        )
+        root_crl, root_crl_der, root_crl_pem = _make_crl(root_key, root_cert)
+        inter_crl, inter_crl_der, inter_crl_pem = _make_crl(
+            inter_key, inter_cert,
+        )
+        assert parse_crls(root_crl_pem + inter_crl_pem) == [
+            root_crl_der, inter_crl_der,
+        ]
+        assert parse_crls(inter_crl_der) == [inter_crl_der]
+        assert parse_crls(b"") == []
+        with pytest.raises(WebAuthnError, match="invalid PEM"):
+            parse_crls(
+                b"-----BEGIN X509 CRL-----\nbad\n-----END X509 CRL-----"
+            )
+        with pytest.raises(WebAuthnError, match="invalid DER"):
+            parse_crls(b"not-a-crl")
+
+        auth = SoftwareAuthenticator()
+        cred = auth.registration_credential(
+            "c-rev", fmt="packed", x5c_chain=[leaf_der, inter_der],
+            attestation_key=leaf_key,
+        )
+        base = {
+            "expected_challenge": "c-rev",
+            "expected_origin": "http://testserver", "rp_id": "testserver",
+        }
+        both_pem = root_crl_pem + inter_crl_pem
+        result = verify_registration(
+            cred, attestation_policy="required",
+            attestation_roots=[root_pem], attestation_crls=[both_pem],
+            revocation_policy="required", **base,
+        )
+        assert result["attestation_chain_trusted"] is True
+        assert result["attestation_revocation_policy"] == "required"
+        assert result["attestation_revocation_checked"] is True
+
+        # Revoked leaf or intermediate certificates are rejected even when
+        # CRL coverage is optional or the CRL is stale.
+        revoked_leaf = _make_crl(
+            inter_key, inter_cert, revoked_serials=[leaf_cert.serial_number],
+        )[2]
+        with pytest.raises(WebAuthnError, match="revoked"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_crls=[root_crl_der, revoked_leaf],
+                revocation_policy="required", **base,
+            )
+        revoked_inter = _make_crl(
+            root_key, root_cert, revoked_serials=[inter_cert.serial_number],
+        )[2]
+        with pytest.raises(WebAuthnError, match="revoked"):
+            verify_registration(
+                cred, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                attestation_crls=[revoked_inter + inter_crl_pem],
+                revocation_policy="if-present", **base,
+            )
+        now = datetime.now(timezone.utc)
+        stale_revoking = _make_crl(
+            inter_key, inter_cert, revoked_serials=[leaf_cert.serial_number],
+            last_update=now - timedelta(days=3),
+            next_update=now - timedelta(days=1),
+        )[2]
+        with pytest.raises(WebAuthnError, match="revoked"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_crls=[root_crl_der, stale_revoking],
+                revocation_policy="if-present", **base,
+            )
+
+        # Required policy needs fresh, validly signed CRL coverage per issuer.
+        with pytest.raises(WebAuthnError, match="revocation status unavailable"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_crls=[root_crl_pem],
+                revocation_policy="required", **base,
+            )
+        stale_inter = _make_crl(
+            inter_key, inter_cert, last_update=now - timedelta(days=3),
+            next_update=now - timedelta(days=1),
+        )[2]
+        with pytest.raises(WebAuthnError, match="revocation status unavailable"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_crls=[root_crl_pem, stale_inter],
+                revocation_policy="required", **base,
+            )
+        future_inter = _make_crl(
+            inter_key, inter_cert, last_update=now + timedelta(days=1),
+            next_update=now + timedelta(days=2),
+        )[2]
+        with pytest.raises(WebAuthnError, match="revocation status unavailable"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_crls=[root_crl_pem, future_inter],
+                revocation_policy="required", **base,
+            )
+        other_key = ec.generate_private_key(ec.SECP256R1())
+        bad_sig_inter = _make_crl(
+            inter_key, inter_cert, signer_key=other_key,
+        )[2]
+        with pytest.raises(WebAuthnError, match="revocation status unavailable"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_crls=[root_crl_pem, bad_sig_inter],
+                revocation_policy="required", **base,
+            )
+        wrong_issuer = _make_crl(
+            inter_key, inter_cert, issuer_name=root_cert.subject,
+        )[2]
+        with pytest.raises(WebAuthnError, match="revocation status unavailable"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der],
+                attestation_crls=[root_crl_pem, wrong_issuer],
+                revocation_policy="required", **base,
+            )
+
+        # Optional coverage accepts a trusted chain when only one issuer CRL
+        # is supplied, while still reporting that revocation was checked.
+        optional = verify_registration(
+            cred, attestation_policy="required",
+            attestation_roots=[root_der],
+            attestation_crls=[root_crl_der],
+            revocation_policy="if-present", **base,
+        )
+        assert optional["attestation_revocation_policy"] == "if-present"
+        assert optional["attestation_revocation_checked"] is True
+
+        with pytest.raises(WebAuthnError, match="invalid attestation revocation"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der], revocation_policy="bogus", **base,
+            )
+        with pytest.raises(WebAuthnError, match="requires attestation_policy"):
+            verify_registration(
+                cred, attestation_policy="none",
+                attestation_roots=[root_der],
+                attestation_crls=[both_pem], revocation_policy="if-present",
+                **base,
+            )
+        with pytest.raises(WebAuthnError, match="policy required requires"):
+            verify_registration(
+                cred, attestation_policy="if-present",
+                attestation_roots=[root_der],
+                attestation_crls=[both_pem], revocation_policy="required",
+                **base,
+            )
+        with pytest.raises(WebAuthnError, match="requires attestation_roots"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_crls=[both_pem], revocation_policy="if-present",
+                **base,
+            )
+        with pytest.raises(WebAuthnError, match="requires CRLs"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der], revocation_policy="if-present",
+                **base,
+            )
+        with pytest.raises(WebAuthnError, match="invalid certificate revocation"):
+            verify_registration(
+                cred, attestation_policy="required",
+                attestation_roots=[root_der], attestation_crls=[b"junk"],
+                revocation_policy="required", **base,
+            )
+
 
 class TestPasskeyOAuthFlow:
     def test_register_login_consent_token_and_pages(self, client, oauth_env):
@@ -1130,6 +1348,7 @@ class TestPasskeyOAuthFlow:
             "policy": "required", "roots_configured": 1,
             "allowed_formats": ["packed"],
             "allowed_aaguids": [aaguid.hex()],
+            "revocation_policy": "off", "crls_configured": 0,
         }
 
         auth = SoftwareAuthenticator(aaguid=aaguid)
@@ -1263,6 +1482,171 @@ class TestPasskeyOAuthFlow:
         bad_policy = client.post("/oauth/webauthn/register/begin", json={})
         assert bad_policy.status_code == 400
         assert "must be" in bad_policy.json()["error_description"]
+
+    def test_attestation_revocation_env_enforcement(
+        self, client, oauth_env, monkeypatch, tmp_path,
+    ):
+        from backend.mcp_oauth_server import (
+            auth_server_status,
+            create_user,
+            list_passkey_credentials,
+            passkey_credential_count,
+        )
+
+        root_key, root_cert, _root_der, root_pem = _make_cert(
+            "Root CA", is_ca=True,
+        )
+        inter_key, inter_cert, inter_der, _ = _make_cert(
+            "Inter CA", issuer_key=root_key,
+            issuer_name=root_cert.subject, is_ca=True,
+        )
+        leaf_key, leaf_cert, leaf_der, _ = _make_cert(
+            "Leaf", issuer_key=inter_key,
+            issuer_name=inter_cert.subject,
+        )
+        _root_crl, _, root_crl_pem = _make_crl(root_key, root_cert)
+        _inter_crl, _, inter_crl_pem = _make_crl(inter_key, inter_cert)
+        _revoked_crl, _, revoked_crl_pem = _make_crl(
+            inter_key, inter_cert, revoked_serials=[leaf_cert.serial_number],
+        )
+        roots_file = tmp_path / "roots.pem"
+        roots_file.write_bytes(root_pem)
+        crls_file = tmp_path / "crls.pem"
+        crls_file.write_bytes(root_crl_pem + inter_crl_pem)
+        create_user("alice", "alice-password-1")
+        _, params = _params()
+        assert _password_login(
+            client, params, "alice", "alice-password-1",
+        ).status_code == 200
+
+        aaguid = bytes(range(16))
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "required",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE", str(roots_file),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_FORMATS", "packed",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_AAGUIDS", aaguid.hex(),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY", "required",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE", str(crls_file),
+        )
+        status = auth_server_status()["webauthn_attestation"]
+        assert status["revocation_policy"] == "required"
+        assert status["crls_configured"] == 2
+
+        auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin = client.post("/oauth/webauthn/register/begin", json={})
+        assert begin.status_code == 200, begin.text
+        good = client.post("/oauth/webauthn/register/finish", json={
+            "credential": auth.registration_credential(
+                begin.json()["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+            "name": "Unrevoked key",
+        })
+        assert good.status_code == 200, good.text
+        good_body = good.json()
+        assert good_body["attestation_revocation_policy"] == "required"
+        assert good_body["attestation_revocation_checked"] is True
+        stored = list_passkey_credentials("alice")
+        assert stored[0]["attestation_revocation_policy"] == "required"
+        assert stored[0]["attestation_revocation_checked"] is True
+
+        # Revoked leaf serial is rejected and nothing is stored.
+        crls_file.write_bytes(root_crl_pem + revoked_crl_pem)
+        revoked_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_revoked = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        revoked = client.post("/oauth/webauthn/register/finish", json={
+            "credential": revoked_auth.registration_credential(
+                begin_revoked["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+        })
+        assert revoked.status_code == 400
+        assert "revoked" in revoked.json()["error_description"]
+        assert passkey_credential_count("alice") == 1
+
+        # Required coverage fails when the leaf issuer CRL is missing.
+        crls_file.write_bytes(root_crl_pem)
+        missing_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_missing = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        missing = client.post("/oauth/webauthn/register/finish", json={
+            "credential": missing_auth.registration_credential(
+                begin_missing["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+        })
+        assert missing.status_code == 400
+        assert "revocation status unavailable" in missing.json()[
+            "error_description"
+        ]
+
+        # Optional revocation coverage accepts the trusted chain.
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "if-present",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY",
+            "if-present",
+        )
+        optional_auth = SoftwareAuthenticator(aaguid=aaguid)
+        begin_optional = client.post(
+            "/oauth/webauthn/register/begin", json={},
+        ).json()
+        optional = client.post("/oauth/webauthn/register/finish", json={
+            "credential": optional_auth.registration_credential(
+                begin_optional["challenge"], fmt="packed",
+                x5c_chain=[leaf_der, inter_der], attestation_key=leaf_key,
+            ),
+        })
+        assert optional.status_code == 200, optional.text
+        assert optional.json()["attestation_revocation_policy"] == "if-present"
+        assert optional.json()["attestation_revocation_checked"] is True
+
+        # Misconfigured values and policy combinations fail closed.
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY", "bogus",
+        )
+        assert "error" in auth_server_status()["webauthn_attestation"]
+        bad = client.post("/oauth/webauthn/register/begin", json={})
+        assert bad.status_code == 400
+        assert "must be" in bad.json()["error_description"]
+
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY", "required",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "if-present",
+        )
+        assert "error" in auth_server_status()["webauthn_attestation"]
+        mismatch = client.post("/oauth/webauthn/register/begin", json={})
+        assert mismatch.status_code == 400
+        assert "requires attestation policy required" in mismatch.json()[
+            "error_description"
+        ]
+
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "required",
+        )
+        monkeypatch.delenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE",
+        )
+        assert "error" in auth_server_status()["webauthn_attestation"]
+        no_crls = client.post("/oauth/webauthn/register/begin", json={})
+        assert no_crls.status_code == 400
+        assert "requires" in no_crls.json()["error_description"]
 
     def test_registration_requires_session_and_enrollment_errors(
         self, client, monkeypatch,

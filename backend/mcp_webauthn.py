@@ -2,11 +2,13 @@
 
 Used by the built-in OAuth authorization server so local accounts can register
 passkeys and sign in without an external dependency. Attestation verification
-is enforced for ``none`` and ``packed`` (self or x5c leaf signature); other
-attestation formats are accepted after full authData/clientData validation
-(attestation conveyance effectively ``none``). Authentication assertions are
-always signature-verified over authenticatorData + clientDataHash with rpIdHash,
-challenge, origin, user-presence/user-verification and sign-counter checks.
+is enforced for ``none`` and ``packed`` (self or x5c leaf signature), with
+optional x5c certificate-chain trust policies and CRL revocation checks against
+configured roots/CRLs; other attestation formats are accepted after full
+authData/clientData validation (attestation conveyance effectively ``none``).
+Authentication assertions are always signature-verified over authenticatorData
++ clientDataHash with rpIdHash, challenge, origin, user-presence/
+user-verification and sign-counter checks.
 """
 from __future__ import annotations
 
@@ -69,6 +71,48 @@ def _normalize_attestation_roots(
     return normalized
 
 
+def parse_crls(data: bytes) -> list[bytes]:
+    """Parse PEM CRL blocks or a single DER CRL and return DER bytes."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise WebAuthnError("CRL data must be bytes")
+    raw = bytes(data)
+    blocks = re.findall(
+        rb"-----BEGIN X509 CRL-----.*?-----END X509 CRL-----",
+        raw, re.DOTALL,
+    )
+    if blocks:
+        parsed: list[bytes] = []
+        for block in blocks:
+            try:
+                crl = x509.load_pem_x509_crl(block)
+                parsed.append(crl.public_bytes(serialization.Encoding.DER))
+            except Exception as exc:  # noqa: BLE001 - malformed CRL
+                raise WebAuthnError(
+                    "invalid PEM certificate revocation list"
+                ) from exc
+        return parsed
+    if not raw.strip():
+        return []
+    try:
+        crl = x509.load_der_x509_crl(raw)
+    except Exception as exc:  # noqa: BLE001 - malformed CRL
+        raise WebAuthnError(
+            "invalid DER certificate revocation list"
+        ) from exc
+    return [crl.public_bytes(serialization.Encoding.DER)]
+
+
+def _normalize_crls(crls: Optional[Sequence[Any]]) -> list[bytes]:
+    normalized: list[bytes] = []
+    for item in crls or []:
+        raw = item.encode("utf-8") if isinstance(item, str) else bytes(item)
+        if b"BEGIN X509 CRL" in raw:
+            normalized.extend(parse_crls(raw))
+        else:
+            normalized.append(raw)
+    return normalized
+
+
 def _certificate_validity(cert: x509.Certificate) -> tuple[datetime, datetime]:
     not_before = getattr(cert, "not_valid_before_utc", None)
     not_after = getattr(cert, "not_valid_after_utc", None)
@@ -89,17 +133,10 @@ def _verify_certificate_validity(cert: x509.Certificate) -> None:
         raise WebAuthnError("attestation certificate is expired or not yet valid")
 
 
-def _verify_certificate_signed_by(
-    child: x509.Certificate, issuer: x509.Certificate,
+def _verify_public_key_signature(
+    public_key: Any, signature: bytes, data: bytes, hash_alg: Any,
+    *, error: str,
 ) -> None:
-    if child.issuer != issuer.subject:
-        raise WebAuthnError(
-            "attestation certificate issuer/subject mismatch"
-        )
-    public_key = issuer.public_key()
-    data = child.tbs_certificate_bytes
-    signature = child.signature
-    hash_alg = child.signature_hash_algorithm
     try:
         if isinstance(public_key, rsa.RSAPublicKey):
             public_key.verify(
@@ -116,13 +153,23 @@ def _verify_certificate_signed_by(
     except WebAuthnError:
         raise
     except InvalidSignature as exc:
+        raise WebAuthnError(error) from exc
+    except Exception as exc:  # noqa: BLE001 - malformed signature/cert
+        raise WebAuthnError(error) from exc
+
+
+def _verify_certificate_signed_by(
+    child: x509.Certificate, issuer: x509.Certificate,
+) -> None:
+    if child.issuer != issuer.subject:
         raise WebAuthnError(
-            "attestation certificate chain signature verification failed"
-        ) from exc
-    except Exception as exc:  # noqa: BLE001 - malformed certificate signature
-        raise WebAuthnError(
-            "attestation certificate chain verification failed"
-        ) from exc
+            "attestation certificate issuer/subject mismatch"
+        )
+    _verify_public_key_signature(
+        issuer.public_key(), child.signature, child.tbs_certificate_bytes,
+        child.signature_hash_algorithm,
+        error="attestation certificate chain signature verification failed",
+    )
 
 
 def _verify_ca_constraints(
@@ -152,10 +199,88 @@ def _verify_ca_constraints(
         )
 
 
+def _crl_validity_times(
+    crl: x509.CertificateRevocationList,
+) -> tuple[datetime, Optional[datetime]]:
+    last = getattr(crl, "last_update_utc", None)
+    if last is None:
+        last = crl.last_update  # type: ignore[assignment]
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+    nxt = getattr(crl, "next_update_utc", None)
+    if nxt is None:
+        raw_next = getattr(crl, "next_update", None)
+        if raw_next is not None:
+            nxt = (
+                raw_next if raw_next.tzinfo is not None
+                else raw_next.replace(tzinfo=timezone.utc)
+            )
+    return last, nxt
+
+
+def _load_crls(crls: Optional[Sequence[Any]]) -> list[tuple[Any, bytes]]:
+    parsed: list[tuple[x509.CertificateRevocationList, bytes]] = []
+    for raw in _normalize_crls(crls):
+        try:
+            crl = x509.load_der_x509_crl(raw)
+        except Exception as exc:  # noqa: BLE001 - malformed CRL
+            raise WebAuthnError(
+                "invalid certificate revocation list"
+            ) from exc
+        parsed.append((crl, raw))
+    return parsed
+
+
+def _check_certificate_revocation(
+    cert: x509.Certificate, issuer: x509.Certificate,
+    parsed_crls: Sequence[tuple[x509.CertificateRevocationList, bytes]],
+    policy: str, now: datetime,
+) -> bool:
+    covered = False
+    for crl, _der in parsed_crls:
+        if crl.issuer != issuer.subject:
+            continue
+        try:
+            _verify_public_key_signature(
+                issuer.public_key(), crl.signature, crl.tbs_certlist_bytes,
+                crl.signature_hash_algorithm,
+                error="certificate revocation list signature verification failed",
+            )
+        except WebAuthnError:
+            continue
+        if crl.get_revoked_certificate_by_serial_number(
+            cert.serial_number,
+        ) is not None:
+            raise WebAuthnError("attestation certificate is revoked")
+        last, nxt = _crl_validity_times(crl)
+        if last > now:
+            continue
+        if nxt is not None and now > nxt:
+            continue
+        covered = True
+    if policy == "required" and not covered:
+        raise WebAuthnError(
+            "attestation revocation status unavailable: no valid CRL for issuer"
+        )
+    return covered
+
+
 def verify_attestation_chain(
-    x5c_chain: Sequence[bytes], roots: Sequence[bytes],
+    x5c_chain: Sequence[bytes], roots: Sequence[bytes], *,
+    crls: Optional[Sequence[Any]] = None,
+    revocation_policy: str = "off",
 ) -> list[bytes]:
-    """Verify an x5c DER certificate chain against trusted root DER certs."""
+    """Verify an x5c DER certificate chain against trusted root DER certs.
+
+    ``revocation_policy``: ``off`` (default), ``if-present`` (check any
+    matching valid CRL and reject revoked certificates) or ``required``
+    (every non-root certificate must be covered by a current valid CRL).
+    """
+    revocation = str(revocation_policy or "off").strip().lower()
+    if revocation not in ("off", "if-present", "required"):
+        raise WebAuthnError(
+            f"invalid attestation revocation policy: {revocation_policy!r}"
+        )
     if not x5c_chain:
         raise WebAuthnError("attestation x5c chain is empty")
     certs: list[x509.Certificate] = []
@@ -181,16 +306,36 @@ def verify_attestation_chain(
             raise WebAuthnError("invalid trusted attestation root") from exc
     last = certs[-1]
     last_der = last.public_bytes(serialization.Encoding.DER)
+    matched_root: Optional[x509.Certificate] = None
+    root_is_last = False
     for root in root_certs:
         if last_der == root.public_bytes(serialization.Encoding.DER):
-            return [c.public_bytes(serialization.Encoding.DER) for c in certs]
+            root_is_last = True
+            break
         try:
             _verify_certificate_signed_by(last, root)
         except WebAuthnError:
             continue
         _verify_ca_constraints(root, ca_below=len(certs) - 1)
-        return [c.public_bytes(serialization.Encoding.DER) for c in certs]
-    raise WebAuthnError("attestation certificate chain is not trusted")
+        matched_root = root
+        break
+    if not root_is_last and matched_root is None:
+        raise WebAuthnError("attestation certificate chain is not trusted")
+    if revocation != "off":
+        parsed_crls = _load_crls(crls)
+        if not parsed_crls:
+            raise WebAuthnError(
+                "attestation revocation checking requires CRLs"
+            )
+        links = [(certs[i], certs[i + 1]) for i in range(len(certs) - 1)]
+        if matched_root is not None:
+            links.append((last, matched_root))
+        now = datetime.now(timezone.utc)
+        for child, issuer in links:
+            _check_certificate_revocation(
+                child, issuer, parsed_crls, revocation, now,
+            )
+    return [c.public_bytes(serialization.Encoding.DER) for c in certs]
 
 
 def b64url_encode(data: bytes) -> str:
@@ -570,6 +715,45 @@ def _verify_packed_attestation(
     return True, []
 
 
+def _attestation_verify_options(
+    attestation_policy: str,
+    attestation_roots: Optional[Sequence[Any]],
+    attestation_crls: Optional[Sequence[Any]],
+    revocation_policy: str,
+) -> tuple[str, str, list[Any], list[Any], dict[str, Any]]:
+    policy = str(attestation_policy or "none").strip().lower()
+    if policy not in ("none", "if-present", "required"):
+        raise WebAuthnError(f"invalid attestation policy: {attestation_policy!r}")
+    revocation = str(revocation_policy or "off").strip().lower()
+    if revocation not in ("off", "if-present", "required"):
+        raise WebAuthnError(
+            f"invalid attestation revocation policy: {revocation_policy!r}"
+        )
+    roots_input = list(attestation_roots or [])
+    crls_input = list(attestation_crls or [])
+    if revocation != "off":
+        if policy == "none":
+            raise WebAuthnError(
+                "attestation revocation policy requires attestation_policy "
+                "if-present or required"
+            )
+        if revocation == "required" and policy != "required":
+            raise WebAuthnError(
+                "attestation revocation policy required requires "
+                "attestation_policy required"
+            )
+        if not roots_input:
+            raise WebAuthnError(
+                "attestation revocation checking requires attestation_roots"
+            )
+        if not crls_input:
+            raise WebAuthnError(
+                "attestation revocation checking requires CRLs"
+            )
+    options = {"crls": crls_input, "revocation_policy": revocation}
+    return policy, revocation, roots_input, crls_input, options
+
+
 def verify_registration(
     credential: Mapping[str, Any], *, expected_challenge: str,
     expected_origin: str, rp_id: str, require_user_verification: bool = True,
@@ -578,6 +762,8 @@ def verify_registration(
     attestation_roots: Optional[Sequence[Any]] = None,
     allowed_formats: Optional[Sequence[str]] = None,
     allowed_aaguids: Optional[Sequence[str]] = None,
+    attestation_crls: Optional[Sequence[Any]] = None,
+    revocation_policy: str = "off",
 ) -> dict[str, Any]:
     """Verify navigator.credentials.create() output and return credential data.
 
@@ -585,11 +771,17 @@ def verify_registration(
     statements when present), ``if-present`` (validate x5c chains against
     ``attestation_roots`` whenever present) or ``required`` (require a
     supported certificate-chain attestation trusted by the configured roots).
+    ``revocation_policy``: ``off`` (default), ``if-present`` (apply supplied
+    matching CRLs and reject revoked certificates) or ``required`` (require a
+    current valid CRL covering every non-root chain certificate; also requires
+    ``attestation_policy="required"`` and at least one CRL).
     """
-    policy = str(attestation_policy or "none").strip().lower()
-    if policy not in ("none", "if-present", "required"):
-        raise WebAuthnError(f"invalid attestation policy: {attestation_policy!r}")
-    roots_input = list(attestation_roots or [])
+    policy, revocation, roots_input, _crls_input, chain_options = (
+        _attestation_verify_options(
+            attestation_policy, attestation_roots,
+            attestation_crls, revocation_policy,
+        )
+    )
     cid = credential_id(credential)
     client_data, client_data_raw = parse_client_data(
         credential, expected_type="webauthn.create",
@@ -641,6 +833,7 @@ def verify_registration(
     client_data_hash = hashlib.sha256(client_data_raw).digest()
     attestation_verified = False
     chain_trusted = False
+    revocation_checked = False
     if fmt == "none":
         if att_stmt:
             raise WebAuthnError("none attestation must have empty attStmt")
@@ -655,12 +848,18 @@ def verify_registration(
         )
         if x5c_chain:
             if policy in ("if-present", "required"):
-                verify_attestation_chain(x5c_chain, roots_input)
+                verify_attestation_chain(
+                    x5c_chain, roots_input, **chain_options,
+                )
                 chain_trusted = True
+                revocation_checked = revocation != "off"
             elif roots_input:
                 try:
-                    verify_attestation_chain(x5c_chain, roots_input)
+                    verify_attestation_chain(
+                        x5c_chain, roots_input, **chain_options,
+                    )
                     chain_trusted = True
+                    revocation_checked = revocation != "off"
                 except WebAuthnError:
                     chain_trusted = False
         elif policy == "required":
@@ -680,8 +879,11 @@ def verify_registration(
                 f"{fmt!r} is not supported for trust verification"
             )
         if policy == "if-present" and x5c_chain:
-            verify_attestation_chain(x5c_chain, roots_input)
+            verify_attestation_chain(
+                x5c_chain, roots_input, **chain_options,
+            )
             chain_trusted = True
+            revocation_checked = revocation != "off"
     return {
         "credential_id": cid,
         "public_key": cose_key,
@@ -698,6 +900,8 @@ def verify_registration(
         "attestation_verified": attestation_verified,
         "attestation_chain_trusted": chain_trusted,
         "attestation_policy": policy,
+        "attestation_revocation_policy": revocation,
+        "attestation_revocation_checked": revocation_checked,
         "client_data": client_data,
     }
 
