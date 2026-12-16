@@ -126,9 +126,28 @@ def _render_full(result: dict) -> str:
     lines = [f"# {result.get('title', '')} — {result.get('url', '')}\n"]
     for e in (result.get("elements") or [])[:25]:
         risk = f" ⚠{e['risk']}" if e.get("risk") else ""
-        lines.append(f"- `{e['ref']}` {e.get('tag')} {e.get('name', '')[:60]}{risk}")
+        states = e.get("states") or {}
+        state_bit = ""
+        if isinstance(states, dict) and states:
+            parts = [f"{k}={v}" for k, v in list(states.items())[:4]]
+            state_bit = " (" + ", ".join(parts) + ")"
+        lines.append(
+            f"- `{e['ref']}` {e.get('tag')} {e.get('name', '')[:60]}"
+            f"{state_bit}{risk}"
+        )
     if result.get("count", 0) > 25:
         lines.append(f"… and {result['count'] - 25} more")
+    ax = result.get("ax") if isinstance(result.get("ax"), dict) else {}
+    ax_text = str(ax.get("text") or result.get("ax_tree") or "")
+    if ax_text.strip():
+        cap = "\n".join(ax_text.splitlines()[:80])
+        if len(cap) > 3000:
+            cap = cap[:3000].rsplit("\n", 1)[0] + "\n… [AX truncated]"
+        lines.append(
+            f"\nComputed accessibility tree ({ax.get('nodes', '?')} nodes, "
+            f"{ax.get('interactive', '?')} interactive, "
+            f"source={ax.get('source', 'unknown')}):\n{cap}"
+        )
     if result.get("text"):
         lines.append(f"\nPage text (scrubbed):\n{result['text'][:600]}")
     security = result.get("security")

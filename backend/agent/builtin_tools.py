@@ -402,6 +402,9 @@ Title: {title}
 Tabs:
 {tabs}
 
+Accessibility tree (computed ARIA — roles/names/states/structure):
+{ax_tree}
+
 Interactive elements:
 {elements}
 
@@ -431,6 +434,26 @@ def _format_tabs(tabs) -> str:
             f"- {tab.get('id')}{flag} {(tab.get('title') or '')[:40]} — {tab.get('url') or ''}"
         )
     return "\n".join(lines)
+
+
+def _format_ax_for_prompt(state: dict, *, max_lines: int = 80,
+                           max_chars: int = 2600) -> str:
+    """Bounded computed-AX view for the browser_task planner prompt."""
+    ax = state.get("ax") if isinstance(state.get("ax"), dict) else {}
+    text = str(ax.get("text") or state.get("ax_tree") or "")
+    if not text.strip():
+        return "(no accessibility nodes)"
+    lines = text.splitlines()
+    omitted = 0
+    if len(lines) > max_lines:
+        omitted = len(lines) - max_lines
+        lines = lines[:max_lines]
+    out = "\n".join(lines)
+    if len(out) > max_chars:
+        out = out[:max_chars].rsplit("\n", 1)[0] + "\n… [AX truncated]"
+    elif omitted:
+        out += f"\n… and {omitted} more AX line(s)"
+    return out
 
 
 async def _security_snapshot(session) -> dict:
@@ -535,6 +558,7 @@ async def browser_task(
                 url=state.get("url") or url,
                 title=(state.get("title") or "")[:120],
                 tabs=_format_tabs(state.get("tabs")),
+                ax_tree=_format_ax_for_prompt(state),
                 elements="\n".join(lines) if lines else "(no interactive elements found)",
                 text=(state.get("text") or "")[:1500],
                 history="\n".join(history[-6:]) if history else "(none yet)",

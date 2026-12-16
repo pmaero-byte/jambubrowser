@@ -4,6 +4,28 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — computed accessibility-tree snapshots (G01, 2026-12-16)
+
+- **Playwright computed AX tree.** `PlaywrightPage.accessibility_snapshot()`
+  uses `page.aria_snapshot_json()`; `backend/modules/browser_ax.py`
+  normalises/bounds (`role`, `name`, `text`, `states`, `children`), renders a
+  compact text tree, counts nodes/interactive roles, reports truncation, and
+  PII-scrubs the tree+text. Catalog fallback when unavailable.
+- **Snapshot exposure.** Full session snapshots include `ax` + `ax_tree`
+  (`compact` ignores them); REST `GET /browser/sessions/{id}/accessibility`
+  added and `/ax-tree` adds `computed`; MCP full snapshot renders the computed
+  tree (80 lines / 3k chars) and element ARIA states; `browser_task` prompt
+  embeds bounded AX tree (80 lines / 2.6k chars).
+- **Catalog perception.** `SNAPSHOT_JS` adds `<summary>`, `contenteditable`,
+  and ARIA roles (menuitem/option/slider/switch/radio/treeitem/gridcell/
+  listbox/searchbox/menuitem*), plus `states` (expanded/selected/pressed/
+  checked/disabled/required/invalid/current/modal/haspopup/editable/readonly),
+  preserved and scrubbed by the session.
+- **Tests + benchmark.** `tests/test_browser_ax.py` (8 tests incl. live
+  Chromium `/aria` fixture checks); scripted benchmark **16/16 core, 3/3
+  safety, 2/2 probes**, 24 core actions, p50/p95 125/389 ms, 3.69 s total
+  (synthetic tokens 35,123, +7.8% from AX prompt).
+
 ### Added — tabs/popups, storage_state in/out, encrypted named profiles (2026-12-16)
 
 - **Tab/popup registry.** `PlaywrightPage` registers `tab1…` and adopts

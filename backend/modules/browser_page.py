@@ -1308,6 +1308,40 @@ class PlaywrightPage:
             raw["tabs"] = await self.tabs()
         return raw
 
+    async def accessibility_snapshot(self, *, boxes: bool = False,
+                                     depth: Optional[int] = None,
+                                     max_nodes: int = 300) -> Optional[dict]:
+        """Computed accessibility tree via Playwright ``aria_snapshot_json``.
+
+        Returns a normalised, bounded dict (role/name/text/states/children) or
+        None when the adapter/driver cannot expose a computed AX tree.
+        """
+        from backend.modules.browser_ax import normalize_aria_snapshot
+
+        fn = getattr(self._page, "aria_snapshot_json", None)
+        if not callable(fn):
+            locator_fn = getattr(self._page, "locator", None)
+            if callable(locator_fn):
+                try:
+                    locator = locator_fn("body")
+                    fn = getattr(locator, "aria_snapshot_json", None)
+                except Exception:
+                    fn = None
+        if not callable(fn):
+            return None
+        kwargs: dict = {"boxes": bool(boxes)}
+        if depth is not None:
+            kwargs["depth"] = int(depth)
+        try:
+            try:
+                raw = await fn(**kwargs)
+            except TypeError:
+                raw = await fn()
+            return normalize_aria_snapshot(raw, max_nodes=max_nodes)
+        except Exception:
+            log.debug("aria_snapshot_json unavailable/failed", exc_info=True)
+            return None
+
     async def _snapshot_frames(self, frames: list) -> dict:
         """Collect one catalog across same-process frames with continuing refs.
 
@@ -2095,12 +2129,24 @@ _ACCNAME_JS = r"""
 SNAPSHOT_JS = ("""
 ([start]) => {
   const out = {url: location.href, title: document.title, elements: [], text: ""};""" + _ACCNAME_JS + r"""
-  const TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
-  const ROLES = new Set(['button', 'link', 'checkbox', 'tab', 'textbox', 'combobox']);
+  const TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+  const ROLES = new Set([
+    'button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'textbox',
+    'searchbox', 'combobox', 'listbox', 'option', 'menuitem',
+    'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem',
+    'gridcell'
+  ]);
   let i = start || 0;
   let truncated = false;
-  const interactive = (el) => TAGS.has(el.tagName)
-    || ROLES.has((el.getAttribute('role') || '').toLowerCase());
+  const interactive = (el) => {
+    if (TAGS.has(el.tagName)) return true;
+    if (ROLES.has((el.getAttribute('role') || '').toLowerCase())) return true;
+    if (el.hasAttribute && el.hasAttribute('contenteditable')
+        && (el.getAttribute('contenteditable') || '').toLowerCase() !== 'false') {
+      return true;
+    }
+    return false;
+  };
   // Refs are positional and issued once per snapshot. Clearing every
   // previous ref before issuing new ones is what makes a stale ref fail
   // instead of silently resolving to whatever now sits in that position.
@@ -2128,13 +2174,32 @@ SNAPSHOT_JS = ("""
     const style = window.getComputedStyle(el);
     const visible = rect.width > 0 && rect.height > 0
                     && style.visibility !== 'hidden' && style.display !== 'none';
+    const states = {};
+    const stateAttrs = ['aria-expanded', 'aria-selected', 'aria-pressed',
+      'aria-checked', 'aria-disabled', 'aria-required', 'aria-invalid',
+      'aria-current', 'aria-modal', 'aria-haspopup', 'aria-autocomplete'];
+    for (const attr of stateAttrs) {
+      const rawState = el.getAttribute(attr);
+      if (rawState === null || rawState === '') continue;
+      const key = attr.slice(5);
+      states[key] = rawState === 'true' ? true : (rawState === 'false' ? false : rawState);
+    }
+    if (!secret) {
+      if (type === 'checkbox' || type === 'radio') states.checked = !!el.checked;
+      if (el.disabled) states.disabled = true;
+      if (el.required) states.required = true;
+      if (el.readOnly) states.readonly = true;
+      if (el.tagName === 'SUMMARY') states.expanded = !!(el.parentElement && el.parentElement.open);
+      if (el.getAttribute('contenteditable') !== null) states.editable = true;
+    }
     out.elements.push({
       ref, tag: el.tagName.toLowerCase(),
       role: el.getAttribute('role') || '', type,
-      name, href: el.href || '',
+      name, href: secret ? '' : (el.href || ''),
       value: secret ? '' : (typeof el.value === 'string' ? el.value.slice(0, 200) : ''),
       visible, disabled: !!el.disabled, checked: !!el.checked,
       shadow: !!shadow,
+      ...(Object.keys(states).length ? {states: states} : {}),
     });
     if (out.elements.length >= %d) { truncated = true; return true; }
     return false;

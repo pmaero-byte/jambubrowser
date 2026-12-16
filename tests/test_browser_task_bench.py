@@ -153,6 +153,7 @@ class TestPromptParsingAndScriptedProvider:
             goal="Find the code", url="http://127.0.0.1:1234/p",
             title="Page Title",
             tabs="- tab1 [active] — http://127.0.0.1:1234/p",
+            ax_tree="- main:\n  - button \"Show details\"",
             elements="- @e1 button Show details\n- @e2 input Search products",
             text="Warranty code: KITE-77",
             history="#1 click @e1: open",
@@ -169,6 +170,7 @@ class TestPromptParsingAndScriptedProvider:
             "id": "tab1", "active": True, "popup": False,
             "title": "", "url": "http://127.0.0.1:1234/p",
         }]
+        assert "button \"Show details\"" in view["ax_tree"]
 
     def test_scripted_provider_emits_action_json(self):
         from backend.bench.browser_tasks import ScriptedProvider, all_tasks

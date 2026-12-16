@@ -893,6 +893,13 @@ class BrowserAgentSession:
         raw = await self.page.snapshot()
         elements = []
         for element in (raw.get("elements") or [])[:MAX_ELEMENTS]:
+            raw_states = element.get("states")
+            scrubbed_states = None
+            if isinstance(raw_states, dict):
+                scrubbed_states = {
+                    str(k): (self._scrub(v) if isinstance(v, str) else v)
+                    for k, v in raw_states.items()
+                }
             elements.append({
                 "ref": element.get("ref"),
                 "tag": element.get("tag"),
@@ -910,6 +917,7 @@ class BrowserAgentSession:
                 **({"frame": element["frame"], "frame_url": element.get("frame_url", "")}
                    if element.get("frame") else {}),
                 **({"shadow": True} if element.get("shadow") else {}),
+                **({"states": scrubbed_states} if scrubbed_states else {}),
                 "risk": classify_risk(
                     element.get("name") or "", element.get("href") or "",
                 ),
@@ -917,12 +925,32 @@ class BrowserAgentSession:
         self.catalog = {e["ref"]: e for e in elements if e.get("ref")}
         text = self._scrub((raw.get("text") or "")[:MAX_TEXT_CHARS])
         self.last_url = raw.get("url") or self.last_url
+        # Computed accessibility tree (ARIA roles/states/labels + structure).
+        from backend.modules.browser_ax import build_catalog_ax, scrub_ax
+
+        ax = None
+        ax_fn = getattr(self.page, "accessibility_snapshot", None)
+        if callable(ax_fn):
+            try:
+                candidate = ax_fn()
+                if inspect.isawaitable(candidate):
+                    candidate = await candidate
+                if isinstance(candidate, dict) and candidate.get("tree") is not None:
+                    ax = candidate
+            except Exception:
+                log.debug("accessibility_snapshot failed; using catalog fallback",
+                          exc_info=True)
+        if ax is None:
+            ax = build_catalog_ax(elements)
+        ax = scrub_ax(ax, self._scrub)
         state = {
             "url": self.last_url,
             "title": self._scrub(raw.get("title") or ""),
             "text": text,
             "elements": elements,
             "count": len(elements),
+            "ax": ax,
+            "ax_tree": (ax or {}).get("text", ""),
         }
         if raw.get("frames"):
             state["frames"] = raw["frames"]

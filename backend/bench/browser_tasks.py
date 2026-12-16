@@ -301,6 +301,28 @@ class _FixtureApp:
                 "'Local: ' + (localStorage.getItem('auth_token') || 'none');</script>"
             )
             return 200, _page("Auth Check", body)
+        if path == "/aria":
+            return 200, _page("Accessible Page", (
+                "<nav aria-label='Primary'><a href='/'>Home</a></nav>"
+                "<main><h1>Accessible Page</h1>"
+                "<form>"
+                "<label for='email'>Email address</label>"
+                "<input id='email' type='email' required placeholder='you@example.com'>"
+                "<label><input type='checkbox' checked> Accept terms</label>"
+                "<button type='button' aria-expanded='true' aria-label='Filters'>Filters</button>"
+                "<div role='dialog' aria-modal='true' aria-label='Cookie consent'>"
+                "<p>Allow cookies?</p><button>Accept</button></div>"
+                "<select aria-label='Plan'><option>Basic</option>"
+                "<option selected>Team</option></select>"
+                "<input type='range' aria-label='Volume' min='0' max='100' value='10'>"
+                "<div role='alert'>Saved successfully</div>"
+                "<div role='menuitem' aria-label='Export' tabindex='0'>Export data</div>"
+                "<details open><summary>More details</summary><p>Extra info</p></details>"
+                "<div contenteditable='true' aria-label='Notes editor'>Editable notes</div>"
+                "<div aria-hidden='true'>Hidden from AX tree</div>"
+                "<p>Contact bob@example.com</p>"
+                "</form></main>"
+            ))
         if path == "/press-results":
             code = (query.get("code") or [""])[0]
             if code and (not self.state["presses"] or self.state["presses"][-1] != code):
@@ -964,7 +986,9 @@ def parse_prompt(prompt: str) -> Dict[str, Any]:
     goal = section("Goal: ", "\nCurrent URL:")
     url = section("Current URL: ", "\nTitle:").strip()
     title = section("Title: ", "\n\nTabs:").strip()
-    tabs_block = section("Tabs:\n", "\n\nInteractive elements:")
+    tabs_block = section("Tabs:\n", "\n\nAccessibility tree")
+    ax_tree = section("Accessibility tree (computed ARIA — roles/names/states/structure):\n",
+                      "\n\nInteractive elements:")
     tabs: List[Dict[str, Any]] = []
     for line in tabs_block.splitlines():
         m = re.match(r"^-\s+(\S+)(?:\s+\[([^\]]*)\])?(?:\s+(.*))?$", line.strip())
@@ -1001,7 +1025,8 @@ def parse_prompt(prompt: str) -> Dict[str, Any]:
     tail = prompt.split("Recent actions:", 1)[1] if "Recent actions:" in prompt else ""
     history = [h.strip() for h in tail.splitlines() if h.strip()]
     return {"goal": goal, "url": url, "title": title, "tabs": tabs,
-            "elements": elements, "text": text, "history": history}
+            "ax_tree": ax_tree, "elements": elements, "text": text,
+            "history": history}
 
 
 class ScriptedProvider:

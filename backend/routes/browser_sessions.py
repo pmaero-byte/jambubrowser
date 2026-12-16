@@ -750,7 +750,26 @@ async def ax_tree(session_id: str):
     focused = await session.focused_ref()
     tree = session.ax_tree_text(state, focused_ref=focused)
     elements = state.get("elements") or []
-    return {"session_id": session_id, "url": state.get("url", ""), "title": state.get("title", ""), "ax_tree": tree, "count": len(elements), "focused_ref": focused}
+    return {"session_id": session_id, "url": state.get("url", ""),
+            "title": state.get("title", ""), "ax_tree": tree,
+            "computed": state.get("ax"),
+            "count": len(elements), "focused_ref": focused}
+
+
+@router.get("/{session_id}/accessibility")
+async def accessibility_tree(session_id: str):
+    """Computed accessibility tree (ARIA roles/names/states/structure)."""
+    session = _get(session_id)
+    try:
+        state = await session.snapshot()
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+    ax = state.get("ax") or {}
+    return {"session_id": session_id, "url": state.get("url", ""),
+            "title": state.get("title", ""), "accessibility": ax,
+            "ax": ax, "ax_tree": ax.get("text") or state.get("ax_tree") or "",
+            "nodes": ax.get("nodes", 0), "interactive": ax.get("interactive", 0),
+            "roles": ax.get("roles", []), "source": ax.get("source", "unknown")}
 
 @router.post("/{session_id}/act-by-ref")
 async def act_by_ref(session_id: str, req: GreenwichActRequest):

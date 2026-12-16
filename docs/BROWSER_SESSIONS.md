@@ -61,6 +61,27 @@ same scrubbed state, after the same allowlist and approval rails — and it
 reports what it dropped (`truncated`, `omitted`, `hint`, `tokens_estimate`)
 rather than trimming silently.
 
+## Computed accessibility tree (ARIA roles/states/labels + structure)
+
+A full snapshot includes the browser's computed accessibility tree via
+Playwright `aria_snapshot_json()`:
+
+- `ax`: `{source, tree, text, nodes, interactive, roles, truncated,
+  text_truncated}` — nodes are `{role, name, text, states, children}`, bounded
+  (300 nodes / 12k text chars) and PII-scrubbed.
+- `ax_tree`: the compact indented text rendering (e.g.
+  `- textbox "Email address" [placeholder=you@example.com, required]`,
+  `- checkbox "Accept terms" [checked]`, `- button "Filters" [expanded]`).
+- Compact projections omit `ax`/`ax_tree` to keep the token budget small.
+- Dedicated endpoint: `GET /browser/sessions/{id}/accessibility`;
+  `GET /browser/sessions/{id}/ax-tree` keeps the catalog tree and adds
+  `computed`. The interactive catalog also recognises `<summary>`,
+  `contenteditable` and ARIA widgets (`menuitem`, `option`, `slider`, `switch`,
+  `radio`, `treeitem`, `gridcell`, `listbox`, `searchbox`, …) and exposes
+  computed `states` on elements.
+- `browser_task` embeds a bounded computed AX tree (80 lines / 2.6k chars) in
+  its planner prompt; the MCP full snapshot render includes it too.
+
 ## The rails (what prompt injection cannot do)
 
 | Rail | Behaviour |
@@ -70,7 +91,7 @@ rather than trimming silently.
 | **Single egress mode** | `offline` (default) allows loopback only; `local` adds RFC1918/ULA private addresses; `online` is explicit public internet. The mode is enforced in navigation, page requests, redirects, WebSockets and `api` steps. Metadata/link-local addresses are blocked in every mode. |
 | **Request-level network policy** | Every page request is intercepted through Playwright routing: subresources, `fetch`/XHR, redirects, API steps, and WebSockets are checked against the same allowlist. Unsafe protocols, disallowed hosts, and private-IP DNS rebinding are aborted. The session info and flow report include a bounded policy report. |
 | **Approval gates** | Sessions can require `approve=true` for input actions; a risk classifier (buy/pay/delete/send/transfer/subscribe/confirm…) **always** requires approval, even when the session doesn't — "Delete account" cannot be clicked by an injected instruction. |
-| **PII scrubbing** | Snapshot text, element names and hrefs pass through the shared `PIIDetector` before an agent sees them (`scrub_pii: false` opts out). Password, OTP and payment-card values are always masked at the snapshot layer. |
+| **PII scrubbing** | Snapshot text, element names and hrefs, and the computed accessibility tree pass through the shared `PIIDetector` before an agent sees them (`scrub_pii: false` opts out). Password, OTP and payment-card values are always masked at the snapshot layer. |
 | **Ref integrity** | Every snapshot clears stale `data-jambu-ref` attributes; immediately before dispatch the session compares the live tag/name with the catalog and returns `stale_ref` if the element moved or changed. |
 | **Receipts** | Every step — including refusals — is appended with `outcome: ok/blocked/reverted`, hash-chained via MeshPay's JS-faithful serializer. The log has a Merkle root and can be signed into a verifiable evidence bundle. |
 | **Resource bounds** | Max sessions, 15-minute TTL, max steps and elements per snapshot. |
