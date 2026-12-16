@@ -28,6 +28,10 @@ Two protocol eras are served on the same endpoint:
 | `GET /.well-known/oauth-authorization-server` | public | RFC 8414 Authorization Server Metadata |
 | `GET /.well-known/openid-configuration` | public | OIDC Discovery alias of the above |
 | `GET/POST /oauth/authorize` | public (PKCE/consent) | Built-in OAuth 2.1 authorization endpoint (login/consent page; POST `action=login`, `decision=approve\|deny`) |
+| `GET/POST /oauth/signup` | public (when enabled) | Local self-signup form; POST creates pending email-verified account |
+| `GET /oauth/verify` | public (token) | Consumes signup verification token and activates the account |
+| `GET/POST /oauth/forgot` | public (when enabled) | Password-reset request form (generic response, emailed token) |
+| `GET/POST /oauth/reset` | public (token) | Password-reset form and single-use token consumption |
 | `GET /oauth/oidc/start` | public (PKCE/consent) | Starts upstream OIDC federation login (redirects to the provider) |
 | `GET /oauth/oidc/callback` | public | Upstream OIDC callback: validates state/code/ID token, sets session, resumes consent |
 | `POST /oauth/token` | public (client auth) | Authorization code + PKCE, refresh rotation, client credentials |
@@ -350,13 +354,51 @@ optional upstream OIDC federation):
   accounts remain unaffected; state persists in SQLite across workers/restarts.
   `user unlock --username` (or `set_user_password`, `disable`, `delete`)
   clears lockout; `status` reports `locked_accounts`.
-- **Identity scope:** built-in local accounts have no self-signup UI,
-  password-reset email, WebAuthn/passkeys or centralized identity federation
-  beyond upstream OIDC; TOTP MFA with hashed single-use recovery codes and
-  per-account lockout is available for local accounts, while enterprise
-  SSO/MFA via upstream OIDC federation is above. Multi-tenant deployments can
-  still delegate wholly to an external issuer with `JAMBU_MCP_ISSUER` while
-  keeping resource-server JWT validation active.
+- **Local self-signup with email verification:** disabled by default; set
+  `JAMBU_OAUTH_SIGNUP_ENABLED=1` to expose `/oauth/signup` and account links on
+  the login page (login is then required even with zero users). GET renders a
+  username/email/password/confirm form; POST validates and stores only a
+  pending row in `oauth_signup_tokens` (username, normalized lowercase email,
+  PBKDF2 password hash, hashed single-use 256-bit verification token, TTL
+  `JAMBU_OAUTH_VERIFY_TTL` default 86400 s) — no user account exists until the
+  emailed link is consumed. Submitting the same pending signup again rotates
+  the token (old link invalid); a colliding existing user or different pending
+  email/username returns 409; invalid fields return 400. `GET
+  /oauth/verify?token=…` atomically consumes the token and inserts the verified
+  account with its email; reuse, tampering, expiry or collision return 400.
+  Email delivery uses `JAMBU_OAUTH_EMAIL_BACKEND=console` (explicit dev log
+  backend; token appears in INFO log) or `smtp` (`JAMBU_OAUTH_SMTP_HOST` etc.,
+  STARTTLS on by default, optional login, timeout default 10 s); an unconfigured
+  backend returns 503 and failed sends delete the pending token. Links use
+  `JAMBU_OAUTH_EMAIL_LINK_BASE` when set, else the request origin (respecting
+  forwarded headers).
+- **Password reset (single-use emailed token + session invalidation):**
+  disabled by default; set `JAMBU_OAUTH_PASSWORD_RESET_ENABLED=1` to expose
+  `/oauth/forgot` (GET form, POST generic response — unknown, disabled,
+  federated and emailless accounts are silent, avoiding account enumeration).
+  Matching local accounts with an email receive a link to
+  `/oauth/reset?token=…`; only a salted/hashed single-use token is stored in
+  `oauth_password_reset_tokens` (TTL `JAMBU_OAUTH_RESET_TTL` default 1800 s;
+  requesting a new reset invalidates older tokens). GET renders the new-password
+  form (invalid/used/expired token returns 400); POST validates password and
+  confirmation, consumes the token atomically, updates the PBKDF2 password
+  hash, increments the per-user `session_epoch` (invalidating every existing
+  signed session cookie immediately), and clears pending MFA challenges,
+  recovery codes, login lockout and remaining reset tokens. TOTP enrollment
+  remains enabled (the next login still requires MFA); expired/replayed/
+  tampered tokens fail with 400. `user set-email --username … --email …` sets a
+  verified contact email for admin-created accounts (rejects invalid/duplicate
+  emails and federated users); `user list`/status expose the email, and status
+  reports `signup_enabled`/`password_reset_enabled`/`email_backend`.
+- **Identity scope:** built-in local accounts support optional self-signup with
+  email-token verification, password reset, TOTP MFA with hashed recovery codes
+  and per-account lockout; upstream OIDC federation covers enterprise SSO/MFA.
+  No WebAuthn/passkeys, email templates/change-email flow, separate resend
+  endpoint (repeat signup rotates), CAPTCHA or per-IP signup/reset throttling
+  are implemented; deployments should keep signup/reset disabled unless email
+  delivery and public URL are configured. Multi-tenant deployments can still
+  delegate wholly to an external issuer with `JAMBU_MCP_ISSUER` while keeping
+  resource-server JWT validation active.
 
 ## Environment variables
 
@@ -400,6 +442,17 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_LOGIN_MAX_ATTEMPTS` | Failed password/MFA attempts before account lockout (default 5) |
 | `JAMBU_OAUTH_LOGIN_WINDOW_SECONDS` | Failure-count window before reset (default 300) |
 | `JAMBU_OAUTH_LOGIN_LOCKOUT_SECONDS` | Account lockout duration after threshold (default 900) |
+| `JAMBU_OAUTH_SIGNUP_ENABLED` | `1`/`true` to enable local `/oauth/signup` self-signup (default off) |
+| `JAMBU_OAUTH_PASSWORD_RESET_ENABLED` | `1`/`true` to enable `/oauth/forgot` + `/oauth/reset` (default off) |
+| `JAMBU_OAUTH_EMAIL_BACKEND` | `console` (explicit dev log) or `smtp` (auto if `JAMBU_OAUTH_SMTP_HOST` set); unset/other when no SMTP => 503 |
+| `JAMBU_OAUTH_SMTP_HOST` / `JAMBU_OAUTH_SMTP_PORT` | SMTP server host / port (default 587) |
+| `JAMBU_OAUTH_SMTP_USER` / `JAMBU_OAUTH_SMTP_PASSWORD` | Optional SMTP AUTH login credentials |
+| `JAMBU_OAUTH_SMTP_FROM` | Sender address (default SMTP user or `no-reply@localhost`) |
+| `JAMBU_OAUTH_SMTP_STARTTLS` | `1` default; set `0`/`false`/`no`/`off` to disable STARTTLS |
+| `JAMBU_OAUTH_SMTP_TIMEOUT` | SMTP connection timeout seconds (default 10) |
+| `JAMBU_OAUTH_EMAIL_LINK_BASE` | Public origin used in emailed verify/reset links (default request origin) |
+| `JAMBU_OAUTH_VERIFY_TTL` | Signup verification token lifetime seconds (default 86400) |
+| `JAMBU_OAUTH_RESET_TTL` | Password-reset token lifetime seconds (default 1800) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
 | `JAMBU_MCP_SCOPES` | Comma-separated `scopes_supported` override |
@@ -538,3 +591,12 @@ the tool names.
   token issuance, password lockout threshold/window/expiry/per-account
   isolation/admin reset, MFA-failure lockout blocking existing and new
   challenges, unlock, and success clearing throttle state.
+  `tests/test_mcp_oauth_signup_reset.py` (7 tests) covers disabled-by-default
+  routes/links, signup form validation + unconfigured/console/failed email
+  backends, SMTP delivery call/headers/STARTTLS/login, pending signup
+  hash/token storage without plaintext, token rotation on resend, single-use
+  verification, duplicate/collision/expiry handling, verified-account full
+  OAuth login → MCP token use, generic forgot-password response, single-use
+  reset token validation/replay/expiry, password update + session-epoch
+  invalidation, MFA recovery-code/throttle clearing on reset, CLI set-email
+  validation/redaction and status flags.

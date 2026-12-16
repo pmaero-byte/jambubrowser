@@ -4,6 +4,36 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — local self-signup with email verification + password reset (2026-12-17)
+
+- **Self-signup (`backend/mcp_oauth_server.py`, `backend/mcp_http.py`).**
+  Opt-in `JAMBU_OAUTH_SIGNUP_ENABLED=1` exposes `GET/POST /oauth/signup` and
+  login-page links. Validated signup stores only a pending row in
+  `oauth_signup_tokens` (PBKDF2 password hash, normalized email, hashed
+  single-use 256-bit token, TTL `JAMBU_OAUTH_VERIFY_TTL` default 24 h); no
+  account exists until `GET /oauth/verify?token=…` atomically consumes the
+  token and creates the verified account. Resubmitting pending signup rotates
+  the token; duplicate/collision/expired/replayed tokens are rejected. Email
+  delivery supports explicit `console` dev logging or SMTP
+  (`JAMBU_OAUTH_SMTP_*`, STARTTLS default on, optional auth); unconfigured
+  backend returns 503 and failed sends remove the pending token. Emailed links
+  use `JAMBU_OAUTH_EMAIL_LINK_BASE` or request origin.
+- **Password reset.** Opt-in `JAMBU_OAUTH_PASSWORD_RESET_ENABLED=1` exposes
+  `/oauth/forgot` (generic non-enumerating response; only local accounts with
+  email receive mail) and `/oauth/reset` (GET form, POST single-use hashed
+  token `oauth_password_reset_tokens`, TTL `JAMBU_OAUTH_RESET_TTL` default
+  30 min). Consuming a token updates the password, increments per-user
+  `session_epoch` (invalidating all existing signed session cookies
+  immediately), clears pending MFA challenges, recovery codes, login lockout
+  and other reset tokens; TOTP stays enabled. Expired/replayed/tampered tokens
+  fail 400. Session cookies now embed/check `session_epoch`; admin password
+  changes also bump it. CLI `user set-email --username … --email …` sets a
+  verified email on local accounts (duplicate/invalid/federated rejected), and
+  status adds `signup_enabled`/`password_reset_enabled`/`email_backend`.
+- **Tests + docs.** New `tests/test_mcp_oauth_signup_reset.py` (7 tests);
+  full backend suite **3199 passed, 15 skipped, 0 failed**; docs updated in
+  `docs/MCP_REMOTE.md`; workflow includes signup/reset tests.
+
 ### Added — TOTP recovery codes + per-account login throttling/lockout (2026-12-16)
 
 - **Hashed single-use recovery codes (`backend/mcp_oauth_server.py`).**

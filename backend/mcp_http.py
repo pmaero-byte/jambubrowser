@@ -50,12 +50,16 @@ from backend.mcp_oauth import (
     supported_scopes,
 )
 from backend.mcp_oauth_server import authorize as oauth_authorize
+from backend.mcp_oauth_server import forgot_password as oauth_forgot_password
 from backend.mcp_oauth_server import jwks as oauth_jwks
 from backend.mcp_oauth_server import logout as oauth_logout
 from backend.mcp_oauth_server import oidc_callback as oauth_oidc_callback
 from backend.mcp_oauth_server import oidc_start as oauth_oidc_start
+from backend.mcp_oauth_server import reset_password as oauth_reset_password
 from backend.mcp_oauth_server import revoke as oauth_revoke
+from backend.mcp_oauth_server import signup as oauth_signup
 from backend.mcp_oauth_server import token as oauth_token
+from backend.mcp_oauth_server import verify_email as oauth_verify_email
 
 log = logging.getLogger("jambu.mcp.http")
 
@@ -387,6 +391,10 @@ def build_app() -> Starlette:
             Route("/.well-known/oauth-authorization-server", oauth_authorization_server),
             Route("/.well-known/openid-configuration", oauth_authorization_server),
             Route("/oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
+            Route("/oauth/signup", oauth_signup, methods=["GET", "POST"]),
+            Route("/oauth/verify", oauth_verify_email, methods=["GET"]),
+            Route("/oauth/forgot", oauth_forgot_password, methods=["GET", "POST"]),
+            Route("/oauth/reset", oauth_reset_password, methods=["GET", "POST"]),
             Route("/oauth/oidc/start", oauth_oidc_start, methods=["GET"]),
             Route("/oauth/oidc/callback", oauth_oidc_callback, methods=["GET"]),
             Route("/oauth/token", oauth_token, methods=["POST"]),
@@ -434,6 +442,34 @@ def card_routes():
     @router.post("/oauth/authorize")
     async def _oauth_authorize_post(request: Request):
         return await oauth_authorize(request)
+
+    @router.get("/oauth/signup")
+    async def _oauth_signup_get(request: Request):
+        return await oauth_signup(request)
+
+    @router.post("/oauth/signup")
+    async def _oauth_signup_post(request: Request):
+        return await oauth_signup(request)
+
+    @router.get("/oauth/verify")
+    async def _oauth_verify(request: Request):
+        return await oauth_verify_email(request)
+
+    @router.get("/oauth/forgot")
+    async def _oauth_forgot_get(request: Request):
+        return await oauth_forgot_password(request)
+
+    @router.post("/oauth/forgot")
+    async def _oauth_forgot_post(request: Request):
+        return await oauth_forgot_password(request)
+
+    @router.get("/oauth/reset")
+    async def _oauth_reset_get(request: Request):
+        return await oauth_reset_password(request)
+
+    @router.post("/oauth/reset")
+    async def _oauth_reset_post(request: Request):
+        return await oauth_reset_password(request)
 
     @router.post("/oauth/token")
     async def _oauth_token(request: Request):
