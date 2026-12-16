@@ -1171,7 +1171,7 @@ real-model `browser_task` pass@1 remains blocked by provider HTTP 402.
   `.github/workflows/test.yml` on `ubuntu-22.04` installing `iproute2`, applying
   the unprivileged-userns sysctl workaround, and running the isolation tests
   plus OIDC/multiuser OAuth tests. On this macOS host the two Linux tests are
-  skipped; the GitHub Actions job has not been executed from this host.
+  skipped; the GitHub Actions job later passed remotely (see §25).
 
 **Tests + evidence.**
 
@@ -1229,9 +1229,8 @@ VM in §24. Real-model `browser_task` pass@1 remains blocked by provider HTTP
 - Inside the same Linux container, OAuth tests passed: **23 passed**
   (OIDC/multiuser/built-in AS) before TOTP, and **29 passed** across
   OIDC/multiuser/built-in AS/TOTP after the TOTP tranche.
-- The GitHub Actions `kernel-isolation-linux` job itself was not observed
-  remotely from this host; the equivalent live tests were executed locally on
-  the Linux kernel instead.
+- The GitHub Actions `kernel-isolation-linux` job was subsequently observed
+  passing remotely on `ubuntu-22.04` (see §25).
 
 **TOTP multi-factor authentication (`backend/mcp_oauth_server.py`).**
 
@@ -1280,10 +1279,9 @@ no self-signup UI, password-reset email or WebAuthn/passkeys; TOTP recovery
 codes and per-account login lockout are added in §25. TOTP secrets and signing
 private keys are stored in local SQLite without HSM/KMS encryption; upstream
 ID token `email_verified` is still not enforced beyond optional domain
-allowlist. The GitHub Actions `kernel-isolation-linux` job has not been
-observed remotely (live Linux tests passed on a local Linux VM). Real-model
-`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
-balance.
+allowlist. The GitHub Actions `kernel-isolation-linux` job was later observed
+passing remotely on `ubuntu-22.04` (see §25). Real-model `browser_task` pass@1
+remains blocked by provider HTTP 402 insufficient balance.
 
 ---
 
@@ -1333,6 +1331,13 @@ balance.
 
 **Tests + evidence.**
 
+- **Remote CI evidence:** draft PR #2 run
+  [49871621846](https://github.com/pmaero-byte/jambubrowser/actions/runs/49871621846)
+  (commit `49779b0`, job `153683060696`, `ubuntu-22.04`) passed **success**:
+  egress **9 passed, 1 skipped** (both live Linux netns tests passed on the
+  GitHub runner) and OAuth/OIDC/TOTP/recovery **23 passed** in 14.85 s. Other
+  legacy workflow jobs (backend matrix/frontend/lint/audit) remain red on this
+  branch as on `main`; the dedicated job is green.
 - New `tests/test_mcp_oauth_recovery_throttle.py` — **5 passed**: salted-hash
   storage without plaintext, formatting/normalization/single-use/reuse
   rejection/regeneration/clear/password-change invalidation/TOTP-disable
@@ -1356,7 +1361,6 @@ lockout is keyed only per account, so an attacker who knows a username can
 intentionally lock it for the lockout duration; there is no per-IP/global rate
 limit and no CAPTCHA. Password-change/TOTP-disable clears recovery codes, so
 users must regenerate them via admin/CLI. The remote GitHub Actions
-`kernel-isolation-linux` job has still not been observed from this host (live
-Linux netns tests passed locally on a Linux VM in §24). Real-model
-`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
-balance.
+`kernel-isolation-linux` job is now observed passing on `ubuntu-22.04`; the
+other legacy CI jobs remain red (pre-existing). Real-model `browser_task`
+pass@1 remains blocked by provider HTTP 402 insufficient balance.

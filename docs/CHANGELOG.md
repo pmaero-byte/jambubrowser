@@ -30,7 +30,11 @@ All notable changes to Jambubrowser.
   lockout; `status` exposes `locked_accounts`.
 - **Tests + docs.** New `tests/test_mcp_oauth_recovery_throttle.py` (5 tests);
   full backend suite **3192 passed, 15 skipped, 0 failed**; docs updated in
-  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §25.
+  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §25. Remote GitHub
+  Actions `kernel-isolation-linux` job (PR #2 run 49871621846, job 153683060696,
+  ubuntu-22.04) passed with egress **9 passed, 1 skipped** and
+  OAuth/OIDC/TOTP/recovery **23 passed**; workflow updated to include
+  TOTP/recovery tests.
 
 ### Added — TOTP MFA + live Linux netns validation (2026-12-16)
 

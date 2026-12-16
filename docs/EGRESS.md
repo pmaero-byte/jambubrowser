@@ -191,10 +191,12 @@ Before that sysctl, non-root `unshare --net --map-root-user` failed with
 `write failed /proc/self/uid_map: Operation not permitted` because Ubuntu
 24.04's AppArmor restriction blocks unprivileged user namespaces; the CI job
 uses `ubuntu-22.04` plus the same sysctl workaround. The dedicated
-`kernel-isolation-linux` GitHub Actions job was not observed from this host,
-but the same two netns tests pass live on Linux. On macOS they remain skipped
-(local macOS run: 8 passed, 2 skipped). `sandbox-exec` is the platform tool
-present on macOS. Default `off` keeps existing behavior unchanged.
+`kernel-isolation-linux` GitHub Actions job has also been observed passing
+remotely on `ubuntu-22.04` (run 49871621846, job 153683060696): egress
+**9 passed, 1 skipped** (both Linux netns tests passed live on the runner) and
+OAuth/OIDC/TOTP/recovery **23 passed**. On macOS they remain skipped (local
+macOS run: 8 passed, 2 skipped). `sandbox-exec` is the platform tool present
+on macOS. Default `off` keeps existing behavior unchanged.
 
 ---
 
