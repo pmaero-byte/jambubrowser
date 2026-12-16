@@ -32,7 +32,10 @@ All notable changes to Jambubrowser.
   status adds `signup_enabled`/`password_reset_enabled`/`email_backend`.
 - **Tests + docs.** New `tests/test_mcp_oauth_signup_reset.py` (7 tests);
   full backend suite **3199 passed, 15 skipped, 0 failed**; docs updated in
-  `docs/MCP_REMOTE.md`; workflow includes signup/reset tests.
+  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §26. Remote GitHub
+  Actions `kernel-isolation-linux` job (PR #3 run 49874059838, job 153691734275,
+  ubuntu-22.04, commit 8255d08) passed: egress **9 passed, 1 skipped** and
+  OAuth/OIDC/TOTP/recovery/signup-reset **30 passed**.
 
 ### Added — TOTP recovery codes + per-account login throttling/lockout (2026-12-16)
 

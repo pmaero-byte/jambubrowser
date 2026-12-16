@@ -1119,12 +1119,13 @@ was pinned. Both gaps are now closed:
   (excl. live e2e/real-LLM/search/socks): **3176 passed, 13 skipped, 0 failed**
   (90.50 s).
 
-**Remaining limits (addressed in §23).** Built-in local accounts have no
-self-signup, password-reset email or MFA; federation is now available via
-upstream OIDC (§23). Multi-tenant deployments can still delegate wholly to an
-external issuer via `JAMBU_MCP_ISSUER`. SQLite stores private signing-key
-material on disk (no HSM/KMS). Linux netns gets live tests + a CI lane in §23;
-real-model `browser_task` pass@1 remains blocked by provider HTTP 402.
+**Remaining limits (federation in §23; MFA in §24).** At this point built-in
+local accounts had no self-signup, password-reset email or MFA; TOTP MFA was
+added in §24, recovery codes/lockout in §25 and self-signup/password reset in
+§26. Multi-tenant deployments can still delegate wholly to an external issuer
+via `JAMBU_MCP_ISSUER`. SQLite stores private signing-key material on disk (no
+HSM/KMS). Linux netns got live tests + a CI lane in §23 (and remote CI pass in
+§25); real-model `browser_task` pass@1 remains blocked by provider HTTP 402.
 
 ---
 
@@ -1193,15 +1194,16 @@ real-model `browser_task` pass@1 remains blocked by provider HTTP 402.
   **3181 passed, 15 skipped, 0 failed** (98.93 s).
 - Ruff clean on all modified/new backend, HTTP and test files.
 
-**Remaining limits.** Local built-in accounts still lack self-signup UI,
-password-reset email and backup-code/passkey MFA recovery (TOTP MFA added in
-§24; upstream IdP handles MFA/SSO when OIDC is enabled); ID token
-`email_verified` is not enforced (only optional domain allowlist); provider
-tokens are not introspected/revoked upstream; federated accounts rely on the
-IdP's `(iss, sub)` stability. SQLite still stores signing private keys on disk
-(no HSM/KMS). The Linux netns live tests were executed live on a local Linux
-VM in §24. Real-model `browser_task` pass@1 remains blocked by provider HTTP
-402 insufficient balance.
+**Remaining limits (addressed in §24/§25/§26).** Local built-in accounts at
+that point lacked self-signup, password-reset email and recovery-code/passkey
+MFA (TOTP MFA added in §24, recovery codes/lockout in §25, self-signup with
+email verification + password reset in §26; upstream IdP handles MFA/SSO when
+OIDC is enabled). ID token `email_verified` is not enforced (only optional
+domain allowlist); provider tokens are not introspected/revoked upstream;
+federated accounts rely on the IdP's `(iss, sub)` stability. SQLite still
+stores signing private keys on disk (no HSM/KMS). The Linux netns live tests
+were executed live on a local Linux VM in §24. Real-model `browser_task` pass@1
+remains blocked by provider HTTP 402 insufficient balance.
 
 ---
 
@@ -1274,14 +1276,16 @@ VM in §24. Real-model `browser_task` pass@1 remains blocked by provider HTTP
   **29 passed**; Linux netns egress run: **9 passed, 1 skipped** as root and as
   non-root. Ruff clean on all changed/new files.
 
-**Remaining limits (addressed in §25).** Built-in local accounts still have
-no self-signup UI, password-reset email or WebAuthn/passkeys; TOTP recovery
-codes and per-account login lockout are added in §25. TOTP secrets and signing
-private keys are stored in local SQLite without HSM/KMS encryption; upstream
-ID token `email_verified` is still not enforced beyond optional domain
-allowlist. The GitHub Actions `kernel-isolation-linux` job was later observed
-passing remotely on `ubuntu-22.04` (see §25). Real-model `browser_task` pass@1
-remains blocked by provider HTTP 402 insufficient balance.
+**Remaining limits (partly addressed in §25/§26).** Local built-in accounts
+still lack WebAuthn/passkeys and HSM/KMS-backed secret storage (TOTP MFA added
+in §24, recovery codes/lockout in §25, self-signup/password reset in §26, the
+latter using SQLite/email tokens); ID token `email_verified` is not enforced
+beyond optional domain allowlist; provider tokens are not introspected/revoked
+upstream; federated accounts rely on the IdP's `(iss, sub)` stability. SQLite
+stores signing private keys on disk (no HSM/KMS). The Linux netns live tests
+were executed live on a local Linux VM in §24 and remotely in §25. Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance.
 
 ---
 
@@ -1353,14 +1357,105 @@ remains blocked by provider HTTP 402 insufficient balance.
   `backend/mcp_oauth_server.py` shows 0 long functions/duplicate defs/silent
   excepts (longest function `authorize`, 130 lines).
 
-**Remaining limits.** No self-signup UI, password-reset email, WebAuthn/
-passkeys or HSM/KMS-backed secret storage; TOTP secrets and signing keys remain
-in local SQLite. Recovery-code storage uses salted SHA-256 (acceptable for
-80-bit random codes; no plaintext redisplay — regenerate if lost). Account
-lockout is keyed only per account, so an attacker who knows a username can
-intentionally lock it for the lockout duration; there is no per-IP/global rate
-limit and no CAPTCHA. Password-change/TOTP-disable clears recovery codes, so
-users must regenerate them via admin/CLI. The remote GitHub Actions
-`kernel-isolation-linux` job is now observed passing on `ubuntu-22.04`; the
-other legacy CI jobs remain red (pre-existing). Real-model `browser_task`
-pass@1 remains blocked by provider HTTP 402 insufficient balance.
+**Remaining limits.** Self-signup with email verification and password reset
+are added in §26; WebAuthn/passkeys and HSM/KMS-backed secret storage remain
+unimplemented; TOTP secrets and signing keys remain in local SQLite.
+Recovery-code storage uses salted SHA-256 (acceptable for 80-bit random codes;
+no plaintext redisplay — regenerate if lost). Account lockout is keyed only per
+account, so an attacker who knows a username can intentionally lock it for the
+lockout duration; there is no per-IP/global rate limit and no CAPTCHA.
+Password-change/TOTP-disable clears recovery codes, so users must regenerate
+them via admin/CLI. The remote GitHub Actions `kernel-isolation-linux` job is
+observed passing on `ubuntu-22.04` (latest in §26); the other legacy CI jobs
+remain red (pre-existing except frontend). Real-model `browser_task` pass@1
+remains blocked by provider HTTP 402 insufficient balance.
+
+---
+
+## 26. Local self-signup with email verification + password reset (17 December 2026)
+
+**What was added (`backend/mcp_oauth_server.py`, `backend/mcp_http.py`).**
+
+- **Opt-in local self-signup (`/oauth/signup`, `/oauth/verify`).**
+  `JAMBU_OAUTH_SIGNUP_ENABLED=1` exposes the form + login-page account links
+  (login then required even with zero users). Signup validates username
+  (existing username regex), normalized lowercase email, password (>=8 chars)
+  and confirmation, returning 400 for invalid input and 409 for existing
+  unverified duplicates. Pending signups live only in `oauth_signup_tokens`
+  (username, email, PBKDF2-HMAC-SHA256 password hash, SHA-256 hash of a
+  256-bit single-use token, expiry `JAMBU_OAUTH_VERIFY_TTL` default 86400 s);
+  no `oauth_users` row exists until `GET /oauth/verify?token=…` atomically
+  consumes the token and inserts the verified account with its email. Pending
+  resubmission rotates the token (old link invalidated); reuse, tampering,
+  expiry, or username/email collision returns 400; verified duplicate signup
+  returns 409.
+- **Email delivery backends.** `JAMBU_OAUTH_EMAIL_BACKEND=console` logs the
+  message at INFO (explicit dev/test opt-in) or `smtp` (auto-selected when
+  `JAMBU_OAUTH_SMTP_HOST` is set) sends via `smtplib` with STARTTLS on by
+  default (`JAMBU_OAUTH_SMTP_STARTTLS=0` disables), optional AUTH, configurable
+  from/port/timeout; unconfigured backend returns 503 before creating tokens,
+  and failed delivery deletes the just-created pending signup/reset token.
+  Emailed links use `JAMBU_OAUTH_EMAIL_LINK_BASE` when set, else the request
+  origin (`X-Forwarded-*` aware).
+- **Opt-in password reset (`/oauth/forgot`, `/oauth/reset`).**
+  `JAMBU_OAUTH_PASSWORD_RESET_ENABLED=1` exposes GET/POST forgot form and reset
+  form. Forgot always returns the same generic 200 "If an account matches…"
+  page; only active local accounts with a configured email get mail (unknown,
+  federated, emailless and disabled accounts are silent and no token is
+  logged). Reset tokens are stored only as SHA-256 hashes in
+  `oauth_password_reset_tokens` (TTL `JAMBU_OAUTH_RESET_TTL` default 1800 s;
+  requesting a new reset deletes older tokens). GET `/oauth/reset?token=…`
+  renders the form for a valid token and 400 otherwise; POST verifies password
+  + confirmation, consumes the token atomically, updates the PBKDF2 hash,
+  increments `oauth_users.session_epoch` (invalidating every existing signed
+  session cookie immediately), and clears pending MFA challenges, recovery
+  codes, login lockout and remaining reset tokens while keeping TOTP enabled.
+  Validation failures keep the valid token usable; expired/replayed/tampered
+  tokens return 400.
+- **Session epoch.** Session cookies (`sign_session`) now include the user's
+  `session_epoch` (`ep`); `verify_session` loads the user row and rejects
+  tokens whose epoch differs (legacy tokens without `ep` map to 0). Admin
+  `set_user_password` also bumps the epoch and clears reset tokens, so password
+  changes/resets log out all existing sessions. `user set-email --username …
+  --email …` sets a verified contact email on local accounts (rejects
+  invalid/duplicate emails, unknown/federated users); `auth_server_status`
+  reports `signup_enabled`, `password_reset_enabled` and `email_backend`.
+
+**Tests + evidence.**
+
+- New `tests/test_mcp_oauth_signup_reset.py` — **7 passed**: disabled-by-default
+  endpoints/links/status; signup validation errors; unconfigured backend 503;
+  failed delivery cleanup; console email + verify link extraction; SMTP call
+  sequence/headers/STARTTLS/login/logout; pending signup hashed password/token
+  storage without plaintext; resend token rotation; single-use verify; duplicate
+  existing vs pending collisions; expiry; verified signup account full OAuth
+  login → consent → PKCE token exchange → JWT `sub` + MCP call; generic
+  forgot-password non-enumeration; reset token hash storage, mismatched/weak
+  password preserving token, single-use consumption, replay/tamper/expiry,
+  old-session invalidation via epoch, old password rejection/new password
+  login, recovery-code/throttle clearing while TOTP stays enabled, disabled
+  account reset refusal, admin CLI `set-email` validation/listing/status flags.
+- Targeted OAuth/MCP suite: **80 passed** (all 6 OAuth test files + MCP 2026).
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3199 passed, 15 skipped, 0 failed** (99.23 s).
+- Ruff clean on all changed/new files; `backend/mcp_oauth_server.py` and
+  `backend/mcp_http.py` have 0 long functions / duplicate definitions / silent
+  excepts (longest function `authorize` at 130 lines).
+- **Remote CI evidence:** draft PR #3 run
+  [49874059838](https://github.com/pmaero-byte/jambubrowser/actions/runs/49874059838)
+  (commit `8255d08`, job `153691734275`, `ubuntu-22.04`) passed **success**:
+  egress **9 passed, 1 skipped** (both live Linux netns tests passed on the
+  runner) and OAuth/OIDC/TOTP/recovery/signup-reset **30 passed** in 11.55 s.
+  Frontend job passed; legacy backend-matrix/lint jobs remain red (pre-existing
+  repo/CI drift). Draft PR closed after recording evidence.
+
+**Remaining limits.** Still no WebAuthn/passkeys, email template customization,
+change-email flow, dedicated resend endpoint (resubmit signup rotates token),
+CAPTCHA or per-IP rate limiting for signup/forgot (login lockout remains
+per-account); email delivery depends on local `console` logging (tokens in
+logs — dev only) or a configured SMTP relay; verification/reset tokens rely on
+SHA-256 hashing of 256-bit random tokens (fine without PBKDF2 stretching).
+TOTP secrets/signing keys and emails remain in local SQLite without HSM/KMS.
+The GitHub Actions `kernel-isolation-linux` job is green remotely at `8255d08`;
+other legacy CI jobs remain red. Real-model `browser_task` pass@1 remains
+blocked by provider HTTP 402 insufficient balance.
