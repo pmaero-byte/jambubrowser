@@ -175,6 +175,12 @@ class StorageStateRequest(BaseModel):
     storage_state: dict
 
 
+class FallbackRequest(BaseModel):
+    key: str
+    vision: bool = False
+    prompt: str = ""
+
+
 class ActBatchRequest(BaseModel):
     actions: list[dict]
     approve: bool = False
@@ -995,6 +1001,21 @@ async def load_profile(session_id: str, req: ProfileRequest):
     session = _get(session_id)
     try:
         return await session.load_profile(req.name)
+    except SessionRefused as refusal:
+        raise _refusal_to_http(refusal)
+
+
+# ---------------------------------------------------------------------------
+# Canvas / PDF / blind-spot fallback capture (screenshot + optional vision)
+# ---------------------------------------------------------------------------
+
+@router.post("/{session_id}/fallback")
+async def session_fallback(session_id: str, req: FallbackRequest):
+    session = _get(session_id)
+    try:
+        return await session.fallback_capture(
+            req.key, vision=req.vision, prompt=req.prompt,
+        )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
 

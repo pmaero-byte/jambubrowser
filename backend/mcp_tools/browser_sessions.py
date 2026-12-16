@@ -480,6 +480,53 @@ async def browser_session_profile(session_id: str, action: str,
     return "action must be one of: export, import, save, load."
 
 
+async def browser_session_fallback(session_id: str, key: str,
+                                   vision: bool = False, prompt: str = "",
+                                   include_image: bool = False) -> str:
+    """
+    Capture a canvas/PDF fallback screenshot (and optionally run the configured
+    vision model). ``key`` is a canvas ref (e.g. @e4) or ``"pdf"`` from a
+    snapshot's ``fallbacks`` list. Closed-shadow nodes are already actionable
+    via @c refs and do not need this.
+
+    Args:
+        session_id: Session id
+        key: Fallback key/ref from the snapshot's ``fallbacks`` list
+        vision: Run the configured vision model on the captured screenshot
+        prompt: Optional vision prompt
+        include_image: Include the base64 PNG data URL in the response
+    """
+    if not (key or "").strip():
+        return "key is required (a fallback ref or 'pdf')."
+    result = await _shared.call_engine(
+        "POST", f"/browser/sessions/{session_id}/fallback",
+        {"key": key.strip(), "vision": bool(vision), "prompt": prompt or ""},
+        timeout=120.0,
+    )
+    if "error" in result:
+        return f"Fallback capture failed: {result['error']}"
+    lines = [f"# Fallback capture — {result.get('kind', '?')} ({key.strip()})"]
+    if result.get("note"):
+        lines.append(str(result["note"]))
+    if result.get("text"):
+        lines.append("\nExtracted fallback text:\n" + str(result["text"])[:4000])
+    if result.get("png_base64"):
+        png = str(result["png_base64"])
+        lines.append(f"\nscreenshot: PNG base64 ({len(png)} chars)")
+        if include_image:
+            lines.append("data:image/png;base64," + png)
+    if result.get("capture_error"):
+        lines.append(f"capture error: {result['capture_error']}")
+    vis = result.get("vision")
+    if isinstance(vis, dict):
+        lines.append("\nVision analysis:\n" + str(vis.get("analysis") or vis)[:3000])
+        if vis.get("elements"):
+            lines.append(f"grounded elements: {len(vis.get('elements') or [])}")
+    elif result.get("vision_error"):
+        lines.append(f"\nvision error: {result['vision_error']}")
+    return "\n".join(lines)
+
+
 async def browser_session_navigate(session_id: str, url: str) -> str:
     """
     Navigate an open hardened browser session to a URL. The allowlist and
@@ -519,13 +566,14 @@ async def browser_session_close(session_id: str) -> str:
 
 
 def register(mcp) -> None:
-    """Register all 11 browser_sessions tools with the server."""
+    """Register all 12 browser_sessions tools with the server."""
     mcp.tool()(browser_session_open)
     mcp.tool()(browser_session_snapshot)
     mcp.tool()(browser_session_act)
     mcp.tool()(browser_session_act_batch)
     mcp.tool()(browser_session_tabs)
     mcp.tool()(browser_session_profile)
+    mcp.tool()(browser_session_fallback)
     mcp.tool()(browser_session_navigate)
     mcp.tool()(browser_session_telemetry)
     mcp.tool()(browser_token_savings)

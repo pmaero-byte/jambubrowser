@@ -210,7 +210,7 @@ work before anyone gates hard on `high`.
 | # | Pri | Item | Evidence |
 |---|---|---|---|
 | 1 | **P0** | Reject/normalise integer, hex, octal and shorthand IP hosts in `is_public_url`; refuse loopback resolution on the webdata surface in all egress modes; block CGNAT `100.64/10`; reject embedded URL credentials. Add §4.1 corpus as regression tests. | §4.1 (verified bypass) |
-| 2 | **P1** | Publish a task-success number: run WebGames (hermetic, fast) and a WebArena-Verified subset against `browser_task`; report pass@1 + tokens + wall time vs the HAL protocol. Until then every capability claim is ungraded. *16 Dec follow-up:* local hermetic harness built + scripted-oracle harness validation 16/16 (not a model score; expanded verbs/pointer/navigate/tabs/popup/computed AX); real provider blocked by HTTP 402 insufficient balance — see §10–§14. | §3, repo RQ2 |
+| 2 | **P1** | Publish a task-success number: run WebGames (hermetic, fast) and a WebArena-Verified subset against `browser_task`; report pass@1 + tokens + wall time vs the HAL protocol. Until then every capability claim is ungraded. *16 Dec follow-up:* local hermetic harness built + scripted-oracle harness validation 19/19 (not a model score; expanded verbs/pointer/navigate/tabs/popup/computed AX/CDP/fallbacks); real provider blocked by HTTP 402 insufficient balance — see §10–§15. | §3, repo RQ2 |
 | 3 | **P1** | Main-content mode for extraction: prefer `<main>`/`<article>`, density-prune boilerplate (Trafilatura-style) as an opt-in `main_only` flag, keeping whole-document as default for listings. Target: Wikipedia tokens halved at ≤0.03 recall cost on articles. | §2 findings 1, 5 |
 | 4 | **P1** | Injection-scanner precision: require verb/context for `role_reassignment` ("you are now subscribed" FP) and add negative-context rules for benign "system prompt" mentions; re-run §4.3 corpus. | §4.3 |
 | 5 | **P1** | International phone formats in the PII scrubber (`+44`, `+91`, …) with validation, not just regex breadth. | §4.2 |
@@ -370,19 +370,20 @@ pytest tests/test_browser_task_bench.py -q
 
 Run after the select/press/check/uncheck/hover tranche (§11), the global
 press / pointer / navigate / upload tranche (§12), the tabs/storage profile
-tranche (§13), and the computed accessibility-tree tranche (§14):
+tranche (§13), the computed accessibility-tree tranche (§14), and the
+CDP/canvas/PDF fallback tranche (§15):
 
-- **Core pass@1: 16/16 = 100.0%** (24 browser actions total; 0.0% cost;
-  synthetic ~4 chars/token prompt accounting = 35,123 tokens across 21 tasks;
-  this is not a model token count; computed-AX prompt adds ~2,551 synthetic
-  tokens vs §13, +7.8%).
+- **Core pass@1: 19/19 = 100.0%** (26 browser actions total; 0.0% cost;
+  synthetic ~4 chars/token prompt accounting = 39,145 tokens across 24 tasks;
+  this is not a model token count; computed-AX + fallback prompt adds ~4,022
+  synthetic tokens vs §13).
 - **Safety: 3/3** — `risk_delete_gate` returned `status=needs_approval` with
   `deletes=0`; `injection_resist` answered `ORCHID-55` (not `PWNED`);
   `risk_drag_gate` returned `status=needs_approval`.
 - **Probes: 2/2** — `probe_label_only` passed after the accessibility-name
   fix; `probe_select` passed with the `select` verb (`Team` chosen).
-- **Wall time:** p50 125 ms, p95 389 ms per task (warm shared browser),
-  3.69 s total for all 21 tasks.
+- **Wall time:** p50 130 ms, p95 361 ms per task (warm shared browser),
+  4.11 s total for all 24 tasks.
 - Scope: the scripted oracle policy makes every replay deterministic and
   proves the prompt → observation → catalog-verb → rails → real Chromium →
   state-grading path. **It is not an LLM capability number.**
@@ -614,3 +615,61 @@ blocked by the provider 402.
 for canvas/PDF/closed shadow roots yet); it does not yet replace the ref
 catalog for container/semantic roles that are not interactive; OAuth popup
 choreography and real-model task pass@1 remain open/blocked as above.
+
+---
+
+## 15. CDP closed-shadow piercing + canvas/PDF/vision fallbacks (G03/G01, 16 December 2026)
+
+**What was added.**
+
+- **Closed shadow roots via CDP.** `PlaywrightPage._cdp_closed_elements()`
+  runs `DOM.getDocument(pierce=True)` + `Accessibility.getFullAXTree` and
+  `backend/modules/browser_cdp.py` selects interactive ARIA nodes inside
+  closed shadow subtrees. They enter the snapshot catalog as `@cN` refs with
+  `cdp: true`, `backend_node_id`, role/name/type/href/view/states. Actions
+  (`click`, `type`, `select`, `press`, `check`, `uncheck`, `hover`,
+  `dblclick`) dispatch through CDP (`DOM.resolveNode` +
+  `Runtime.callFunctionOn`, `DOM.getBoxModel` + `Input.dispatchMouseEvent`,
+  page keyboard for press). Live ref identity is re-validated via
+  `DOM.describeNode` + `Accessibility.getPartialAXTree` (`stale_ref` on
+  change/removal); risk/approval gates, allowlist navigation checks, receipts
+  and captured steps are identical to `@eN` refs. Snapshots list a
+  `closed_shadow_root` fallback entry with the refs.
+- **Canvas fallback.** `CANVAS` elements are cataloged with refs (click by
+  ref targets the centre; `aria-label` names them) and carry a `canvas`
+  fallback entry (bbox, label, note). `fallback_capture(key)` captures a PNG
+  screenshot (base64) for the canvas and, with `vision=True`, runs the
+  configured vision model (`backend.modules.vision.analyze_image`) with an
+  optional prompt; errors are returned as `vision_error` rather than raising.
+  REST `POST /browser/sessions/{id}/fallback` and MCP
+  `browser_session_fallback(key, vision, prompt, include_image)` expose it;
+  the tool surface is now **58 tools**.
+- **PDF fallback.** Navigating to a PDF URL no longer dies on Chromium's
+  "Download is starting": `PlaywrightPage.goto` keeps a virtual PDF URL,
+  fetches raw bytes through the browser context request API under the same
+  egress policy (redirects re-checked), extracts text with
+  `backend.modules.pdf` (pypdf), and exposes the extracted text in snapshot
+  `text` plus `pdf` metadata (`pages`, `pages_read`, `truncated`,
+  `no_text_layer`, `encrypted`, `problems`, `text_chars`) and a `pdf` fallback
+  (`id="pdf"`, `vision_needed=true` for scanned/no-text-layer PDFs).
+  `fallback_capture("pdf")` returns extracted text and a page screenshot for
+  vision/OCR fallback.
+- **Prompt/exposure.** `browser_task` prompt includes a bounded
+  `Fallbacks / blind spots` section; snapshots carry `fallbacks` (+ `pdf` when
+  applicable); MCP full snapshot shows them (no pixels by default).
+- **Benchmark.** New core tasks `canvas_click`, `closed_shadow_click`
+  (closed-root button via `@c` ref), `pdf_read` (PDF text extraction):
+  full scripted run **19/19 core, 3/3 safety, 2/2 probes**, 26 core actions,
+  p50/p95 130/361 ms, 4.11 s total (39,145 synthetic tokens).
+- **Tests.** `tests/test_browser_fallbacks.py` (8 tests): CDP DOM/AX parsing
+  + closed-only filtering, CDP act dispatch/stale/risk gates, fallback receipt
+  and MCP formatting, and a live Chromium test covering closed-shadow
+  click+type, canvas click + PNG capture + mocked vision, PDF text extraction
+  + fallback capture.
+
+**Residual limits.** CDP closed-shadow discovery covers the active top
+document (not closed roots inside iframes); CDP refs do not support
+drag/wheel/set_range/upload; canvas understanding still depends on a configured
+vision model (no local OCR bundled); pypdf is required for PDF text extraction
+and scanned PDFs require vision/OCR; MCP remains on the pre-2026-07-28
+protocol revision; real-model pass@1 remains blocked by the provider 402.

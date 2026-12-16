@@ -82,6 +82,25 @@ Playwright `aria_snapshot_json()`:
 - `browser_task` embeds a bounded computed AX tree (80 lines / 2.6k chars) in
   its planner prompt; the MCP full snapshot render includes it too.
 
+## Blind spots: closed shadow roots, canvas and PDF fallbacks
+
+- **Closed shadow roots** are invisible to page JS. CDP `DOM.getDocument(
+  pierce=True)` + `Accessibility.getFullAXTree` expose interactive nodes as
+  `@cN` catalog refs (snapshot `elements` with `cdp: true`); click/type/select/
+  press/check/hover/dblclick dispatch via CDP with live identity checks, the
+  same risk/approval rails and receipts.
+- **Canvas:** visible `<canvas>` elements are cataloged with refs (click by
+  ref targets the centre). Snapshots carry a `fallbacks` entry
+  `{kind:"canvas", ref, label, bbox, note}`. `POST /browser/sessions/{id}/
+  fallback {key, vision?, prompt?}` (MCP `browser_session_fallback`) captures
+  a PNG screenshot and optionally runs the configured vision model.
+- **PDF:** navigating to a `.pdf` URL extracts text via pypdf through the
+  guarded request context; snapshot `text` holds the extracted text,
+  `pdf` holds page/parsing metadata and `fallbacks` has
+  `{kind:"pdf", id:"pdf", no_text_layer?, vision_needed?}`. Scanned PDFs
+  without a text layer are flagged for the vision/OCR fallback.
+- `browser_task` prompt includes a bounded `Fallbacks / blind spots` section.
+
 ## The rails (what prompt injection cannot do)
 
 | Rail | Behaviour |

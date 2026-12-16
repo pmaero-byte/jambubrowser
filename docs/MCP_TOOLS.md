@@ -2,7 +2,7 @@
 
 Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/generate_docs.py`. Do not edit by hand — re-run the generator after adding or renaming a tool.
 
-**Total tools:** 57
+**Total tools:** 58
 
 ## Table of contents
 
@@ -14,6 +14,7 @@ Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/genera
 - [`browser_session_act`](#browser_session_act)
 - [`browser_session_act_batch`](#browser_session_act_batch)
 - [`browser_session_close`](#browser_session_close)
+- [`browser_session_fallback`](#browser_session_fallback)
 - [`browser_session_navigate`](#browser_session_navigate)
 - [`browser_session_open`](#browser_session_open)
 - [`browser_session_profile`](#browser_session_profile)
@@ -218,6 +219,28 @@ Close a browser session (ephemeral context is torn down).
 
 Args:
     session_id: Session id
+
+### `browser_session_fallback`
+
+**Signature**
+
+```python
+browser_session_fallback(session_id: str, key: str, vision: bool = False, prompt: str = '', include_image: bool = False)
+```
+
+**Description**
+
+Capture a canvas/PDF fallback screenshot (and optionally run the configured
+vision model). ``key`` is a canvas ref (e.g. @e4) or ``"pdf"`` from a
+snapshot's ``fallbacks`` list. Closed-shadow nodes are already actionable
+via @c refs and do not need this.
+
+Args:
+    session_id: Session id
+    key: Fallback key/ref from the snapshot's ``fallbacks`` list
+    vision: Run the configured vision model on the captured screenshot
+    prompt: Optional vision prompt
+    include_image: Include the base64 PNG data URL in the response
 
 ### `browser_session_navigate`
 

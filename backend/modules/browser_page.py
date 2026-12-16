@@ -357,6 +357,12 @@ class PlaywrightPage:
         self._tab_counter = 1
         self._current_tab_id = "tab1"
         self._creating_tab = False
+        # CDP-pierced closed shadow refs (@cN) and fallback metadata
+        # (canvas/PDF) for the most recent snapshot.
+        self._cdp_refs: dict[str, dict] = {}
+        self._fallbacks: dict[str, dict] = {}
+        self._fallback_texts: dict[str, str] = {}
+        self._pdf_url: Optional[str] = None
         self.requests: list[dict] = []
         # Request bodies/status/timings, captured only when a flow asks.
         self.captured_requests: list[dict] = []
@@ -456,6 +462,10 @@ class PlaywrightPage:
         self._page = page
         self._ref_frames = {}
         self._dialog_policy = None
+        self._cdp_refs = {}
+        self._fallbacks = {}
+        self._fallback_texts = {}
+        self._pdf_url = None
 
     @staticmethod
     async def _wait_ready(page) -> None:
@@ -1123,6 +1133,26 @@ class PlaywrightPage:
         return summarise_coverage((taken or {}).get("result") or [])
 
     async def goto(self, url: str) -> None:
+        from backend.modules.pdf import is_pdf_url
+
+        self._pdf_url = None
+        if is_pdf_url(url):
+            # Chromium turns a PDF navigation into a download ("Download is
+            # starting"). Treat it as a PDF document fallback instead of failing
+            # navigation: keep the URL virtual and let snapshot() parse the PDF.
+            try:
+                await self._page.goto(url, wait_until="domcontentloaded", timeout=10000)
+            except Exception as exc:
+                if "download" not in str(exc).lower() and "pdf" not in str(exc).lower():
+                    raise
+                self._pdf_url = url
+                try:
+                    await self._page.goto("about:blank", wait_until="domcontentloaded", timeout=5000)
+                except Exception:
+                    log.debug("about:blank reset after PDF fallback failed", exc_info=True)
+                return
+            self._pdf_url = url
+            return
         await self._page.goto(url, wait_until="domcontentloaded", timeout=20000)
 
     # -- Greenwich live viewport: coordinates + screencast frames ------------
@@ -1297,16 +1327,373 @@ class PlaywrightPage:
         return self._page
 
     async def snapshot(self) -> dict:
-        frames = list(getattr(self._page, "frames", None) or [])
-        if len(frames) > 1:
-            raw = await self._snapshot_frames(frames[:MAX_FRAMES])
+        self._cdp_refs = {}
+        self._fallbacks = {}
+        self._fallback_texts = {}
+        if self._pdf_url:
+            raw = {"url": self._pdf_url, "title": "PDF document",
+                   "elements": [], "text": "", "fallbacks": []}
+            await self._populate_pdf(raw, self._pdf_url)
         else:
-            self._ref_frames = {}
-            raw = await self._page.evaluate(SNAPSHOT_JS, [0])
-        if isinstance(raw, dict):
-            raw = dict(raw)
-            raw["tabs"] = await self.tabs()
+            frames = list(getattr(self._page, "frames", None) or [])
+            if len(frames) > 1:
+                raw = await self._snapshot_frames(frames[:MAX_FRAMES])
+            else:
+                self._ref_frames = {}
+                raw = await self._page.evaluate(SNAPSHOT_JS, [0])
+        if not isinstance(raw, dict):
+            return raw
+        raw = dict(raw)
+        raw["tabs"] = await self.tabs()
+        fallbacks = list(raw.get("fallbacks") or [])
+        raw["fallbacks"] = fallbacks
+        if not self._pdf_url:
+            # Closed shadow roots are invisible to page JS; CDP sees them.
+            try:
+                cdp_elems = await self._cdp_closed_elements()
+                if cdp_elems:
+                    raw["elements"] = list(raw.get("elements") or []) + cdp_elems
+                    fb = {
+                        "kind": "closed_shadow_root",
+                        "id": "closed_shadow_root",
+                        "count": len(cdp_elems),
+                        "refs": [e["ref"] for e in cdp_elems],
+                        "note": ("Closed shadow root content pierced via CDP DOM/AX; "
+                                 "nodes are actionable by @c refs."),
+                    }
+                    fallbacks.append(fb)
+            except Exception:
+                log.debug("CDP closed-shadow snapshot unavailable", exc_info=True)
+        for fb in fallbacks:
+            key = str(fb.get("ref") or fb.get("id") or "")
+            if key:
+                self._fallbacks[key] = fb
         return raw
+
+    async def _populate_pdf(self, raw: dict, url: str) -> None:
+        """Fetch a PDF URL and extract its text (or report no text layer)."""
+        from backend.modules.pdf import extract
+
+        fallback: dict = {
+            "kind": "pdf", "id": "pdf", "ref": "pdf", "url": url,
+            "vision_needed": False,
+        }
+        try:
+            status, data = await self._fetch_bytes_guarded(url)
+            result = extract(data)
+            raw["pdf"] = {
+                "url": url, "http_status": status,
+                "pages": result.pages, "pages_read": result.pages_read,
+                "truncated": result.truncated,
+                "no_text_layer": result.no_text_layer,
+                "encrypted": result.encrypted,
+                "problems": list(result.problems)[:6],
+                "text_chars": len(result.text),
+            }
+            if result.text:
+                raw["text"] = result.text[:MAX_TEXT_CHARS]
+                fallback["text_chars"] = len(result.text)
+                fallback["note"] = ("PDF text extracted via pypdf (no DOM/AX "
+                                    "content for the viewer).")
+                self._fallback_texts["pdf"] = result.text[:8000]
+            elif result.no_text_layer:
+                fallback["no_text_layer"] = True
+                fallback["vision_needed"] = True
+                fallback["note"] = ("PDF has no text layer (scanned); capture a "
+                                    "screenshot and use the vision fallback.")
+            else:
+                fallback["error"] = "; ".join(result.problems[:3]) or "PDF unreadable"
+                fallback["note"] = "PDF could not be parsed to text."
+        except Exception as exc:
+            fallback["error"] = f"{type(exc).__name__}: {exc}"[:200]
+            fallback["note"] = "PDF fetch/parse failed."
+        raw["fallbacks"].append(fallback)
+
+    async def _fetch_bytes_guarded(self, url: str, *,
+                                   timeout_ms: int = 20000) -> tuple[int, bytes]:
+        """Fetch raw bytes through the browser context request API + egress policy."""
+        from urllib.parse import urljoin as _urljoin
+
+        if self.network_policy is not None:
+            decision = await asyncio.to_thread(
+                self.network_policy.decide, url, method="GET", kind="document",
+            )
+            if not decision.allowed:
+                raise SessionRefused(
+                    "blocked_domain",
+                    f"fetch blocked: {decision.reason}: {decision.detail}",
+                )
+        context = self._context or getattr(self._page, "context", None)
+        request_ctx = getattr(context, "request", None) or getattr(self._page, "request", None)
+        if request_ctx is None:
+            raise SessionRefused("unsupported_action", "no request context for PDF fetch")
+        current = url
+        for _ in range(4):
+            response = await request_ctx.get(current, max_redirects=0, timeout=timeout_ms)
+            if 300 <= response.status < 400:
+                location = (response.headers or {}).get("location", "")
+                if not location:
+                    break
+                current = _urljoin(current, location)
+                if self.network_policy is not None:
+                    decision = await asyncio.to_thread(
+                        self.network_policy.decide, current, method="GET", kind="redirect",
+                    )
+                    if not decision.allowed:
+                        raise SessionRefused(
+                            "blocked_domain",
+                            f"redirect blocked: {decision.reason}: {decision.detail}",
+                        )
+                continue
+            body = await response.body()
+            return int(response.status), bytes(body)
+        raise SessionRefused("unsupported_action", "PDF redirect chain exceeded limit")
+
+    async def _cdp_call(self):
+        context = self._context or getattr(self._page, "context", None)
+        if context is None or not hasattr(context, "new_cdp_session"):
+            raise SessionRefused(
+                "unsupported_action",
+                "CDP features are unavailable (needs a Chromium browser context)",
+            )
+        return await context.new_cdp_session(self._page)
+
+    async def _cdp_closed_elements(self) -> list[dict]:
+        from backend.modules.browser_cdp import (
+            collect_closed_shadow_ids,
+            extract_cdp_elements,
+            index_dom_nodes,
+        )
+        cdp = await self._cdp_call()
+        try:
+            dom = await cdp.send("DOM.getDocument", {"depth": -1, "pierce": True})
+            root = dom.get("root") or {}
+            closed = collect_closed_shadow_ids(root)
+            if not closed:
+                return []
+            ax = await cdp.send("Accessibility.getFullAXTree")
+        finally:
+            try:
+                await cdp.detach()
+            except Exception:
+                log.debug("cdp detach failed", exc_info=True)
+        elems = extract_cdp_elements(
+            ax.get("nodes") or [], closed, index_dom_nodes(root),
+        )
+        self._cdp_refs = {
+            e["ref"]: {
+                "backend_node_id": e["backend_node_id"],
+                "tag": e["tag"], "role": e["role"], "name": e["name"],
+            }
+            for e in elems
+        }
+        return elems
+
+    async def cdp_describe_ref(self, ref: str) -> Optional[dict]:
+        """Live identity check for a CDP-pierced closed-shadow ref."""
+        entry = self._cdp_refs.get(ref)
+        if not entry:
+            return None
+        cdp = await self._cdp_call()
+        try:
+            bid = entry["backend_node_id"]
+            desc = await cdp.send("DOM.describeNode", {"backendNodeId": bid})
+            tag = str((desc.get("node") or {}).get("nodeName") or "").lower()
+            role = entry.get("role") or ""
+            name = entry.get("name") or ""
+            try:
+                partial = await cdp.send("Accessibility.getPartialAXTree", {
+                    "backendNodeId": bid, "fetchRelatives": False,
+                })
+                nodes = partial.get("nodes") or []
+                if nodes:
+                    role = str((nodes[0].get("role") or {}).get("value") or role).lower()
+                    name = str((nodes[0].get("name") or {}).get("value") or "")
+            except Exception:
+                log.debug("partial AX lookup for CDP ref failed", exc_info=True)
+            return {"tag": tag, "role": role, "name": name}
+        except Exception:
+            return None
+        finally:
+            try:
+                await cdp.detach()
+            except Exception:
+                log.debug("cdp detach failed", exc_info=True)
+
+    async def cdp_dispatch(self, ref: str, action: str, *, text: str = "",
+                           key: str = "", timeout_ms: int = 10000) -> dict:
+        """Dispatch an action against a CDP-pierced closed-shadow node."""
+        entry = self._cdp_refs.get(ref)
+        if not entry:
+            raise SessionRefused("unknown_ref", f"CDP ref {ref!r} is not in the current snapshot")
+        bid = entry["backend_node_id"]
+        cdp = await self._cdp_call()
+        try:
+            resolved = await cdp.send("DOM.resolveNode", {
+                "backendNodeId": bid, "objectGroup": "jambu-cdp",
+            })
+            object_id = str((resolved.get("object") or {}).get("objectId") or "")
+            if not object_id:
+                raise SessionRefused("stale_ref", f"CDP ref {ref!r} no longer resolves")
+
+            async def call_fn(body: str, args: Optional[list] = None):
+                return await cdp.send("Runtime.callFunctionOn", {
+                    "objectId": object_id,
+                    "functionDeclaration": body,
+                    "arguments": args or [],
+                    "returnByValue": True,
+                    "userGesture": True,
+                })
+
+            async def center() -> Optional[dict]:
+                try:
+                    await cdp.send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
+                    box = await cdp.send("DOM.getBoxModel", {"backendNodeId": bid})
+                    quad = (box.get("model") or {}).get("content") or []
+                    if len(quad) >= 8:
+                        return {"x": sum(quad[0::2]) / 4.0,
+                                "y": sum(quad[1::2]) / 4.0}
+                except Exception:
+                    log.debug("CDP box model unavailable; using DOM click", exc_info=True)
+                return None
+
+            if action == "click":
+                point = await center()
+                if point:
+                    await cdp.send("Input.dispatchMouseEvent", {
+                        "type": "mousePressed", "x": point["x"], "y": point["y"],
+                        "button": "left", "clickCount": 1,
+                    })
+                    await cdp.send("Input.dispatchMouseEvent", {
+                        "type": "mouseReleased", "x": point["x"], "y": point["y"],
+                        "button": "left", "clickCount": 1,
+                    })
+                else:
+                    await call_fn("function(){ this.click(); }")
+            elif action == "dblclick":
+                point = await center()
+                if point:
+                    for count in (1, 2):
+                        await cdp.send("Input.dispatchMouseEvent", {
+                            "type": "mousePressed", "x": point["x"], "y": point["y"],
+                            "button": "left", "clickCount": count,
+                        })
+                        await cdp.send("Input.dispatchMouseEvent", {
+                            "type": "mouseReleased", "x": point["x"], "y": point["y"],
+                            "button": "left", "clickCount": count,
+                        })
+                else:
+                    await call_fn("function(){ this.click(); this.click(); }")
+            elif action == "type":
+                await call_fn(
+                    """function(v) {
+                        this.focus();
+                        if (this.isContentEditable) {
+                            this.textContent = v;
+                            this.dispatchEvent(new Event('input', {bubbles: true}));
+                            return true;
+                        }
+                        const proto = Object.getPrototypeOf(this);
+                        const desc = Object.getOwnPropertyDescriptor(proto, 'value')
+                          || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                        try {
+                          if (desc && desc.set) desc.set.call(this, v);
+                          else this.value = v;
+                        } catch (e) { this.value = v; }
+                        this.dispatchEvent(new Event('input', {bubbles: true}));
+                        this.dispatchEvent(new Event('change', {bubbles: true}));
+                        return true;
+                    }""",
+                    [{"value": str(text)}],
+                )
+            elif action == "select":
+                await call_fn(
+                    """function(v) {
+                        const opts = Array.from(this.options || []);
+                        const match = opts.find(o => o.value === v || (o.textContent || '').trim() === v);
+                        if (!match) return false;
+                        match.selected = true;
+                        this.value = match.value;
+                        this.dispatchEvent(new Event('input', {bubbles: true}));
+                        this.dispatchEvent(new Event('change', {bubbles: true}));
+                        return true;
+                    }""",
+                    [{"value": str(text)}],
+                )
+            elif action == "press":
+                await call_fn("function(){ this.focus && this.focus(); }")
+                await self._page.keyboard.press(key or text or "Enter")
+            elif action in ("check", "uncheck"):
+                want = action == "check"
+                await call_fn(
+                    """function(want) {
+                        if (typeof this.checked === 'boolean') {
+                            if (this.checked !== want) this.click();
+                        } else {
+                            this.setAttribute('aria-checked', want ? 'true' : 'false');
+                            this.click();
+                        }
+                        return true;
+                    }""",
+                    [{"value": want}],
+                )
+            elif action == "hover":
+                point = await center()
+                if point:
+                    await cdp.send("Input.dispatchMouseEvent", {
+                        "type": "mouseMoved", "x": point["x"], "y": point["y"],
+                    })
+            else:
+                raise SessionRefused("unsupported_action",
+                                     f"CDP ref dispatch does not support {action!r}")
+            return {"ok": True, "action": action, "ref": ref, "cdp": True}
+        finally:
+            try:
+                await cdp.detach()
+            except Exception:
+                log.debug("cdp detach failed", exc_info=True)
+
+    async def fallback_capture(self, key: str, *, vision: bool = False,
+                               prompt: str = "") -> dict:
+        """Screenshot (and optional vision analysis) for a canvas/PDF fallback."""
+        meta = self._fallbacks.get(key)
+        if not meta:
+            raise SessionRefused("unknown_fallback", f"no fallback {key!r} in the current snapshot")
+        kind = str(meta.get("kind") or "")
+        png: Optional[bytes] = None
+        result: dict = {"kind": kind, "key": key,
+                        "note": meta.get("note", "")}
+        if meta.get("ref") and kind != "pdf":
+            try:
+                locator = self._page.locator(self._ref_selector(str(meta["ref"]))).first
+                png = await locator.screenshot(type="png")
+                result["ref"] = meta.get("ref")
+            except Exception as exc:
+                result["capture_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        if png is None:
+            try:
+                png = await self._page.screenshot(type="png")
+            except Exception as exc:
+                result["capture_error"] = f"{type(exc).__name__}: {exc}"[:200]
+        if self._fallback_texts.get(key) or self._fallback_texts.get(str(meta.get("ref") or "")):
+            result["text"] = (self._fallback_texts.get(key)
+                              or self._fallback_texts.get(str(meta.get("ref") or "")) or "")[:8000]
+        b64 = base64.b64encode(png).decode("ascii") if png else ""
+        if b64:
+            result["png_base64"] = b64
+        if vision:
+            if not b64:
+                result["vision_error"] = "no screenshot available for vision fallback"
+            else:
+                try:
+                    from backend.modules.vision import analyze_image
+                    result["vision"] = await analyze_image(
+                        b64, prompt or f"Describe the visible content and controls of this {kind} screenshot.",
+                    )
+                except Exception as exc:
+                    result["vision_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+        result["vision_available"] = True
+        return result
 
     async def accessibility_snapshot(self, *, boxes: bool = False,
                                      depth: Optional[int] = None,
@@ -1352,7 +1739,7 @@ class PlaywrightPage:
         reported instead of silently dropping content.
         """
         out: dict = {"url": self._page.url, "title": "", "elements": [],
-                     "text": "", "frames": []}
+                     "text": "", "frames": [], "fallbacks": []}
         ref_frames: dict[str, int] = {}
         count = 0
         for index, frame in enumerate(frames):
@@ -1370,6 +1757,11 @@ class PlaywrightPage:
             ref_frames.update({e["ref"]: index for e in elements if e.get("ref")})
             count += len(elements)
             out["elements"].extend(elements)
+            for fb in raw.get("fallbacks") or []:
+                fb = dict(fb)
+                if index:
+                    fb["frame"] = index
+                out["fallbacks"].append(fb)
             if index == 0:
                 out["title"] = raw.get("title") or ""
                 out["text"] = raw.get("text") or ""
@@ -1394,6 +1786,8 @@ class PlaywrightPage:
                                                timeout=timeout_ms)
 
     async def current_url(self) -> str:
+        if self._pdf_url:
+            return self._pdf_url
         return self._page.url
 
     # -- uploads / downloads --------------------------------------------------
@@ -2109,6 +2503,7 @@ _ACCNAME_JS = r"""
     const inner = clean(el.innerText);
     const value = clean(typeof el.value === 'string' ? el.value : '');
     if (secret) return clean(aria || labelText || placeholder || title);
+    if (tag === 'CANVAS') return clean(aria || title || inner || 'canvas');
     if (tag === 'INPUT') {
       if (type === 'submit' || type === 'button' || type === 'reset') {
         return clean(inner || value || aria || labelText || placeholder || title);
@@ -2128,8 +2523,8 @@ _ACCNAME_JS = r"""
 
 SNAPSHOT_JS = ("""
 ([start]) => {
-  const out = {url: location.href, title: document.title, elements: [], text: ""};""" + _ACCNAME_JS + r"""
-  const TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+  const out = {url: location.href, title: document.title, elements: [], text: "", fallbacks: []};""" + _ACCNAME_JS + r"""
+  const TAGS = new Set(['A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY', 'CANVAS']);
   const ROLES = new Set([
     'button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'textbox',
     'searchbox', 'combobox', 'listbox', 'option', 'menuitem',
@@ -2191,6 +2586,15 @@ SNAPSHOT_JS = ("""
       if (el.readOnly) states.readonly = true;
       if (el.tagName === 'SUMMARY') states.expanded = !!(el.parentElement && el.parentElement.open);
       if (el.getAttribute('contenteditable') !== null) states.editable = true;
+    }
+    if (!secret && el.tagName === 'CANVAS') {
+      states.canvas = true;
+      out.fallbacks.push({
+        kind: 'canvas', ref, label: name,
+        bbox: {x: Math.round(rect.x), y: Math.round(rect.y),
+               width: Math.round(rect.width), height: Math.round(rect.height)},
+        note: 'Canvas pixels are outside DOM/AX; click by ref targets its centre; use fallback screenshot/vision for contents.',
+      });
     }
     out.elements.push({
       ref, tag: el.tagName.toLowerCase(),

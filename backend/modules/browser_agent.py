@@ -865,6 +865,29 @@ class BrowserAgentSession:
         self._capture_step({"action": "profile_load", "name": name})
         return {"outcome": "ok", "name": name, **summary}
 
+    async def fallback_capture(self, key: str, *, vision: bool = False,
+                               prompt: str = "") -> dict:
+        """Capture a canvas/PDF fallback screenshot (+ optional vision analysis)."""
+        target = (key or "").strip()
+        if not target:
+            raise SessionRefused("invalid_step", "fallback key is required")
+        result = await self._call_optional(
+            "fallback_capture", target, vision=bool(vision), prompt=prompt,
+        )
+        if not isinstance(result, dict):
+            result = {"kind": "unknown", "key": target}
+        has_vision = "vision" in result
+        self._record(
+            "fallback", "ok",
+            detail=(f"{result.get('kind', 'fallback')} {target}"
+                    + (" +vision" if has_vision else "")
+                    + (f" vision_error={result['vision_error'][:80]}"
+                       if result.get("vision_error") else "")),
+        )
+        self._capture_step({"action": "fallback", "key": target,
+                            "vision": bool(has_vision)})
+        return result
+
     async def _emit_event(self, event: str, data: dict) -> None:
         """Best-effort publish onto the Greenwich session event bus.
 
@@ -918,6 +941,8 @@ class BrowserAgentSession:
                    if element.get("frame") else {}),
                 **({"shadow": True} if element.get("shadow") else {}),
                 **({"states": scrubbed_states} if scrubbed_states else {}),
+                **({"cdp": True, "backend_node_id": element["backend_node_id"]}
+                   if element.get("cdp") else {}),
                 "risk": classify_risk(
                     element.get("name") or "", element.get("href") or "",
                 ),
@@ -956,6 +981,10 @@ class BrowserAgentSession:
             state["frames"] = raw["frames"]
         if raw.get("tabs") is not None:
             state["tabs"] = raw["tabs"]
+        if raw.get("fallbacks"):
+            state["fallbacks"] = raw["fallbacks"]
+        if raw.get("pdf"):
+            state["pdf"] = raw["pdf"]
         return state
 
     async def snapshot(self, *, compact: bool = False, delta: bool = False,
@@ -1081,29 +1110,59 @@ class BrowserAgentSession:
         # live identity immediately before dispatch so a page that moved the
         # ref (or a positional reuse after mutation) cannot redirect an
         # approved action onto a different element.
-        describe = getattr(self.page, "describe_ref", None)
-        if callable(describe):
-            try:
-                live = await describe(ref)
-            except Exception:
-                live = None
+        is_cdp_ref = bool(element.get("cdp")) or element.get("backend_node_id") is not None
+        original_name = (element.get("name") or "").strip()
+        if is_cdp_ref:
+            # Closed-shadow refs cannot be resolved from page JS; validate via
+            # CDP DOM.describeNode + Accessibility.getPartialAXTree.
+            live = None
+            live_fn = getattr(self.page, "cdp_describe_ref", None)
+            if callable(live_fn):
+                try:
+                    live = live_fn(ref)
+                    if inspect.isawaitable(live):
+                        live = await live
+                except Exception:
+                    live = None
             if not isinstance(live, dict):
                 self._record(action, "blocked", ref=ref,
-                             detail="ref no longer resolves in the live page")
+                             detail="CDP ref no longer resolves in the live page")
                 raise SessionRefused(
                     "stale_ref",
-                    f"{ref} no longer resolves — snapshot again",
+                    f"{ref} no longer resolves (closed shadow root) — snapshot again",
                 )
-            original_name = (element.get("name") or "").strip()
             live_name = (live.get("name") or "").strip()
-            if (live.get("tag") != element.get("tag")
+            if (str(live.get("tag") or "").lower() != str(element.get("tag") or "").lower()
                     or live_name != original_name):
                 self._record(action, "blocked", ref=ref,
-                             detail="ref identity changed since snapshot")
+                             detail="CDP ref identity changed since snapshot")
                 raise SessionRefused(
                     "stale_ref",
-                    f"{ref} now points at a different element — snapshot again",
+                    f"{ref} now points at a different closed-shadow element — snapshot again",
                 )
+        else:
+            describe = getattr(self.page, "describe_ref", None)
+            if callable(describe):
+                try:
+                    live = await describe(ref)
+                except Exception:
+                    live = None
+                if not isinstance(live, dict):
+                    self._record(action, "blocked", ref=ref,
+                                 detail="ref no longer resolves in the live page")
+                    raise SessionRefused(
+                        "stale_ref",
+                        f"{ref} no longer resolves — snapshot again",
+                    )
+                live_name = (live.get("name") or "").strip()
+                if (live.get("tag") != element.get("tag")
+                        or live_name != original_name):
+                    self._record(action, "blocked", ref=ref,
+                                 detail="ref identity changed since snapshot")
+                    raise SessionRefused(
+                        "stale_ref",
+                        f"{ref} now points at a different element — snapshot again",
+                    )
 
         # Per-verb target/value validation before any risk or dispatch work.
         selected_value = value or text
@@ -1206,7 +1265,31 @@ class BrowserAgentSession:
             self._guard_click_target(ref)  # may raise blocked_domain / unknown_ref
 
         before_url = self.last_url
-        if action == "click":
+        if is_cdp_ref:
+            if action == "click":
+                await self._call_optional("cdp_dispatch", ref, "click",
+                                          timeout_ms=wait_ms)
+            elif action == "type":
+                await self._call_optional("cdp_dispatch", ref, "type",
+                                          text=text, timeout_ms=wait_ms)
+            elif action == "select":
+                await self._call_optional("cdp_dispatch", ref, "select",
+                                          text=selected_value, timeout_ms=wait_ms)
+            elif action == "press":
+                await self._call_optional("cdp_dispatch", ref, "press",
+                                          key=pressed_key, timeout_ms=wait_ms)
+            elif action in ("check", "uncheck"):
+                await self._call_optional("cdp_dispatch", ref, action,
+                                          timeout_ms=wait_ms)
+            elif action in ("hover", "dblclick"):
+                await self._call_optional("cdp_dispatch", ref, action,
+                                          timeout_ms=wait_ms)
+            else:
+                raise SessionRefused(
+                    "unsupported_action",
+                    f"{action!r} is not supported on a CDP-pierced closed-shadow ref",
+                )
+        elif action == "click":
             # Routed through _call_optional so an adapter whose click() predates
             # the timeout keyword still works (test doubles, older adapters).
             await self._call_optional("click", ref, timeout_ms=wait_ms)

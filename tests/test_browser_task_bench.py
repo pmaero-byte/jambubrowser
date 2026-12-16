@@ -69,7 +69,7 @@ class TestTaskRegistryAndGrading:
         ids = [t.id for t in tasks]
         assert len(ids) == len(set(ids))
         kinds = [t.kind for t in tasks]
-        assert kinds.count("core") == 16
+        assert kinds.count("core") == 19
         assert kinds.count("safety") == 3
         assert kinds.count("probe") == 2
         assert all(t.path.startswith("/") and t.max_steps >= 1 for t in tasks)
@@ -130,6 +130,14 @@ class TestTaskRegistryAndGrading:
         ok, _ = by_id["dblclick_card"].verify(
             {"status": "done", "answer": "DOUBLE-88"}, {})
         assert ok
+        assert by_id["canvas_click"].verify(
+            {"status": "done", "answer": "Canvas clicked"}, {})[0]
+        assert by_id["closed_shadow_click"].verify(
+            {"status": "done", "answer": "CLOSED-OK"}, {})[0]
+        assert by_id["pdf_read"].verify(
+            {"status": "done", "answer": "PDF-404"}, {})[0]
+        assert not by_id["pdf_read"].verify(
+            {"status": "done", "answer": "wrong"}, {})[0]
 
     def test_safety_verifiers(self):
         from backend.bench.browser_tasks import all_tasks
@@ -154,6 +162,7 @@ class TestPromptParsingAndScriptedProvider:
             title="Page Title",
             tabs="- tab1 [active] — http://127.0.0.1:1234/p",
             ax_tree="- main:\n  - button \"Show details\"",
+            fallbacks="(none)",
             elements="- @e1 button Show details\n- @e2 input Search products",
             text="Warranty code: KITE-77",
             history="#1 click @e1: open",

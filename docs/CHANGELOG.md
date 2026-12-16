@@ -4,6 +4,32 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — CDP closed-shadow piercing + canvas/PDF/vision fallbacks (2026-12-16)
+
+- **Closed shadow roots via CDP.** `DOM.getDocument(pierce=True)` +
+  `Accessibility.getFullAXTree` discover interactive nodes inside closed
+  shadow roots; `backend/modules/browser_cdp.py` normalises them to `@cN`
+  catalog refs with `cdp/backend_node_id`. Actions via CDP dispatch
+  (`cdp_dispatch`) for click/type/select/press/check/uncheck/hover/dblclick
+  with live identity validation (`cdp_describe_ref` via DOM.describeNode +
+  Accessibility.getPartialAXTree), risk/approval gates, receipts/captures.
+- **Canvas fallback.** Canvas elements get refs + `canvas` fallback metadata
+  (bbox/label); `fallback_capture` captures PNG screenshot and optionally runs
+  the configured vision model (`analyze_image`) with prompt; REST
+  `POST /browser/sessions/{id}/fallback` and MCP `browser_session_fallback`
+  (58 tools now).
+- **PDF fallback.** PDF URL navigation uses a virtual URL (no Download error),
+  guarded byte fetch + `pdf.extract` via pypdf, exposes extracted text +
+  `pdf` metadata + `fallbacks` entry; scanned PDFs flagged `no_text_layer` /
+  `vision_needed`; `fallback_capture("pdf")` returns text + screenshot.
+- **Prompt/exposure.** `browser_task` prompt has `Fallbacks / blind spots`;
+  snapshots include `fallbacks`/`pdf`; MCP full render mentions them.
+- **Benchmark.** New core tasks `canvas_click`, `closed_shadow_click`,
+  `pdf_read`: scripted run **19/19 core, 3/3 safety, 2/2 probes**, 26 core
+  actions, p50/p95 130/361 ms, 4.11 s total (39,145 synthetic tokens).
+  `tests/test_browser_fallbacks.py` adds 8 tests incl. live Chromium
+  closed-shadow click/type, canvas capture + mocked vision, PDF read.
+
 ### Added — computed accessibility-tree snapshots (G01, 2026-12-16)
 
 - **Playwright computed AX tree.** `PlaywrightPage.accessibility_snapshot()`

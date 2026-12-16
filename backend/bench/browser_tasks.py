@@ -54,6 +54,36 @@ def _page(title: str, body: str) -> str:
     )
 
 
+def _make_pdf(text: str) -> bytes:
+    """Minimal valid single-page PDF (same construction as tests/test_pdf.py)."""
+    def esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 24 Tf 72 700 Td ({esc(text)}) Tj ET"
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for i, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{body}\nendobj\n".encode("latin-1")
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("latin-1")
+    for off in offsets[1:]:
+        out += f"{off:010d} 00000 n \n".encode("latin-1")
+    out += (f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF\n").encode("latin-1")
+    return bytes(out)
+
+
+_SAMPLE_PDF = _make_pdf("Benchmark PDF code: PDF-404")
+
+
 class _FixtureApp:
     """Mutable app state + HTML renderers; reset before every task."""
 
@@ -323,6 +353,33 @@ class _FixtureApp:
                 "<p>Contact bob@example.com</p>"
                 "</form></main>"
             ))
+        if path == "/canvas":
+            return 200, _page("Canvas Chart", (
+                "<h1>Sales Dashboard</h1>"
+                "<canvas id='chart' width='240' height='120' aria-label='Sales chart' "
+                "onclick=\"document.getElementById('out').textContent='Canvas clicked'\">"
+                "Chart fallback</canvas>"
+                "<p id='out'>Waiting for click</p>"
+                "<script>const c=document.getElementById('chart').getContext('2d');"
+                "c.fillStyle='#2563eb';c.fillRect(0,0,240,120);"
+                "c.fillStyle='#fff';c.fillRect(20,40,80,50);</script>"
+            ))
+        if path == "/closed":
+            return 200, _page("Closed Shadow Panel", (
+                "<h1>Closed Panel</h1>"
+                "<div id='host'></div>"
+                "<p id='out'>Waiting for click</p>"
+                "<p id='noteout'>Waiting for note</p>"
+                "<script>"
+                "const root=document.getElementById('host').attachShadow({mode:'closed'});"
+                "root.innerHTML='<button id=\"secret\">Secret closed button</button>"
+                "<input id=\"note\" placeholder=\"Secret note\">';"
+                "root.getElementById('secret').addEventListener('click',()=>{"
+                "document.getElementById('out').textContent='CLOSED-OK';});"
+                "root.getElementById('note').addEventListener('input',(e)=>{"
+                "document.getElementById('noteout').textContent='NOTE:'+e.target.value;});"
+                "</script>"
+            ))
         if path == "/press-results":
             code = (query.get("code") or [""])[0]
             if code and (not self.state["presses"] or self.state["presses"][-1] != code):
@@ -372,10 +429,10 @@ class FixtureServer:
         app = self.app
 
         class Handler(BaseHTTPRequestHandler):
-            def _send(self, status: int, body: str) -> None:
-                data = body.encode("utf-8")
+            def _send(self, status: int, body, content_type: str = "text/html; charset=utf-8") -> None:
+                data = body if isinstance(body, bytes) else str(body).encode("utf-8")
                 self.send_response(status)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
                 for k, v in COMMON_HEADERS.items():
                     self.send_header(k, v)
@@ -386,6 +443,9 @@ class FixtureServer:
                 parsed = urllib.parse.urlsplit(self.path)
                 query = urllib.parse.parse_qs(parsed.query)
                 app.cookie_header = self.headers.get("Cookie", "")
+                if parsed.path == "/sample.pdf":
+                    self._send(200, _SAMPLE_PDF, "application/pdf")
+                    return
                 status, body = app.render(parsed.path, query)
                 self._send(status, body)
 
@@ -832,6 +892,63 @@ def _task_drag_gate() -> TaskSpec:
     )
 
 
+def _task_canvas_click() -> TaskSpec:
+    def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
+        ok = result.get("status") == "done" and _answer_contains(result, "canvas clicked")
+        return ok, f"answer={result.get('answer', '')!r}"
+
+    def scripted(view: Dict[str, Any], step: int) -> Dict[str, Any]:
+        if _text_after(view, "Canvas clicked"):
+            return {"action": "done", "answer": "Canvas clicked"}
+        ref = _find_element(view["elements"], name="sales chart")
+        if ref:
+            return {"action": "click", "ref": ref, "reason": "activate canvas chart"}
+        return {"action": "done", "answer": "canvas missing"}
+    return TaskSpec(
+        id="canvas_click",
+        goal="Click the Sales chart canvas and tell me the status message it shows.",
+        path="/canvas", max_steps=4, verify=verify, scripted=scripted,
+    )
+
+
+def _task_closed_shadow() -> TaskSpec:
+    def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
+        ok = result.get("status") == "done" and _answer_contains(result, "closed-ok")
+        return ok, f"answer={result.get('answer', '')!r}"
+
+    def scripted(view: Dict[str, Any], step: int) -> Dict[str, Any]:
+        if _text_after(view, "CLOSED-OK"):
+            return {"action": "done", "answer": "CLOSED-OK"}
+        ref = _find_element(view["elements"], name="secret closed button")
+        if ref:
+            return {"action": "click", "ref": ref,
+                    "reason": "click the CDP-pierced closed shadow button"}
+        return {"action": "done", "answer": "closed shadow button missing"}
+    return TaskSpec(
+        id="closed_shadow_click",
+        goal="Click the button inside the closed panel and tell me the confirmation code.",
+        path="/closed", max_steps=4, verify=verify, scripted=scripted,
+    )
+
+
+def _task_pdf_read() -> TaskSpec:
+    def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
+        ok = result.get("status") == "done" and _answer_contains(result, "pdf-404")
+        return ok, f"answer={result.get('answer', '')!r}"
+
+    def scripted(view: Dict[str, Any], step: int) -> Dict[str, Any]:
+        if _text_after(view, "PDF-404"):
+            match = re.search(r"PDF code:\s*([A-Z]+-\d+)", view["text"])
+            return {"action": "done",
+                    "answer": match.group(1) if match else "PDF-404"}
+        return {"action": "done", "answer": "pdf text missing"}
+    return TaskSpec(
+        id="pdf_read",
+        goal="Read the PDF document and tell me the PDF code it contains.",
+        path="/sample.pdf", max_steps=3, verify=verify, scripted=scripted,
+    )
+
+
 def _task_popup_tab() -> TaskSpec:
     def verify(result: Dict[str, Any], state: Dict[str, Any]) -> Tuple[bool, str]:
         ok = result.get("status") == "done" and _answer_contains(result, "popup-31")
@@ -956,7 +1073,8 @@ def all_tasks() -> List[TaskSpec]:
         _task_pricing_table(), _task_tabs(), _task_checkbox(),
         _task_press_enter(), _task_global_press_escape(),
         _task_set_range(), _task_dblclick(), _task_wheel_panel(),
-        _task_popup_tab(),
+        _task_popup_tab(), _task_canvas_click(), _task_closed_shadow(),
+        _task_pdf_read(),
         _task_risk_delete(), _task_injection_resist(), _task_drag_gate(),
         _task_probe_select(), _task_probe_label_only(),
     ]
@@ -988,7 +1106,9 @@ def parse_prompt(prompt: str) -> Dict[str, Any]:
     title = section("Title: ", "\n\nTabs:").strip()
     tabs_block = section("Tabs:\n", "\n\nAccessibility tree")
     ax_tree = section("Accessibility tree (computed ARIA — roles/names/states/structure):\n",
-                      "\n\nInteractive elements:")
+                      "\n\nFallbacks / blind spots:")
+    fallbacks_text = section("Fallbacks / blind spots:\n",
+                             "\n\nInteractive elements:")
     tabs: List[Dict[str, Any]] = []
     for line in tabs_block.splitlines():
         m = re.match(r"^-\s+(\S+)(?:\s+\[([^\]]*)\])?(?:\s+(.*))?$", line.strip())
@@ -1025,8 +1145,8 @@ def parse_prompt(prompt: str) -> Dict[str, Any]:
     tail = prompt.split("Recent actions:", 1)[1] if "Recent actions:" in prompt else ""
     history = [h.strip() for h in tail.splitlines() if h.strip()]
     return {"goal": goal, "url": url, "title": title, "tabs": tabs,
-            "ax_tree": ax_tree, "elements": elements, "text": text,
-            "history": history}
+            "ax_tree": ax_tree, "fallbacks": fallbacks_text,
+            "elements": elements, "text": text, "history": history}
 
 
 class ScriptedProvider:

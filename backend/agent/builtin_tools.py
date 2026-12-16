@@ -405,6 +405,9 @@ Tabs:
 Accessibility tree (computed ARIA — roles/names/states/structure):
 {ax_tree}
 
+Fallbacks / blind spots:
+{fallbacks}
+
 Interactive elements:
 {elements}
 
@@ -454,6 +457,41 @@ def _format_ax_for_prompt(state: dict, *, max_lines: int = 80,
     elif omitted:
         out += f"\n… and {omitted} more AX line(s)"
     return out
+
+
+def _format_fallbacks(state: dict) -> str:
+    """Compact prompt rendering of canvas/PDF/closed-shadow blind spots."""
+    items = state.get("fallbacks") or []
+    if not items:
+        return "(none)"
+    lines = []
+    for fb in items[:10]:
+        kind = fb.get("kind", "fallback")
+        if kind == "canvas":
+            bbox = fb.get("bbox") or {}
+            lines.append(
+                f"- canvas ref={fb.get('ref')} \"{fb.get('label', '')}\" "
+                f"bbox={bbox.get('x', '?')},{bbox.get('y', '?')},"
+                f"{bbox.get('width', '?')}x{bbox.get('height', '?')} "
+                "(pixels outside DOM/AX; click center by ref; fetch fallback capture for screenshot/vision)"
+            )
+        elif kind == "pdf":
+            bits = [f"pages={fb.get('pages', '?')}"]
+            if fb.get("no_text_layer"):
+                bits.append("no_text_layer=true (needs vision/OCR)")
+            if fb.get("text_chars"):
+                bits.append(f"text_chars={fb.get('text_chars')}")
+            if fb.get("error"):
+                bits.append(f"error={str(fb.get('error'))[:80]}")
+            lines.append(f"- pdf {fb.get('url', '')} " + ", ".join(bits))
+        elif kind == "closed_shadow_root":
+            lines.append(
+                f"- closed_shadow_root count={fb.get('count', 0)} "
+                f"refs={','.join(fb.get('refs') or [])} (actionable via CDP)"
+            )
+        else:
+            lines.append(f"- {kind}: {fb.get('note', '')[:120]}")
+    return "\n".join(lines)
 
 
 async def _security_snapshot(session) -> dict:
@@ -559,6 +597,7 @@ async def browser_task(
                 title=(state.get("title") or "")[:120],
                 tabs=_format_tabs(state.get("tabs")),
                 ax_tree=_format_ax_for_prompt(state),
+                fallbacks=_format_fallbacks(state),
                 elements="\n".join(lines) if lines else "(no interactive elements found)",
                 text=(state.get("text") or "")[:1500],
                 history="\n".join(history[-6:]) if history else "(none yet)",
