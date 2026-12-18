@@ -2271,3 +2271,90 @@ process (SQLite `oauth_ip_throttle`, single-host shared file); there is no
 cross-node SQLite fallback, health-check circuit breaker, CAPTCHA, or
 edge/provider WAF integration. Real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance.
+
+## 35. FIDO MDS3 metadata lookup, offline cache and allowed-authenticator policy (18 December 2026)
+
+**What was added (`backend/core/fido_mds.py`, `backend/mcp_oauth_server.py`).**
+
+- **JWS verification and metadata parsing.** `_parse_mds_jwt` strictly parses
+  three-part compact JWS base64url/JSON headers/payloads/signatures;
+  `_verify_jwt_signature` supports `RS256/384/512` (RSA PKCS#1 v1.5),
+  `ES256/384/512` (ECDSA) and `EdDSA` (Ed25519/Ed448), enforcing key/algorithm
+  type matches and rejecting `alg=none`. `_verify_mds_jws` validates the
+  `x5c` DER chain with the WebAuthn chain verifier against trusted MDS root
+  certificates and verifies the JWS signature (statement JWTs may fall back to
+  the verified TOC signer key when x5c is absent). `_parse_mds_time` parses
+  `nextUpdate` dates/datetimes; serial `no` must be non-negative and
+  non-decreasing versus cache; `normalize_aaguid` and
+  `parse_attestation_types` normalize UUID/allowlist inputs and FIDO registry
+  type names (`basic_full` 15879, `basic_surrogate` 15880, `attca` 15881,
+  `anonca` 15882) or numeric values.
+- **MDS3 client + cache.** `Mds3Client` resolves BLOB/TOC entries by
+  normalized AAGUID, checks entry hash is 32-byte SHA-256 of raw statement JWT
+  bytes, verifies statement signature/trust/AAGUID equality, and returns
+  description, attestation types, protocol family, schema version,
+  attestation-root count and attestation certificate key identifiers. Sources:
+  offline TOC file + statements directory (`<normalized-aaguid>.jwt`) or
+  HTTPS-only MDS URL (redirect must remain HTTPS; response size limits);
+  `_http_get` uses urllib with timeout. Verified BLOB/statements are stored in
+  an atomic temp-file + `os.replace` JSON cache (0600 where supported),
+  default `<oauth-db>.mds-cache.json`; fetch/file errors fall back to valid
+  cached BLOB/statements, corrupt cache JSON is ignored with a warning,
+  rollback and expiry are always rechecked from cached JWT content.
+- **OAuth policy enforcement + status.** Env: `..._MDS_POLICY` (`off` default,
+  `if-present`, `required`), `..._MDS_ROOTS_FILE`,
+  `..._MDS_TOC_FILE`, `..._MDS_STATEMENTS_DIR`, `..._MDS_URL`,
+  `..._MDS_CACHE_FILE`, `..._MDS_TIMEOUT` (0.5–30 s, default 5 s),
+  `..._MDS_ALLOWED_AAGUIDS`, `..._MDS_ALLOWED_ATTESTATION_TYPES`.
+  `finish_passkey_registration` calls `_enforce_webauthn_mds` after WebAuthn
+  verification before storage. `enforce_mds_policy`: AAGUID allowlist check,
+  lookup, required rejects no metadata, if-present allows unknown AAGUIDs
+  unless attestation-type allowlisting cannot be checked, type intersection
+  check; any MDS/config/transport error fails closed as ValueError -> HTTP 400
+  without storing a credential. `status.webauthn_mds` exposes policy, roots/
+  TOC/statements-dir flags, online `toc_url`, cache file, timeout, allowlists
+  or `error`. CI kernel job command includes `tests/test_mcp_oauth_mds.py`.
+
+**Tests + local evidence.**
+
+- New `tests/test_mcp_oauth_mds.py` — **4 passed** (using synthetic EC MDS
+  root/signer certs and compact JWS fixtures):
+  - `test_offline_lookup_cache_and_policy`: offline lookup fields, cache JSON
+    contents (TOC + statement hash/JWT), cached statement and TOC reuse after
+    deleting offline files, missing-entry None, AAGUID/type allowlist policy,
+    required/if-present/off semantics, invalid AAGUID/policy/type parsing.
+  - `test_online_fetch_cache_fallback`: mocked HTTPS fetch of TOC + statement,
+    timeout propagation, cache creation, then simulated offline fetch using
+    cached BLOB/statement.
+  - `test_verification_failures_rollback_and_cache_corruption`: tampered TOC
+    and statement signatures, missing x5c, `alg=none`, untrusted roots,
+    expired `nextUpdate`, bad hash lengths/hash mismatch, statement AAGUID
+    mismatch, non-HTTPS URLs, corrupt cache recovery, serial rollback
+    (no=5 -> no=4), missing TOC/statement errors.
+  - `test_registration_mds_policy_allowlists_and_config_errors`: OAuth
+    registration direct flow with default `off` and configured MDS policy;
+    status metadata equality, cache creation on successful registration,
+    allowed AAGUID/type pass, AAGUID/type/metadata rejection under required
+    and if-present, invalid policy/AAGUID/type config errors and missing roots
+    file failing closed without storing credentials.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **75 passed** in 16.38 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3239 passed, 15 skipped, 0 failed** in 103.23 s.
+- Ruff clean on changed files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (new module public
+  classes/methods documented; debug-prints 40, long functions 15, long files
+  4, duplicate definitions 0, silent excepts 0).
+- Remote GitHub Actions CI evidence for this commit is recorded below after
+  the temporary draft PR validation run.
+
+**Remaining limits.** MDS3 verification uses synthetic offline fixtures and
+mocked `_http_get` online fetch, not a live fidoalliance.org network test or
+real FIDO root bundle in CI. Metadata statement `attestationRootCertificates`
+are counted/exposed but not automatically merged into WebAuthn attestation
+trust roots; there is no background refresh scheduler, alternative metadata
+URL/`statusReports` handling, legal-header/privacy enforcement, MDS signer
+certificate CRL/OCSP checks, or attestationCertificateKeyIdentifiers allowlist
+policy. Cache is a single local JSON file (not distributed across OAuth
+workers), and if-present treats transport/config errors as fail-closed. Real
+credentials/browser_task pass@1 remains blocked by provider HTTP 402
+insufficient balance.

@@ -4,6 +4,57 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — FIDO MDS3 metadata lookup, caching and allowed-authenticator policy (18 December 2026)
+
+- **MDS3 verifier/client (`backend/core/fido_mds.py`).** New standard-library +
+  existing-cryptography MDS3 client: compact JWS parsing (`RS256/384/512`,
+  `ES256/384/512`, `EdDSA`; `none` rejected), x5c DER chain verification
+  through the existing WebAuthn chain verifier against configured MDS roots,
+  JWT signature verification, `nextUpdate` parsing (date-only treated as end
+  of UTC day), monotonic serial `no` rollback rejection, AAGUID normalization
+  and attestation-type parser (`basic_full` 15879, `basic_surrogate` 15880,
+  `attca` 15881, `anonca` 15882, or numeric values). Metadata statements are
+  matched by TOC SHA-256 `hash` (32 bytes, base64url) against raw statement
+  bytes, verified with statement x5c against MDS roots (or TOC signer key
+  fallback when x5c absent), checked for AAGUID equality, and normalized into
+  description, attestation types, protocol family/schema version, root
+  certificate count and key identifiers.
+- **Offline/online sources + atomic cache.** `Mds3Client` supports offline
+  `JAMBU_OAUTH_WEBAUTHN_MDS_TOC_FILE` + `JAMBU_OAUTH_WEBAUTHN_MDS_STATEMENTS_DIR`
+  (`<normalized-aaguid>.jwt`) and online HTTPS `JAMBU_OAUTH_WEBAUTHN_MDS_URL`
+  (redirect must remain HTTPS, response size limits), with a 0600 atomically
+  replaced JSON cache (`JAMBU_OAUTH_WEBAUTHN_MDS_CACHE_FILE`, default
+  `<JAMBU_OAUTH_DB>.mds-cache.json` except `:memory:`). Online fetch errors and
+  missing offline TOC files fall back to verified cached BLOBs; cached
+  statements are reused when hash matches; corrupt caches are ignored with a
+  warning and rewritten; cache write failures log warnings without hiding
+  verified lookups.
+- **OAuth registration policy + status (`backend/mcp_oauth_server.py`).** New
+  env vars `JAMBU_OAUTH_WEBAUTHN_MDS_POLICY` (`off` default, `if-present`,
+  `required`), `..._MDS_ROOTS_FILE`, `..._MDS_TOC_FILE`,
+  `..._MDS_STATEMENTS_DIR`, `..._MDS_URL`, `..._MDS_CACHE_FILE`,
+  `..._MDS_TIMEOUT` (0.5–30 s, default 5 s),
+  `..._MDS_ALLOWED_AAGUIDS` and `..._MDS_ALLOWED_ATTESTATION_TYPES`.
+  `finish_passkey_registration` enforces MDS after WebAuthn verification and
+  before credential storage; `required` rejects missing metadata, `if-present`
+  allows unknown AAGUIDs unless attestation-type allowlisting cannot be
+  verified, allowlists reject other AAGUIDs/attestation types, and MDS
+  config/fetch/verification errors fail closed as HTTP 400/ValueError.
+  `status.webauthn_mds` reports policy, roots/TOC/statements-dir flags,
+  online `toc_url`, cache file, timeout, allowlists or `error`.
+- **Tests + local evidence.** New `tests/test_mcp_oauth_mds.py` (4 tests)
+  covers offline metadata lookup/cache persistence and cached statement/TOC
+  fallback, mocked online fetch + cache fallback, policy/allowlist evaluation,
+  tampered JWT/missing x5c/`alg=none`/untrusted root/expired BLOB/bad hash/
+  statement AAGUID mismatch/tampered statement/non-HTTPS URL/rollback/corrupt
+  cache/missing files, and OAuth registration policy/config-error behavior.
+  All OAuth suites (`tests/test_mcp_oauth_*.py`) **75 passed** in 16.38 s; full
+  backend suite **3239 passed, 15 skipped, 0 failed** in 103.23 s; ruff clean
+  on changed files; code-health baseline gate passes unchanged. CI kernel job
+  now includes `tests/test_mcp_oauth_mds.py`. Docs updated in
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §35.
+
 ### Added — Redis-compatible distributed OAuth rate limiting with SQLite fallback (18 December 2026)
 
 - **Redis-compatible throttle backend (`backend/core/redis_rate_limit.py`).**

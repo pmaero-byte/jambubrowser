@@ -228,6 +228,14 @@ JAMBU_OAUTH_REDIS_URL=redis://127.0.0.1:6379/0
 JAMBU_OAUTH_REDIS_PREFIX=jambu:oauth:ratelimit:
 JAMBU_OAUTH_REDIS_TIMEOUT=1.0
 
+# FIDO MDS3 AAGUID metadata policy (off by default)
+JAMBU_OAUTH_WEBAUTHN_MDS_POLICY=off  # or if-present / required
+JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE=/etc/jambu/mds-roots.pem
+JAMBU_OAUTH_WEBAUTHN_MDS_TOC_FILE=  # offline signed BLOB JWT (optional)
+JAMBU_OAUTH_WEBAUTHN_MDS_STATEMENTS_DIR=  # offline <aaguid>.jwt directory
+JAMBU_OAUTH_WEBAUTHN_MDS_CACHE_FILE=  # defaults to <oauth-db>.mds-cache.json
+JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_ATTESTATION_TYPES=basic_full,basic_surrogate
+
 # Sandbox (/exec): force SubprocessSandbox instead of Docker
 JAMBU_SANDBOX_DISABLE_DOCKER=1
 ```

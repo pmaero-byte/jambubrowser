@@ -508,6 +508,45 @@ optional upstream OIDC federation):
   origin and display name default from the request origin (or
   `JAMBU_OAUTH_EMAIL_LINK_BASE`) and can be pinned with
   `JAMBU_OAUTH_WEBAUTHN_RP_ID`/`JAMBU_OAUTH_WEBAUTHN_ORIGIN`/`..._RP_NAME`.
+- **FIDO Metadata Service (MDS3) AAGUID lookups + allowed-authenticator
+  policy (`backend/core/fido_mds.py`):** when
+  `JAMBU_OAUTH_WEBAUTHN_MDS_POLICY` is `if-present` or `required` (default
+  `off`), passkey registration resolves the authenticator AAGUID against a
+  verified MDS3 BLOB/TOC and metadata statement before storing the credential.
+  TOC JWTs (compact JWS, `ES256/384/512`, `RS256/384/512` or `EdDSA`; `none`
+  rejected) require an `x5c` certificate chain validated against PEM roots in
+  `JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE` using the WebAuthn chain verifier,
+  valid `nextUpdate` freshness, a non-decreasing `no` serial versus cache
+  (rollback rejected), and signature verification over the JWS input. Sources:
+  offline `JAMBU_OAUTH_WEBAUTHN_MDS_TOC_FILE` (signed BLOB JWT) and
+  `JAMBU_OAUTH_WEBAUTHN_MDS_STATEMENTS_DIR` (`<normalized-aaguid>.jwt`), or
+  online `JAMBU_OAUTH_WEBAUTHN_MDS_URL` (default
+  `https://mds3.fidoalliance.org/`, HTTPS only, timeout
+  `JAMBU_OAUTH_WEBAUTHN_MDS_TIMEOUT` default 5 s). Per-AAGUID metadata
+  statement JWTs are selected by the TOC `hash` (SHA-256 of raw statement
+  bytes, 32 bytes), signature-verified via x5c against MDS roots (or TOC
+  signer key when x5c absent), and checked for AAGUID equality. The BLOB and
+  statements are cached in an atomically replaced 0600 JSON file
+  (`JAMBU_OAUTH_WEBAUTHN_MDS_CACHE_FILE`, default
+  `<_db_path>.mds-cache.json`; omitted for `:memory:`); online fetch failures
+  and missing offline TOC files fall back to valid cached BLOBs/statements,
+  corrupt caches are ignored with a warning, and verified records expose
+  description, `attestationTypes`, protocol family, schema version,
+  root-certificate count and certificate key identifiers.
+  Allowed-authenticator policy: optional
+  `JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_AAGUIDS` (comma list, dashes/case
+  normalized) rejects other AAGUIDs, and
+  `JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_ATTESTATION_TYPES` accepts FIDO registry
+  names (`basic_full` 15879, `basic_surrogate` 15880, `attca` 15881,
+  `anonca` 15882) or numeric values and requires the metadata statement's
+  `attestationTypes` to intersect the allowlist. `required` rejects AAGUIDs
+  without trusted metadata; `if-present` allows unknown AAGUIDs unless an
+  attestation-type allowlist cannot be checked; MDS transport/verification/
+  config errors fail registration closed with HTTP 400/ValueError. Registration
+  responses and metadata lookups remain process/DB based; `status.webauthn_mds`
+  reports policy, roots/TOC/statements-dir flags, `toc_url` (when online),
+  `cache_file`, timeout and allowlists or `error`; default policy `off` adds no
+  MDS config requirements.
 - **Custom email templates + resend verification:** verification, password-reset
   and change-email messages render from default templates with placeholders
   `{username}`, `{email}`, `{link}`, `{hours}`/`{expires_hours}`,
@@ -637,9 +676,14 @@ optional upstream OIDC federation):
   attestation trust (`none`/`if-present`/`required`) is enforced for packed
   x5c chains with CA constraints and format/AAGUID allowlists against a static
   PEM root file, plus offline CRL and OCSP response validation via configured
-  bundles (`off`/`if-present`/`required`), but there is no live network
+  bundles (`off`/`if-present`/`required`) and verified FIDO MDS3 metadata
+  lookups/allowed-authenticator policy with atomic JSON cache (offline
+  fixtures or online HTTPS), but there is no live-network MDS3 fetch test
+  against fidoalliance.org, no automatic use of metadata
+  `attestationRootCertificates` as WebAuthn attestation roots, no periodic
+  background MDS refresh/alternate URL fallback, and no live network
   OCSP/CRL fetching or OCSP stapling, CRL distribution-point/indirect/delta-CRL
-  handling, FIDO metadata service lookup, or format-specific
+  handling, or format-specific
   attestation-statement verification for formats other than packed (`required`
   rejects those formats); conditional UI depends on browser support. Local
   SQLite remains the metadata store.
@@ -713,6 +757,15 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY` | `off` (default), `if-present`, or `required` CRL/OCSP revocation policy for verified attestation chains (`required` needs attestation policy `required`) |
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE` | PEM bundle of `X509 CRL` blocks or one DER CRL used for attestation revocation checks |
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE` | PEM bundle of `OCSP RESPONSE` blocks or one DER OCSP response used for attestation revocation checks (at least one of CRLs/OCSP file is required when revocation policy is not `off`) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_POLICY` | FIDO MDS3 policy: `off` (default), `if-present` (allow unknown AAGUIDs), or `required` (AAGUID must resolve to trusted metadata) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE` | PEM bundle of trusted MDS3 BLOB/statement x5c signer roots (required when MDS policy is not `off`) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_TOC_FILE` | Offline signed MDS3 BLOB JWT file (takes precedence over `..._MDS_URL`; falls back to cache if unreadable) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_STATEMENTS_DIR` | Offline directory of `<normalized-aaguid>.jwt` metadata statement JWTs |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_URL` | Online MDS3 BLOB URL (`https://` only; default `https://mds3.fidoalliance.org/`) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_CACHE_FILE` | JSON cache path for verified TOC/statements (default `<JAMBU_OAUTH_DB>.mds-cache.json`; omitted for `:memory:`) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_TIMEOUT` | MDS3 HTTP connect/read timeout seconds (default 5.0, range 0.5–30) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_AAGUIDS` | Optional comma-separated allowed AAGUID allowlist (dashes/case normalized) |
+| `JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_ATTESTATION_TYPES` | Optional comma-separated FIDO `attestationTypes` allowlist (`basic_full`, `basic_surrogate`, `attca`, `anonca`, or numeric registry values) |
 | `JAMBU_OAUTH_KEY_PROVIDER` | `local` (default), `command`, `aws-kms`, or `module:attr` key/secret provider |
 | `JAMBU_OAUTH_KEY_PROVIDER_COMMAND` | Command argv for `command` provider (JSON stdin/stdout KMS/HSM adapter) |
 | `JAMBU_OAUTH_KEY_PROVIDER_NAME` | Stable provider tag stored with keys/envelopes (default `command`; `aws-kms` for AWS KMS) |
@@ -921,6 +974,14 @@ the tool names.
   counts, delegated OCSP registration success/metadata, revoked response
   rejection without storage, missing coverage, malformed bundle and missing
   revocation source fail-closed behavior.
+  `tests/test_mcp_oauth_mds.py` (4 tests) covers MDS3 offline lookup metadata
+  fields/cache persistence, cached statement/TOC fallback after files vanish,
+  online mocked fetch + cache fallback, allowlist/attestation-type/policy
+  enforcement, verification failures (tampered signatures, missing x5c,
+  `alg=none`, untrusted roots, expired `nextUpdate`, bad hash lengths/mismatch,
+  statement AAGUID mismatch, tampered statement, non-HTTPS URL, rollback,
+  corrupt cache, missing TOC/statement), and end-to-end OAuth registration
+  policy/allowlist/status/config-error behavior with cache creation.
   `tests/test_mcp_oauth_key_provider.py` (8 tests) covers local
   AES-256-GCM encrypt/decrypt + context/wrong-key/validation failures, local
   RSA key create/sign/verify, master-key at-rest encryption of signing keys/

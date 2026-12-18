@@ -61,6 +61,14 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from backend.core.fido_mds import (
+    MDS3_DEFAULT_URL,
+    Mds3Client,
+    MdsError,
+    enforce_mds_policy,
+    normalize_aaguid,
+    parse_attestation_types,
+)
 from backend.core.key_provider import (
     KeyProviderError,
     get_key_provider,
@@ -3147,6 +3155,151 @@ def _webauthn_attestation_settings() -> dict[str, Any]:
     }
 
 
+def _webauthn_mds_settings() -> dict[str, Any]:
+    """Parse MDS3 policy, roots, offline/online sources and allowlists."""
+    policy = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_POLICY") or "off"
+    ).strip().lower() or "off"
+    if policy not in ("off", "if-present", "required"):
+        raise ValueError(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_POLICY must be off, if-present or required"
+        )
+    if policy == "off":
+        return {"policy": "off"}
+    roots_file = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE") or ""
+    ).strip()
+    if not roots_file:
+        raise ValueError(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_POLICY requires "
+            "JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE"
+        )
+    try:
+        with open(roots_file, "rb") as handle:
+            roots_data = handle.read()
+    except OSError as exc:
+        raise ValueError(f"cannot read MDS roots file: {exc}") from exc
+    try:
+        roots = parse_pem_certificates(roots_data)
+    except WebAuthnError as exc:
+        raise ValueError(str(exc)) from exc
+    if not roots:
+        raise ValueError("MDS roots file contains no certificates")
+    try:
+        timeout = float(
+            (os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_TIMEOUT") or "5").strip()
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_TIMEOUT must be numeric"
+        ) from exc
+    if not 0.5 <= timeout <= 30.0:
+        raise ValueError(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_TIMEOUT must be between 0.5 and 30 seconds"
+        )
+    toc_file = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_TOC_FILE") or ""
+    ).strip() or None
+    statements_dir = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_STATEMENTS_DIR") or ""
+    ).strip() or None
+    toc_url = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_URL") or ""
+    ).strip() or MDS3_DEFAULT_URL
+    cache_file = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_CACHE_FILE") or ""
+    ).strip()
+    if not cache_file:
+        db_path = _db_path()
+        cache_file = None if db_path == ":memory:" else f"{db_path}.mds-cache.json"
+    allowed_aaguids: list[str] = []
+    raw_allowed = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_AAGUIDS") or ""
+    )
+    try:
+        for part in raw_allowed.split(","):
+            if part.strip():
+                allowed_aaguids.append(normalize_aaguid(part))
+    except MdsError as exc:
+        raise ValueError(
+            f"JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_AAGUIDS: {exc}"
+        ) from exc
+    try:
+        allowed_types = parse_attestation_types(
+            os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_ATTESTATION_TYPES")
+            or ""
+        )
+    except MdsError as exc:
+        raise ValueError(
+            f"JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_ATTESTATION_TYPES: {exc}"
+        ) from exc
+    return {
+        "policy": policy,
+        "roots": roots,
+        "toc_url": toc_url,
+        "toc_file": toc_file,
+        "statements_dir": statements_dir,
+        "cache_path": cache_file,
+        "timeout": timeout,
+        "allowed_aaguids": sorted(set(allowed_aaguids)),
+        "allowed_attestation_types": sorted(set(allowed_types)),
+        "roots_configured": len(roots),
+        "toc_file_configured": bool(toc_file),
+        "statements_dir_configured": bool(statements_dir),
+    }
+
+
+def _webauthn_mds_status() -> dict[str, Any]:
+    """Return non-secret MDS3 configuration/status for OAuth status output."""
+    policy = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_POLICY") or "off"
+    ).strip().lower() or "off"
+    status: dict[str, Any] = {"policy": policy}
+    if policy == "off":
+        return status
+    try:
+        settings = _webauthn_mds_settings()
+    except (ValueError, MdsError) as exc:
+        status["error"] = str(exc)
+        return status
+    status.update({
+        "roots_configured": settings["roots_configured"],
+        "toc_file_configured": settings["toc_file_configured"],
+        "statements_dir_configured": settings["statements_dir_configured"],
+        "toc_url": None if settings["toc_file"] else settings["toc_url"],
+        "cache_file": settings["cache_path"],
+        "timeout": settings["timeout"],
+        "allowed_aaguids": settings["allowed_aaguids"],
+        "allowed_attestation_types": settings["allowed_attestation_types"],
+    })
+    return status
+
+
+def _enforce_webauthn_mds(aaguid: str) -> Optional[dict[str, Any]]:
+    """Resolve MDS3 metadata and enforce allowed-authenticator policy."""
+    settings = _webauthn_mds_settings()
+    if settings["policy"] == "off":
+        return None
+    try:
+        client = Mds3Client(
+            settings["roots"],
+            toc_url=settings["toc_url"],
+            toc_file=settings["toc_file"],
+            statements_dir=settings["statements_dir"],
+            cache_path=settings["cache_path"],
+            timeout=settings["timeout"],
+        )
+        return enforce_mds_policy(
+            aaguid,
+            policy=settings["policy"],
+            client=client,
+            allowed_aaguids=settings["allowed_aaguids"],
+            allowed_attestation_types=settings["allowed_attestation_types"],
+        )
+    except MdsError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def _webauthn_rp_name() -> str:
     return (os.environ.get("JAMBU_OAUTH_WEBAUTHN_RP_NAME") or "Jambubrowser").strip()
 
@@ -3363,6 +3516,7 @@ def finish_passkey_registration(
         raise ValueError(str(exc)) from exc
     if result["credential_id"] != cid:
         raise ValueError("credential id mismatch")
+    _enforce_webauthn_mds(str(result.get("aaguid") or ""))
     response = credential.get("response") if isinstance(credential, dict) else None
     transports = None
     if isinstance(response, dict):
@@ -5702,6 +5856,7 @@ def auth_server_status() -> dict[str, Any]:
         "signing_key_pinned_by_env": env_pinned,
         "key_provider": provider_status,
         "webauthn_attestation": webauthn_attestation,
+        "webauthn_mds": _webauthn_mds_status(),
         "jwks_kids": [str(k.get("kid")) for k in jwks_keys],
         "users": users,
         "user_count": len(users),
