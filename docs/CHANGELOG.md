@@ -4,6 +4,49 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — CAPTCHA passkey/OIDC/consent coverage and live-service integration lane (18 December 2026)
+
+- **Passkey login CAPTCHA (`backend/mcp_oauth_server.py`).**
+  `/oauth/passkey` embeds the login-scope CAPTCHA widget and JavaScript token
+  collection (`captchaConfig` required/tokenField plus generic/provider field
+  lookup) into `/oauth/webauthn/login/finish`, and suppresses automatic
+  conditional-UI mediation while CAPTCHA is required. `webauthn_login_finish`
+  enforces CAPTCHA before WebAuthn assertion verification/challenge consumption
+  and returns JSON `captcha_required` (403), `captcha_failed` (403) or
+  `captcha_unavailable` (503).
+- **Upstream OIDC login CAPTCHA + optional consent scope.**
+  `/oauth/oidc/start` now accepts GET/POST: with login CAPTCHA enabled, GET
+  renders a challenge interstitial form preserving OAuth parameters (no OIDC
+  metadata fetch or state creation), and POST verifies CAPTCHA before creating
+  OIDC transaction state and redirecting to the provider. Standalone and
+  FastAPI route wrappers allow GET+POST with distinct operation IDs. Optional
+  `consent` scope (accepted in `JAMBU_OAUTH_CAPTCHA_SCOPES`, off by default)
+  embeds widgets in the consent page and enforces CAPTCHA on consent
+  `decision=approve|deny|cancel` POSTs.
+- **Env-gated live-service integration lane
+  (`tests/test_live_integrations.py`, `.github/workflows/live-services.yml`).**
+  Three tests skip unless live env vars are configured:
+  `JAMBU_LIVE_REDIS_URL` (live Redis check/claim_once via real RESP2 client);
+  symmetric `JAMBU_LIVE_AWS_KMS_KEY_ID` + optional region/endpoint + AWS
+  credentials + optional `boto3` (live KMS RSA key creation/signing, symmetric
+  encrypt/decrypt + context mismatch, best-effort 7-day key deletion); and
+  `JAMBU_LIVE_CAPTCHA_PROVIDER`/`SITE_KEY`/`SECRET` (+ optional valid token,
+  verify URL/timeout, response policy env) exercising live siteverify
+  invalid-token rejection and widget rendering. Workflow runs the lane on PR
+  and workflow_dispatch with secrets/vars (empty secrets simply skip).
+- **Tests + local evidence.** `tests/test_mcp_oauth_captcha.py` grows from 9 to
+  **11 tests**: passkey page widget/JS/conditional suppression and JSON finish
+  missing/bad/valid/replay/unique-token (challenge preserved until CAPTCHA
+  passes) plus login-scope disablement; OIDC start GET interstitial/POST
+  missing/bad/valid/replay with no state/metadata before CAPTCHA, and optional
+  `consent` scope widget/approval enforcement. All OAuth suites
+  (`tests/test_mcp_oauth_*.py`) **87 passed** in 26.40 s; live integration tests
+  skip cleanly when env vars unset (3 skipped); full backend suite **3252
+  passed, 18 skipped, 0 failed** in 120.09 s; ruff clean on changed files;
+  code-health baseline gate passes unchanged. Docs updated in
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §39.
+
 ### Added — CAPTCHA response policy, token replay protection and login/authorize coverage (18 December 2026)
 
 - **Response policy (`backend/core/captcha.py`).** `normalize_captcha_policy`,

@@ -1,0 +1,38 @@
+name: Live service integrations
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  live-integrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install minimal live-test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest cryptography PyJWT boto3
+
+      - name: Run env-gated live-service integration tests
+        env:
+          JAMBU_LIVE_REDIS_URL: ${{ secrets.JAMBU_LIVE_REDIS_URL }}
+          JAMBU_LIVE_AWS_KMS_KEY_ID: ${{ secrets.JAMBU_LIVE_AWS_KMS_KEY_ID }}
+          JAMBU_LIVE_AWS_KMS_REGION: ${{ vars.JAMBU_LIVE_AWS_KMS_REGION }}
+          JAMBU_LIVE_AWS_KMS_ENDPOINT_URL: ${{ vars.JAMBU_LIVE_AWS_KMS_ENDPOINT_URL }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          JAMBU_LIVE_CAPTCHA_PROVIDER: ${{ secrets.JAMBU_LIVE_CAPTCHA_PROVIDER }}
+          JAMBU_LIVE_CAPTCHA_SITE_KEY: ${{ secrets.JAMBU_LIVE_CAPTCHA_SITE_KEY }}
+          JAMBU_LIVE_CAPTCHA_SECRET: ${{ secrets.JAMBU_LIVE_CAPTCHA_SECRET }}
+          JAMBU_LIVE_CAPTCHA_VALID_TOKEN: ${{ secrets.JAMBU_LIVE_CAPTCHA_VALID_TOKEN }}
+        run: python -m pytest tests/test_live_integrations.py -v --tb=short

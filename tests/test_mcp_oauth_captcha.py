@@ -570,6 +570,259 @@ class TestCaptchaModule:
 
 
 class TestCaptchaOAuthFlows:
+    def test_captcha_passkey_login_flow_and_page(
+        self, client, monkeypatch, oauth_env,
+    ):
+        from backend.mcp_oauth_server import (
+            begin_passkey_registration,
+            create_user,
+            finish_passkey_registration,
+            passkey_credential_count,
+        )
+        from tests.test_mcp_oauth_webauthn import SoftwareAuthenticator
+
+        _enable_flows(monkeypatch)
+        monkeypatch.setenv("JAMBU_OAUTH_TRUST_FORWARDED_FOR", "1")
+        create_user("alice", "alice-password-1")
+        auth = SoftwareAuthenticator()
+        begin = begin_passkey_registration("alice", rp_id="testserver")
+        finish_passkey_registration(
+            "alice", auth.registration_credential(begin["challenge"]),
+            origin="http://testserver", rp_id="testserver",
+        )
+        with _CaptchaMockServer() as server:
+            _set_http_captcha_env(monkeypatch, server)
+            server.valid_tokens.update({
+                "passkey-token-1", "passkey-token-2",
+            })
+            _, params = _params()
+            page = client.get("/oauth/passkey", params=params)
+            assert page.status_code == 200
+            assert 'class="cf-turnstile"' in page.text
+            assert 'data-sitekey="site-key"' in page.text
+            assert "captchaConfig" in page.text
+            assert "getCaptchaToken" in page.text
+            assert "Complete the CAPTCHA first." in page.text
+            assert "if (captchaConfig.required) { return; }" in page.text
+            headers = {"X-Forwarded-For": "203.0.113.60"}
+            login_begin = client.post(
+                "/oauth/webauthn/login/begin", json={"username": "alice"},
+            )
+            assert login_begin.status_code == 200
+            assertion = auth.assertion_credential(
+                login_begin.json()["challenge"], counter=1,
+            )
+            missing = client.post(
+                "/oauth/webauthn/login/finish",
+                json={"credential": assertion}, headers=headers,
+            )
+            assert missing.status_code == 403
+            assert missing.json()["error"] == "captcha_required"
+            assert "CAPTCHA verification required" in missing.json()[
+                "error_description"
+            ]
+            assert "jambu_oauth_session=" not in missing.headers.get(
+                "set-cookie", "",
+            )
+            bad = client.post(
+                "/oauth/webauthn/login/finish",
+                json={"credential": assertion, "captcha_token": "bad-token"},
+                headers=headers,
+            )
+            assert bad.status_code == 403
+            assert bad.json()["error"] == "captcha_failed"
+            assert server.requests[-1]["remoteip"] == "203.0.113.60"
+            ok = client.post(
+                "/oauth/webauthn/login/finish",
+                json={
+                    "credential": assertion,
+                    "captcha_token": "passkey-token-1",
+                },
+                headers=headers,
+            )
+            assert ok.status_code == 200
+            body = ok.json()
+            assert body["verified"] is True and body["username"] == "alice"
+            assert "jambu_oauth_session=" in ok.headers.get(
+                "set-cookie", "",
+            )
+            assert passkey_credential_count("alice") == 1
+
+            client.cookies.clear()
+            begin2 = client.post(
+                "/oauth/webauthn/login/begin", json={"username": "alice"},
+            ).json()
+            assertion2 = auth.assertion_credential(
+                begin2["challenge"], counter=2,
+            )
+            replay = client.post(
+                "/oauth/webauthn/login/finish",
+                json={
+                    "credential": assertion2,
+                    "captcha_token": "passkey-token-1",
+                },
+                headers=headers,
+            )
+            assert replay.status_code == 403
+            assert replay.json()["error"] == "captcha_failed"
+            fresh = client.post(
+                "/oauth/webauthn/login/finish",
+                json={"credential": assertion2},
+                headers={**headers, "X-Captcha-Token": "passkey-token-2"},
+            )
+            assert fresh.status_code == 200
+            assert fresh.json()["sign_count"] == 2
+
+            monkeypatch.setenv(
+                "JAMBU_OAUTH_CAPTCHA_SCOPES", "signup",
+            )
+            no_widget = client.get("/oauth/passkey", params=params)
+            assert no_widget.status_code == 200
+            assert 'class="cf-turnstile"' not in no_widget.text
+            assert 'data-sitekey=' not in no_widget.text
+
+    def test_captcha_oidc_start_and_optional_consent_scope(
+        self, client, monkeypatch, oauth_env,
+    ):
+        from backend.mcp_oauth_server import (
+            _OIDC_CACHE,
+            auth_server_status,
+            create_user,
+        )
+        from tests.test_mcp_oauth_oidc import MockIdP
+
+        _enable_flows(monkeypatch)
+        monkeypatch.setenv("JAMBU_OAUTH_TRUST_FORWARDED_FOR", "1")
+        idp = MockIdP()
+        try:
+            monkeypatch.setenv("JAMBU_OAUTH_OIDC_ISSUER", idp.issuer)
+            monkeypatch.setenv("JAMBU_OAUTH_OIDC_CLIENT_ID", "jambu-as")
+            monkeypatch.setenv(
+                "JAMBU_OAUTH_OIDC_CLIENT_SECRET", "as-client-secret",
+            )
+            monkeypatch.setenv(
+                "JAMBU_OAUTH_OIDC_REDIRECT_URI",
+                "http://127.0.0.1:8000/oauth/callback",
+            )
+            _OIDC_CACHE.clear()
+            with _CaptchaMockServer() as server:
+                _set_http_captcha_env(monkeypatch, server)
+                server.valid_tokens.update({
+                    "oidc-token", "consent-token", "login-token",
+                })
+                _, params = _params()
+                start_page = client.get(
+                    "/oauth/oidc/start", params=params,
+                    follow_redirects=False,
+                )
+                assert start_page.status_code == 200
+                assert "Verify sign-in" in start_page.text
+                assert 'class="cf-turnstile"' in start_page.text
+                assert 'name="code_challenge"' in start_page.text
+                assert 'name="client_id" value="local-agent"' in (
+                    start_page.text
+                )
+                assert idp.discovery_requests == 0
+                with sqlite3.connect(oauth_env) as conn:
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM oauth_oidc_states"
+                    ).fetchone()[0] == 0
+                headers = {"X-Forwarded-For": "203.0.113.61"}
+                missing = client.post(
+                    "/oauth/oidc/start", data=params, headers=headers,
+                    follow_redirects=False,
+                )
+                assert missing.status_code == 403
+                assert "CAPTCHA verification required" in missing.text
+                assert server.requests == []
+                bad = client.post(
+                    "/oauth/oidc/start",
+                    data={**params, "cf-turnstile-response": "oidc-bad"},
+                    headers=headers, follow_redirects=False,
+                )
+                assert bad.status_code == 403
+                assert idp.discovery_requests == 0
+                with sqlite3.connect(oauth_env) as conn:
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM oauth_oidc_states"
+                    ).fetchone()[0] == 0
+                ok = client.post(
+                    "/oauth/oidc/start",
+                    data={**params, "cf-turnstile-response": "oidc-token"},
+                    headers=headers, follow_redirects=False,
+                )
+                assert ok.status_code == 302
+                assert ok.headers["location"].startswith(
+                    idp.issuer + "/authorize?"
+                )
+                assert idp.discovery_requests == 1
+                with sqlite3.connect(oauth_env) as conn:
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM oauth_oidc_states"
+                    ).fetchone()[0] == 1
+                replay = client.post(
+                    "/oauth/oidc/start",
+                    data={**params, "cf-turnstile-response": "oidc-token"},
+                    follow_redirects=False,
+                )
+                assert replay.status_code == 403
+                assert "CAPTCHA verification failed" in replay.text
+                with sqlite3.connect(oauth_env) as conn:
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM oauth_oidc_states"
+                    ).fetchone()[0] == 1
+
+                monkeypatch.setenv(
+                    "JAMBU_OAUTH_CAPTCHA_SCOPES", "login,consent",
+                )
+                status = auth_server_status()["captcha"]
+                assert status["scopes"] == ["consent", "login"]
+                create_user("alice", "alice-password-1")
+                login = _password_login(
+                    client, params, "alice", "alice-password-1",
+                    headers={
+                        "X-Captcha-Token": "login-token",
+                        "X-Forwarded-For": "203.0.113.62",
+                    },
+                )
+                assert login.status_code == 200
+                assert "Authorize Local Agent" in login.text
+                assert 'class="cf-turnstile"' in login.text
+                assert "jambu_oauth_session=" in login.headers.get(
+                    "set-cookie", "",
+                )
+                consent_missing = client.post(
+                    "/oauth/authorize",
+                    data={**params, "decision": "approve"},
+                    headers={"X-Forwarded-For": "203.0.113.62"},
+                    follow_redirects=False,
+                )
+                assert consent_missing.status_code == 403
+                assert "CAPTCHA verification required" in consent_missing.text
+                with sqlite3.connect(oauth_env) as conn:
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM oauth_codes"
+                    ).fetchone()[0] == 0
+                consent_ok = client.post(
+                    "/oauth/authorize",
+                    data={**params, "decision": "approve"},
+                    headers={
+                        "X-Captcha-Token": "consent-token",
+                        "X-Forwarded-For": "203.0.113.62",
+                    },
+                    follow_redirects=False,
+                )
+                assert consent_ok.status_code == 302
+                assert consent_ok.headers["location"].startswith(REDIRECT)
+                assert "code=" in consent_ok.headers["location"]
+                with sqlite3.connect(oauth_env) as conn:
+                    assert conn.execute(
+                        "SELECT COUNT(*) FROM oauth_codes"
+                    ).fetchone()[0] == 1
+        finally:
+            _OIDC_CACHE.clear()
+            idp.close()
+
     def test_captcha_login_authorize_coverage_and_replay(
         self, client, monkeypatch, oauth_env,
     ):

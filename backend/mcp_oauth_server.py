@@ -2617,7 +2617,9 @@ def _check_ip_rate_limit(
     return _check_ip_rate_limit_sqlite(scope, ip, now=now)
 
 
-_CAPTCHA_SCOPES = {"login", "signup", "resend", "reset", "change_email"}
+_CAPTCHA_SCOPES = {
+    "login", "signup", "resend", "reset", "change_email", "consent",
+}
 _DEFAULT_CAPTCHA_SCOPES = (
     "login", "signup", "resend", "reset", "change_email",
 )
@@ -2691,6 +2693,22 @@ def _captcha_settings() -> Optional[dict[str, Any]]:
         "replay_backend": replay_backend,
         "replay_ttl": replay_ttl,
     }
+
+
+def _captcha_client_config(scope: str) -> tuple[bool, str]:
+    """Return (required, token_field) for a CAPTCHA-protected flow scope."""
+    try:
+        settings = _captcha_settings()
+    except ValueError as exc:
+        log.warning("OAuth CAPTCHA configuration invalid: %s", str(exc)[:200])
+        return True, "captcha_token"
+    if settings is None or scope not in settings["scopes"]:
+        return False, "captcha_token"
+    return True, str(settings["token_field"])
+
+
+def _captcha_scope_required(scope: str) -> bool:
+    return _captcha_client_config(scope)[0]
 
 
 def _captcha_status() -> dict[str, Any]:
@@ -2795,16 +2813,39 @@ def _captcha_error_page(message: str, status_code: int) -> HTMLResponse:
     )
 
 
+def _captcha_failure_response(
+    message: str, status_code: int, *, json_mode: bool,
+    error: str,
+) -> Response:
+    if json_mode:
+        return JSONResponse(
+            {"error": error, "error_description": message},
+            status_code=status_code,
+            headers={"Cache-Control": "no-store"},
+        )
+    return _captcha_error_page(message, status_code)
+
+
+def _captcha_fail(
+    message: str, status_code: int, *, json_mode: bool, error: str,
+) -> Response:
+    return _captcha_failure_response(
+        message, status_code, json_mode=json_mode, error=error,
+    )
+
+
 async def _enforce_captcha(
-    request: Request, scope: str, params: dict[str, Any],
+    request: Request, scope: str, params: dict[str, Any], *,
+    json_mode: bool = False,
 ) -> Optional[Response]:
-    """Verify CAPTCHA token when enabled for *scope*; return error page or None."""
+    """Verify CAPTCHA token when enabled for *scope*; return error or None."""
     try:
         settings = _captcha_settings()
     except ValueError as exc:
         log.warning("OAuth CAPTCHA configuration invalid: %s", str(exc)[:200])
-        return _captcha_error_page(
+        return _captcha_failure_response(
             "CAPTCHA verification is unavailable. Please try again later.", 503,
+            json_mode=json_mode, error="captcha_unavailable",
         )
     if settings is None or scope not in settings["scopes"]:
         return None
@@ -2821,7 +2862,10 @@ async def _enforce_captcha(
             token = candidate.strip()
             break
     if not token:
-        return _captcha_error_page("CAPTCHA verification required.", 403)
+        return _captcha_failure_response(
+            "CAPTCHA verification required.", 403,
+            json_mode=json_mode, error="captcha_required",
+        )
     try:
         allowed = await asyncio.to_thread(
             verify_captcha, settings["verifier"], token,
@@ -2829,7 +2873,10 @@ async def _enforce_captcha(
             policy=settings["policy"],
         )
         if not allowed:
-            return _captcha_error_page("CAPTCHA verification failed.", 403)
+            return _captcha_failure_response(
+                "CAPTCHA verification failed.", 403,
+                json_mode=json_mode, error="captcha_failed",
+            )
         fresh = await asyncio.to_thread(
             _claim_captcha_replay, token, settings,
         )
@@ -2837,11 +2884,15 @@ async def _enforce_captcha(
         log.warning(
             "OAuth CAPTCHA verification unavailable: %s", str(exc)[:200],
         )
-        return _captcha_error_page(
+        return _captcha_failure_response(
             "CAPTCHA verification is unavailable. Please try again later.", 503,
+            json_mode=json_mode, error="captcha_unavailable",
         )
     if not fresh:
-        return _captcha_error_page("CAPTCHA verification failed.", 403)
+        return _captcha_failure_response(
+            "CAPTCHA verification failed.", 403,
+            json_mode=json_mode, error="captcha_failed",
+        )
     return None
 
 
@@ -4345,6 +4396,28 @@ def _oidc_callback_uri(request: Request, config: dict[str, Any]) -> str:
     return _validate_oidc_url(callback, "redirect_uri")
 
 
+def _oidc_captcha_page(
+    params: dict[str, str], config: dict[str, Any],
+) -> HTMLResponse:
+    keys = (
+        "response_type", "client_id", "redirect_uri", "code_challenge",
+        "code_challenge_method", "scope", "resource", "state",
+    )
+    hidden = "".join(
+        f'<input type="hidden" name="{key}" '
+        f'value="{html.escape(str(params.get(key, "")), quote=True)}">'
+        for key in keys if str(params.get(key, "")) != ""
+    )
+    label = html.escape(str(config.get("label") or "your identity provider"))
+    body = (
+        f"<p>Complete the CAPTCHA to continue signing in with {label}.</p>"
+        f'<form method="post" action="/oauth/oidc/start">{hidden}'
+        f'{_captcha_form_html("login")}'
+        '<button type="submit">Continue</button></form>'
+    )
+    return _account_page("Verify sign-in", body)
+
+
 async def oidc_start(request: Request) -> Response:
     """Start upstream OIDC login: store transaction state and redirect to IdP."""
     config = oidc_config()
@@ -4391,6 +4464,15 @@ async def oidc_start(request: Request) -> Response:
         resource = _resource_param(params.get("resource", "").strip())
     except OAuthServerError as exc:
         return _error_redirect(exc.error, exc.description)
+
+    if _captcha_scope_required("login"):
+        if request.method == "GET":
+            return _oidc_captcha_page(params, config)
+        captcha_response = await _enforce_captcha(
+            request, "login", params,
+        )
+        if captcha_response is not None:
+            return captcha_response
 
     try:
         metadata = await oidc_metadata(config)
@@ -4738,6 +4820,7 @@ to authorize {html.escape(client_name)}.</p>
 def _consent_page(
     *, client_name: str, scopes: list[str], subject: str, fields: str,
 ) -> HTMLResponse:
+    captcha_html = _captcha_form_html("consent")
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <title>Authorize {html.escape(client_name)}</title>
@@ -4747,9 +4830,11 @@ def _consent_page(
 <p><code>{html.escape(client_name)}</code> requests MCP access with scopes
 <code>{html.escape(" ".join(scopes))}</code>.</p>
 <form method="post" action="/oauth/authorize">{fields}
+{captcha_html}
 <input type="hidden" name="decision" value="approve">
 <button type="submit">Approve</button></form>
 <form method="post" action="/oauth/authorize">{fields}
+{captcha_html}
 <input type="hidden" name="decision" value="deny">
 <button type="submit">Deny</button></form>
 </body></html>"""
@@ -4922,6 +5007,16 @@ async def authorize(request: Request) -> Response:
         subject = str(user["username"])
     else:
         subject = (os.environ.get("JAMBU_OAUTH_SUBJECT") or "local-user").strip()
+
+    if (
+        request.method == "POST" and action != "login"
+        and decision in ("approve", "deny", "cancel")
+    ):
+        captcha_response = await _enforce_captcha(
+            request, "consent", params,
+        )
+        if captcha_response is not None:
+            return captcha_response
 
     if decision == "deny" or (
         request.method == "POST" and action != "login"
@@ -5474,6 +5569,11 @@ def _json_for_script(value: Any) -> str:
 
 def _passkey_login_page(oauth_params: dict[str, str]) -> str:
     config = _json_for_script(oauth_params)
+    captcha_required, captcha_token_field = _captcha_client_config("login")
+    captcha_html = _captcha_form_html("login")
+    captcha_config = _json_for_script({
+        "required": captcha_required, "tokenField": captcha_token_field,
+    })
     return (
         f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -5486,6 +5586,7 @@ discoverable passkey without typing a username.</p>
 <label for="passkey-username">Username</label>
 <input id="passkey-username" type="text" name="username"
  autocomplete="username webauthn" autofocus>
+{captcha_html}
 <button type="submit">Use passkey</button>
 </form>
 <button type="button" id="passkey-discoverable">Use a passkey (no username)</button>
@@ -5494,6 +5595,23 @@ discoverable passkey without typing a username.</p>
 const oauthParams = """
         + config
         + """;
+const captchaConfig = """
+        + captcha_config
+        + """;
+function getCaptchaToken() {
+  const names = [captchaConfig.tokenField, "captcha_token",
+    "cf-turnstile-response", "h-captcha-response", "g-recaptcha-response"];
+  for (const name of names) {
+    if (!name) { continue; }
+    const elements = document.getElementsByName(name);
+    for (const element of elements) {
+      if (element && typeof element.value === "string" && element.value.trim()) {
+        return element.value.trim();
+      }
+    }
+  }
+  return "";
+}
 function b64urlToBytes(value) {
   let s = value.replace(/-/g, '+').replace(/_/g, '/');
   while (s.length % 4) { s += '='; }
@@ -5522,6 +5640,10 @@ async function startPasskeyLogin(username, opts) {
   try {
     if (!window.PublicKeyCredential || !navigator.credentials) {
       statusEl.textContent = 'Passkeys are not supported in this browser.';
+      return;
+    }
+    if (captchaConfig.required && !getCaptchaToken()) {
+      statusEl.textContent = 'Complete the CAPTCHA first.';
       return;
     }
     if (!options.silent) { statusEl.textContent = 'Waiting for passkey...'; }
@@ -5557,9 +5679,12 @@ async function startPasskeyLogin(username, opts) {
       },
       clientExtensionResults: assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
     };
+    const captchaToken = getCaptchaToken();
+    const finishBody = {credential: credential};
+    if (captchaToken) { finishBody.captcha_token = captchaToken; }
     const finishRes = await fetch('/oauth/webauthn/login/finish', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({credential: credential})
+      body: JSON.stringify(finishBody)
     });
     const result = await finishRes.json();
     if (!finishRes.ok) { throw new Error(result.error_description || 'Passkey sign-in failed'); }
@@ -5576,6 +5701,7 @@ document.getElementById('passkey-discoverable').addEventListener('click', () => 
   startPasskeyLogin('', {});
 });
 async function startConditionalPasskey() {
+  if (captchaConfig.required) { return; }
   if (!window.PublicKeyCredential || !PublicKeyCredential.isConditionalMediationAvailable) { return; }
   try {
     if (await PublicKeyCredential.isConditionalMediationAvailable()) {
@@ -5837,6 +5963,11 @@ async def webauthn_login_finish(request: Request) -> Response:
         payload = await _payload_params(request)
     except OAuthServerError as exc:
         return _webauthn_error_response(exc.error, exc.description, exc.status_code)
+    captcha_response = await _enforce_captcha(
+        request, "login", payload, json_mode=True,
+    )
+    if captcha_response is not None:
+        return captcha_response
     try:
         result = finish_passkey_authentication(
             payload.get("credential"), origin=_webauthn_origin(request),

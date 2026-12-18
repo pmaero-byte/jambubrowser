@@ -417,7 +417,7 @@ def build_app() -> Starlette:
             Route("/oauth/webauthn/credentials/{credential_id}", oauth_webauthn_credential_delete, methods=["DELETE"]),
             Route("/oauth/webauthn/login/begin", oauth_webauthn_login_begin, methods=["POST"]),
             Route("/oauth/webauthn/login/finish", oauth_webauthn_login_finish, methods=["POST"]),
-            Route("/oauth/oidc/start", oauth_oidc_start, methods=["GET"]),
+            Route("/oauth/oidc/start", oauth_oidc_start, methods=["GET", "POST"]),
             Route("/oauth/oidc/callback", oauth_oidc_callback, methods=["GET"]),
             Route("/oauth/token", oauth_token, methods=["POST"]),
             Route("/oauth/revoke", oauth_revoke, methods=["POST"]),
@@ -563,6 +563,10 @@ def card_routes():
 
     @router.get("/oauth/oidc/start")
     async def _oauth_oidc_start(request: Request):
+        return await oauth_oidc_start(request)
+
+    @router.post("/oauth/oidc/start")
+    async def _oauth_oidc_start_post(request: Request):
         return await oauth_oidc_start(request)
 
     @router.get("/oauth/oidc/callback")

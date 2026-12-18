@@ -242,6 +242,12 @@ JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION=1
 JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND=sqlite  # or redis (existing JAMBU_OAUTH_REDIS_*)
 JAMBU_OAUTH_CAPTCHA_REPLAY_TTL=300
 
+# Optional env-gated live-service integration tests (tests/test_live_integrations.py)
+# JAMBU_LIVE_REDIS_URL=redis://127.0.0.1:6379/0
+# JAMBU_LIVE_AWS_KMS_KEY_ID=<symmetric CMK ARN>  # + AWS creds/region + boto3
+# JAMBU_LIVE_CAPTCHA_PROVIDER=turnstile  # + SITE_KEY/SECRET/(VALID_TOKEN)
+# Run: .venv/bin/python -m pytest tests/test_live_integrations.py -v
+
 # FIDO MDS3 AAGUID metadata policy (off by default)
 JAMBU_OAUTH_WEBAUTHN_MDS_POLICY=off  # or if-present / required
 JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE=/etc/jambu/mds-roots.pem

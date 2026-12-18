@@ -2607,3 +2607,71 @@ password/MFA form POSTs on `/oauth/authorize`, not passkey WebAuthn login JSON
 endpoints, upstream OIDC redirects, consent/deny POSTs, token endpoints, or
 cloud WAF/CDN rules. Real-model `browser_task` pass@1 remains blocked by
 provider HTTP 402 insufficient balance.
+
+## 39. CAPTCHA passkey/OIDC/consent coverage and live-service integration lane (18 December 2026)
+
+**What was added (`backend/mcp_oauth_server.py`, `backend/mcp_http.py`, `tests/test_live_integrations.py`, `.github/workflows/live-services.yml`).**
+
+- **Passkey login CAPTCHA.** `/oauth/passkey` now embeds the `login` scope
+  widget inside the passkey form, exposes `captchaConfig` (`required`,
+  `tokenField`), collects tokens from configured/generic/provider field names
+  in JS, sends `captcha_token` in `/oauth/webauthn/login/finish` JSON, and skips
+  automatic conditional-UI mediation when CAPTCHA is required. The finish
+  endpoint verifies CAPTCHA (`json_mode=True`) before WebAuthn assertion
+  verification so missing/invalid/replayed tokens return JSON
+  `captcha_required`/`captcha_failed` (403) or `captcha_unavailable` (503)
+  without consuming the WebAuthn challenge.
+- **Upstream OIDC start interstitial + optional consent scope.**
+  `/oauth/oidc/start` accepts GET and POST. With login CAPTCHA enabled, GET
+  renders `_oidc_captcha_page` with hidden OAuth parameters and CAPTCHA widget
+  (no IdP discovery/state creation); POST verifies CAPTCHA via
+  `_enforce_captcha` before metadata/state creation and redirect. Routes
+  updated in the standalone Starlette app and FastAPI card router (separate
+  GET/POST wrapper functions avoid duplicate OpenAPI operation IDs). Allowed
+  CAPTCHA scopes add optional `consent` (not in defaults); `_consent_page`
+  embeds the widget when consent scope is enabled and `authorize()` verifies
+  `decision=approve|deny|cancel` POSTs before code issuance/denial.
+- **Env-gated live-service integration tests.** New
+  `tests/test_live_integrations.py` with three env-gated tests:
+  - `test_live_redis_rate_limiting_and_replay`: two production
+    `RedisRateLimitBackend` clients share fixed-window counts and `claim_once`
+    against `JAMBU_LIVE_REDIS_URL`.
+  - `test_live_aws_kms_signing_and_secret_roundtrip`: with
+    `JAMBU_LIVE_AWS_KMS_KEY_ID` (symmetric CMK), optional live region/endpoint
+    envs and boto3 installed, creates a live RSA signing key, verifies live
+    KMS RS256 signature, encrypts/decrypts with live symmetric KMS context
+    binding, asserts wrong context fails, and best-effort schedules 7-day key
+    deletion.
+  - `test_live_captcha_siteverify_endpoint`: with
+    `JAMBU_LIVE_CAPTCHA_PROVIDER`/`SITE_KEY`/`SECRET` (+ optional valid token,
+    URL/timeout and response policy envs), runs `captcha_from_env`,
+    `render_captcha`, and live siteverify rejection of an invalid token (and
+    accepts `JAMBU_LIVE_CAPTCHA_VALID_TOKEN` if provided).
+  New `.github/workflows/live-services.yml` runs `tests/test_live_integrations.py`
+  on pull_request/workflow_dispatch with GitHub secrets/vars; empty secrets
+  cause tests to skip. It installs only pytest/cryptography/PyJWT/boto3.
+- **Tests + local evidence.** `tests/test_mcp_oauth_captcha.py` —
+  **11 passed** (up from 9): passkey page/widget/JS/conditional suppression and
+  finish JSON missing/bad/valid/replay/unique-token plus login-scope disable;
+  OIDC `/oauth/oidc/start` GET interstitial/POST missing/bad/valid/replay with
+  no metadata/state before CAPTCHA; optional `consent` scope consent-page
+  widget and approve POST missing/valid token code issuance.
+  `tests/test_live_integrations.py` — 3 skipped with clear env-gate reasons
+  when live services are not configured. All OAuth suites
+  (`tests/test_mcp_oauth_*.py`): **87 passed** in 26.40 s. Full backend suite
+  (excluding live e2e / real-LLM / search / socks): **3252 passed, 18 skipped,
+  0 failed** in 120.09 s. Ruff clean on changed files; `tools/code_health.py
+  --baseline docs/code_health_baseline.json` reports no regressions.
+- Remote GitHub Actions CI evidence for this commit is recorded below after
+  the temporary draft PR validation run.
+
+**Remaining limits.** Live Redis/AWS KMS/CAPTCHA tests are env-gated and skip
+in normal CI without repository secrets; live AWS KMS creates a real key
+(best-effort deletion requires kms:ScheduleKeyDeletion) and live CAPTCHA tests
+exercise invalid-token rejection unless a fresh browser token is supplied. No
+CAPTCHA on passkey login `begin` JSON (finish enforced), OIDC callback, token/
+revoke/JWKS endpoints, or passkey conditional UI while login CAPTCHA is active
+(conditional mediation is intentionally disabled). Consent CAPTCHA is optional
+and off by default; no cloud WAF/CDN rule integration. Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance.
