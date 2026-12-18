@@ -2578,8 +2578,21 @@ balance.
 - Ruff clean on changed files; `tools/code_health.py --baseline
   docs/code_health_baseline.json` reports no regressions (debug-prints 40,
   long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
-- Remote GitHub Actions CI evidence for this commit is recorded below after
-  the temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `d5cf3c9`, temporary draft PR
+  [#15](https://github.com/pmaero-byte/jambubrowser/pull/15), closed after
+  recording evidence):
+  - `test` workflow run
+    [50278009723](https://github.com/pmaero-byte/jambubrowser/actions/runs/50278009723)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 2.72 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `155076790738`: egress **9 passed, 1 skipped** in 2.61 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/MDS3/CAPTCHA/key-provider/
+    email-abuse **74 passed** in 39.81 s (including all three new policy/replay/
+    login tests).
+  - `Jambubrowser Audit` run
+    [50278009718](https://github.com/pmaero-byte/jambubrowser/actions/runs/50278009718)
+    — **success**.
 
 **Remaining limits.** CAPTCHA providers/policy are verified against local HTTP
 mocks and fake Redis servers, not live Cloudflare/hCaptcha/reCAPTCHA/Redis

@@ -44,8 +44,14 @@ All notable changes to Jambubrowser.
   Redis-failure SQLite fallback. All OAuth suites (`tests/test_mcp_oauth_*.py`)
   **85 passed** in 20.38 s; full backend suite **3250 passed, 15 skipped, 0
   failed** in 129.64 s; ruff clean on changed files; code-health baseline gate
-  passes unchanged. Docs updated in `docs/MCP_REMOTE.md`,
-  `docs/DEVELOPER_GUIDE.md` and `docs/BENCHMARK_REPORT_2026.md` §38.
+  passes unchanged. Remote GitHub Actions on commit `d5cf3c9`
+  ([test run 50278009723](https://github.com/pmaero-byte/jambubrowser/actions/runs/50278009723))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 2.72 s, kernel job egress 9 passed/1 skipped in 2.61 s + OAuth
+  suites 74 passed in 39.81 s);
+  [Audit run 50278009718](https://github.com/pmaero-byte/jambubrowser/actions/runs/50278009718)
+  passed. Docs updated in `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §38.
 
 ### Added — Pluggable CAPTCHA/edge abuse protection for OAuth flows (18 December 2026)
 
