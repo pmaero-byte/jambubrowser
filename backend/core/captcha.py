@@ -12,11 +12,12 @@ from __future__ import annotations
 import html
 import importlib
 import json
+import math
 import os
 import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 from urllib.parse import urlsplit
 
 DEFAULT_CAPTCHA_TIMEOUT = 5.0
@@ -53,6 +54,120 @@ CAPTCHA_PROVIDERS = {
 
 class CaptchaError(RuntimeError):
     """Raised when CAPTCHA configuration or verification fails."""
+
+
+def normalize_captcha_policy(
+    *, expected_hostnames: Any = None, expected_action: Any = None,
+    min_score: Any = None,
+) -> dict[str, Any]:
+    """Validate and normalize expected hostname/action/score response policy."""
+    raw_hosts: list[Any]
+    if expected_hostnames is None:
+        raw_hosts = []
+    elif isinstance(expected_hostnames, str):
+        raw_hosts = expected_hostnames.split(",")
+    elif isinstance(expected_hostnames, (list, tuple)):
+        raw_hosts = list(expected_hostnames)
+    else:
+        raise CaptchaError(
+            "expected CAPTCHA hostname must be a string or list"
+        )
+    normalized_hosts: list[str] = []
+    provided_hosts = [item for item in raw_hosts if str(item or "").strip()]
+    if raw_hosts and not provided_hosts:
+        raise CaptchaError("expected CAPTCHA hostnames list is empty")
+    for raw in provided_hosts:
+        host = str(raw).strip().lower().rstrip(".")
+        if (
+            not host or len(host) > 253 or ".." in host
+            or host.startswith(".") or host.endswith(".")
+            or any(
+                ch not in "abcdefghijklmnopqrstuvwxyz0123456789.-"
+                for ch in host
+            )
+        ):
+            raise CaptchaError(
+                f"invalid expected CAPTCHA hostname: {raw!r}"
+            )
+        if host not in normalized_hosts:
+            normalized_hosts.append(host)
+    action: Optional[str] = None
+    if expected_action is not None:
+        text = str(expected_action).strip()
+        if text:
+            if len(text) > 256 or any(
+                ord(ch) < 32 or ord(ch) == 127 for ch in text
+            ):
+                raise CaptchaError("invalid expected CAPTCHA action")
+            action = text
+    min_score_value: Optional[float] = None
+    if min_score is not None and str(min_score).strip() != "":
+        if isinstance(min_score, bool):
+            raise CaptchaError(
+                "JAMBU_OAUTH_CAPTCHA_MIN_SCORE must be between 0.0 and 1.0"
+            )
+        try:
+            score = float(min_score)
+        except (TypeError, ValueError) as exc:
+            raise CaptchaError(
+                "JAMBU_OAUTH_CAPTCHA_MIN_SCORE must be numeric"
+            ) from exc
+        if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+            raise CaptchaError(
+                "JAMBU_OAUTH_CAPTCHA_MIN_SCORE must be between 0.0 and 1.0"
+            )
+        min_score_value = score
+    return {
+        "expected_hostnames": normalized_hosts,
+        "expected_action": action,
+        "min_score": min_score_value,
+    }
+
+
+def parse_captcha_policy_from_env() -> dict[str, Any]:
+    """Parse expected hostname/action/min-score response policy env vars."""
+    hosts_raw = os.environ.get("JAMBU_OAUTH_CAPTCHA_EXPECTED_HOSTNAME")
+    if hosts_raw is not None and not hosts_raw.strip():
+        hosts_raw = None
+    action_raw = os.environ.get("JAMBU_OAUTH_CAPTCHA_EXPECTED_ACTION")
+    if action_raw is not None and not action_raw.strip():
+        action_raw = None
+    score_raw = os.environ.get("JAMBU_OAUTH_CAPTCHA_MIN_SCORE")
+    if score_raw is not None and not score_raw.strip():
+        score_raw = None
+    return normalize_captcha_policy(
+        expected_hostnames=hosts_raw,
+        expected_action=action_raw,
+        min_score=score_raw,
+    )
+
+
+def validate_captcha_policy(
+    payload: Mapping[str, Any], policy: Optional[Mapping[str, Any]],
+) -> bool:
+    """Validate hostname/action/score fields in a verification result payload."""
+    if not policy:
+        return True
+    expected_hosts = policy.get("expected_hostnames") or []
+    if expected_hosts:
+        host = payload.get("hostname")
+        if not isinstance(host, str) or not host.strip():
+            return False
+        if host.strip().lower().rstrip(".") not in expected_hosts:
+            return False
+    expected_action = policy.get("expected_action")
+    if expected_action is not None:
+        if payload.get("action") != expected_action:
+            return False
+    min_score = policy.get("min_score")
+    if min_score is not None:
+        score = payload.get("score")
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            return False
+        score_val = float(score)
+        if not math.isfinite(score_val) or score_val < float(min_score):
+            return False
+    return True
 
 
 class CaptchaVerifier(ABC):
@@ -141,14 +256,18 @@ class HttpCaptchaVerifier(CaptchaVerifier):
     """Built-in Turnstile/hCaptcha/reCAPTCHA HTTP siteverify verifier."""
 
     kind = "http"
+    policy_enforced = True
 
     def __init__(
         self, *, provider: str, site_key: str, secret: str,
         verify_url: Optional[str] = None,
         timeout: float = DEFAULT_CAPTCHA_TIMEOUT,
         allow_http: bool = False,
+        expected_hostnames: Any = None,
+        expected_action: Any = None,
+        min_score: Any = None,
     ):
-        """Validate provider, public/secret keys, verify URL and timeout."""
+        """Validate provider, public/secret keys, verify URL, timeout/policy."""
         provider_key = str(provider or "").strip().lower()
         if provider_key not in CAPTCHA_PROVIDERS:
             raise CaptchaError(
@@ -184,11 +303,16 @@ class HttpCaptchaVerifier(CaptchaVerifier):
         self.response_field = str(spec["response_field"])
         self.script_url = str(spec["script_url"])
         self.widget_class = str(spec["widget_class"])
+        self.policy = normalize_captcha_policy(
+            expected_hostnames=expected_hostnames,
+            expected_action=expected_action,
+            min_score=min_score,
+        )
 
     def verify(
         self, token: str, *, remote_ip: str = "", scope: str = "",
     ) -> bool:
-        """POST token/secret/remoteip to siteverify and require success=true."""
+        """POST token/secret/remoteip to siteverify and enforce response policy."""
         if not isinstance(token, str):
             return False
         tok = token.strip()
@@ -202,20 +326,31 @@ class HttpCaptchaVerifier(CaptchaVerifier):
             self.verify_url, fields, self.timeout,
             MAX_CAPTCHA_RESPONSE_BYTES, allow_http=self.allow_http,
         )
-        return payload.get("success") is True
+        return payload.get("success") is True and validate_captcha_policy(
+            payload, self.policy,
+        )
 
     def render_html(self) -> str:
         """Return provider widget div and script tag with escaped site key."""
         site = html.escape(self.site_key, quote=True)
         script = html.escape(self.script_url, quote=True)
+        action_attr = ""
+        if (
+            self.provider == "turnstile"
+            and self.policy.get("expected_action") is not None
+        ):
+            action = html.escape(
+                str(self.policy["expected_action"]), quote=True,
+            )
+            action_attr = f' data-action="{action}"'
         return (
-            f'<div class="{self.widget_class}" data-sitekey="{site}">'
-            "</div>"
+            f'<div class="{self.widget_class}" data-sitekey="{site}"'
+            f"{action_attr}></div>"
             f'<script src="{script}" async defer></script>'
         )
 
     def status(self) -> dict[str, Any]:
-        """Return non-secret provider metadata."""
+        """Return non-secret provider metadata and response policy fields."""
         return {
             "name": self.name,
             "kind": self.kind,
@@ -226,6 +361,9 @@ class HttpCaptchaVerifier(CaptchaVerifier):
             "response_field": self.response_field,
             "timeout": self.timeout,
             "allow_http": self.allow_http,
+            "expected_hostnames": list(self.policy["expected_hostnames"]),
+            "expected_action": self.policy["expected_action"],
+            "min_score": self.policy["min_score"],
         }
 
 
@@ -272,6 +410,7 @@ def captcha_from_env() -> Optional[CaptchaVerifier]:
     lowered = raw.lower()
     if not raw or lowered in ("off", "none"):
         return None
+    policy = parse_captcha_policy_from_env()
     if ":" in raw and lowered not in CAPTCHA_PROVIDERS:
         return _verifier_from_module(raw)
     if lowered not in CAPTCHA_PROVIDERS:
@@ -315,11 +454,13 @@ def captcha_from_env() -> Optional[CaptchaVerifier]:
         verify_url=verify_url,
         timeout=timeout,
         allow_http=_truthy_env("JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP"),
+        **policy,
     )
 
 
 def verify_captcha(
     verifier: Any, token: str, *, remote_ip: str = "", scope: str = "",
+    policy: Optional[Mapping[str, Any]] = None,
 ) -> bool:
     """Verify *token* using a validated verifier and normalize the result."""
     if not isinstance(token, str):
@@ -338,8 +479,18 @@ def verify_captcha(
             f"CAPTCHA verification failed: {str(exc)[:160]}"
         ) from exc
     if isinstance(result, dict):
-        return result.get("success") is True
-    return result is True
+        if result.get("success") is not True:
+            return False
+        if policy is not None:
+            return validate_captcha_policy(result, policy)
+        return True
+    if result is True:
+        if policy is not None and not getattr(
+            verifier, "policy_enforced", False,
+        ):
+            return False
+        return True
+    return False
 
 
 def render_captcha(verifier: Any) -> str:

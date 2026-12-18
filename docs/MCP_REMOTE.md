@@ -630,22 +630,39 @@ optional upstream OIDC federation):
   allowed scheme; timeout `JAMBU_OAUTH_CAPTCHA_TIMEOUT` 0.5–30 s default 5 s),
   require JSON `success: true` strictly, and render provider widget/script tags
   with escaped `JAMBU_OAUTH_CAPTCHA_SITE_KEY` (`secret`/`secret_file` never
-  exposed in widgets/status/errors). Protected write flows default to
-  `JAMBU_OAUTH_CAPTCHA_SCOPES=signup,resend,reset,change_email` (subset
+  exposed in widgets/status/errors). Optional response policy:
+  `JAMBU_OAUTH_CAPTCHA_EXPECTED_HOSTNAME` (comma-separated accepted hostnames,
+  case-insensitive/trailing-dot normalized), `JAMBU_OAUTH_CAPTCHA_EXPECTED_ACTION`
+  (exact action match; Turnstile widget renders escaped `data-action`) and
+  `JAMBU_OAUTH_CAPTCHA_MIN_SCORE` (0.0–1.0 numeric threshold). `HttpCaptchaVerifier`
+  validates `hostname`/`action`/numeric non-bool `score` when configured;
+  missing/mismatched fields fail verification; module verifiers returning dict
+  payloads are checked centrally by `verify_captcha` (bool-only plugins fail
+  closed when policy is configured). Protected write/login flows default to
+  `JAMBU_OAUTH_CAPTCHA_SCOPES=login,signup,resend,reset,change_email` (subset
   allowed): GET forms (`/oauth/signup`, `/oauth/resend`, `/oauth/forgot`,
-  `/oauth/reset`, `/oauth/change-email`) include the configured widget when
-  their scope is protected, and POST handlers verify the token after IP
-  throttling and request parsing but before validation/account/email actions.
-  Tokens are accepted from the provider response field (`cf-turnstile-response`,
-  `h-captcha-response`, `g-recaptcha-response` or plugin `response_field`),
-  generic `captcha_token`, `X-Captcha-Token`, or the provider field as a header.
-  Missing token -> HTTP 403 "CAPTCHA verification required"; verification
-  false -> 403 "CAPTCHA verification failed"; config/transport/JSON/provider
-  errors fail closed with HTTP 503 "CAPTCHA verification is unavailable" and a
-  warning log (no secrets logged); disabled or out-of-scope flows are
-  unchanged. `status.captcha` reports provider, enabled, scopes, token field and
-  verifier metadata (`name`, `kind`, configured booleans, verify URL/timeout)
-  or `error`.
+  `/oauth/reset`, `/oauth/change-email`, `/oauth/authorize` login form, and MFA
+  verification page) include the configured widget when their scope is
+  protected (`/oauth/authorize` login/MFA POST uses `login` scope), and POST
+  handlers verify the token after IP throttling/request parsing but before
+  validation/account/email/login actions. Tokens are accepted from the provider
+  response field (`cf-turnstile-response`, `h-captcha-response`,
+  `g-recaptcha-response` or plugin `response_field`), generic `captcha_token`,
+  `X-Captcha-Token`, or the provider field as a header. Missing token -> HTTP
+  403 "CAPTCHA verification required"; verification false -> 403 "CAPTCHA
+  verification failed"; config/transport/JSON/provider errors fail closed with
+  HTTP 503 "CAPTCHA verification is unavailable" and a warning log (no secrets
+  logged); disabled or out-of-scope flows are unchanged. Successful tokens are
+  single-use: replay protection (`JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION`,
+  default on) hashes the token (`oauth_captcha_replay` table, default SQLite
+  offline backend, TTL `JAMBU_OAUTH_CAPTCHA_REPLAY_TTL` default 300 s, expired
+  rows pruned on claim) and rejects reuse with 403; setting
+  `JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND=redis` uses Redis `SET NX EX` with the
+  existing `JAMBU_OAUTH_REDIS_*` connection/prefix settings for distributed
+  claims and transparently falls back to SQLite on Redis errors (warning log).
+  `status.captcha` reports provider, enabled, scopes, token field, replay
+  settings, expected response policy and verifier metadata (`name`, `kind`,
+  configured booleans, verify URL/timeout) or `error`.
 - **Pluggable key/secret providers (`backend/core/key_provider.py`):** signing
   keys and at-rest secrets (TOTP secrets, WebAuthn credential material) use a
   configurable provider (`JAMBU_OAUTH_KEY_PROVIDER` = `local` default,
@@ -711,10 +728,13 @@ optional upstream OIDC federation):
   backend with SQLite fallback; forwarded headers trusted only when explicitly
   enabled; Redis backend verified against an in-process RESP2 fake server, not
   a live Redis cluster), plus pluggable CAPTCHA/edge challenge verification for
-  signup/resend/reset/change-email write flows (built-in Turnstile/hCaptcha/
-  reCAPTCHA HTTP siteverify and module plugins; verified against a local HTTP
-  mock, not live vendor endpoints; no built-in cloud WAF/CDN rule management,
-  hostname/action/score policy checks, or CAPTCHA on login/authorize).
+  login and signup/resend/reset/change-email flows (built-in Turnstile/hCaptcha/
+  reCAPTCHA HTTP siteverify and module plugins with hostname/action/min-score
+  response policy and single-use replay protection via SQLite or Redis with
+  SQLite fallback; verified against a local HTTP mock, not live vendor
+  endpoints; no built-in cloud WAF/CDN rule management; CAPTCHA covers
+  password/MFA login on `/oauth/authorize` but not passkey login, upstream OIDC
+  redirects, consent/deny or token endpoints).
   Master-key rotation is an explicit CLI step rather than automatic background
   re-encryption. Passkeys support
   username-first, discoverable/username-less and conditional-UI login;
@@ -835,7 +855,13 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_CAPTCHA_VERIFY_URL` | Optional HTTPS verify endpoint override (`http://` only with `..._ALLOW_HTTP=1` for local mock/dev) |
 | `JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP` | `1`/`true`/`yes`/`on` permits `http://` verify URL override (local mock/dev only) |
 | `JAMBU_OAUTH_CAPTCHA_TIMEOUT` | Siteverify connect/read timeout seconds (default 5.0, range 0.5–30) |
-| `JAMBU_OAUTH_CAPTCHA_SCOPES` | Comma-separated protected scopes from `signup,resend,reset,change_email` (default all four) |
+| `JAMBU_OAUTH_CAPTCHA_SCOPES` | Comma-separated protected scopes from `login,signup,resend,reset,change_email` (default all five) |
+| `JAMBU_OAUTH_CAPTCHA_EXPECTED_HOSTNAME` | Optional comma-separated expected siteverify `hostname` allowlist (case/trailing-dot normalized) |
+| `JAMBU_OAUTH_CAPTCHA_EXPECTED_ACTION` | Optional expected siteverify `action` exact match (Turnstile widget renders `data-action`) |
+| `JAMBU_OAUTH_CAPTCHA_MIN_SCORE` | Optional minimum numeric `score` threshold (0.0–1.0; missing/non-numeric fails) |
+| `JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION` | Single-use CAPTCHA token replay prevention (default on; set `0`/`false` to disable) |
+| `JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND` | Replay store: `sqlite` (default offline/local) or `redis` (distributed `SET NX EX`, SQLite fallback) |
+| `JAMBU_OAUTH_CAPTCHA_REPLAY_TTL` | Replay claim lifetime seconds (default 300, range 1–86400) |
 | `JAMBU_OAUTH_RESET_RATE_LIMIT` / `JAMBU_OAUTH_RESET_RATE_WINDOW` | Per-IP forgot/reset request budget (default 10 per 300 s) |
 | `JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` / `JAMBU_OAUTH_EMAIL_CHANGE_RATE_WINDOW` | Per-IP change-email budget (default 5 per 300 s) |
 | `JAMBU_OAUTH_TRUST_FORWARDED_FOR` | `1` to trust first `X-Forwarded-For` as client IP (only behind a trusted proxy) |
@@ -1063,8 +1089,21 @@ the tool names.
   secret-file/env/timeout/HTTPS-allow-http config validation, malformed
   JSON/HTTP 500/error status/wrong-secret behavior, module verifier plugin
   loading/factory/dict-success/render/status/missing-method failures, all five
-  protected OAuth HTTP forms/widgets/POST failures/valid tokens (form,
-  generic field and header), scope subset behavior, plugin HTTP flow, and
+  protection via SQLite `oauth_captcha_replay` hashed-token claims or Redis
+  `SET NX EX` distributed claims with SQLite fallback on Redis errors,
+  configurable replay TTL; `tests/test_mcp_oauth_captcha.py`
+  (9 tests) covers built-in Turnstile/hCaptcha/reCAPTCHA widget escaping and
+  siteverify POST body/remoteip/success parsing against a local HTTP mock,
+  secret-file/env/timeout/HTTPS-allow-http config validation, malformed
+  JSON/HTTP 500/error status/wrong-secret behavior, hostname/action/score
+  response policy validation and env errors (including fail-closed missing/
+  mismatched/invalid fields and Turnstile data-action), module verifier plugin
+  loading/factory/dict-success/policy/render/status/missing-method failures,
+  login `/oauth/authorize` and MFA widget coverage with login POST missing/
+  bad/valid tokens and replay rejection, SQLite replay single-use/expiry/disable
+  and Redis replay `SET NX EX` + fallback behavior, all five protected OAuth
+  HTTP forms/widgets/POST failures/valid tokens (form, generic field and
+  header), scope subset behavior, plugin HTTP flow with policy enforcement, and
   misconfiguration/backend-failure fail-closed 503 behavior with no signup
   token created or secret leakage. `tests/test_mcp_oauth_email_abuse.py`
   (8 tests) covers per-IP

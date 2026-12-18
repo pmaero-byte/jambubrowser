@@ -65,6 +65,7 @@ from backend.core.captcha import (
     CaptchaError,
     captcha_from_env,
     captcha_status,
+    parse_captcha_policy_from_env,
     render_captcha,
     verify_captcha,
 )
@@ -305,6 +306,12 @@ _SCHEMA = (
         used INTEGER NOT NULL DEFAULT 0
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS oauth_captcha_replay (
+        token_hash TEXT PRIMARY KEY,
+        expires_at REAL NOT NULL
+    )
+    """,
 )
 
 _MEM_CONN: Optional[sqlite3.Connection] = None
@@ -465,6 +472,7 @@ def reset_oauth_store() -> None:
             conn.execute("DELETE FROM oauth_webauthn_challenges")
             conn.execute("DELETE FROM oauth_ip_throttle")
             conn.execute("DELETE FROM oauth_email_change_tokens")
+            conn.execute("DELETE FROM oauth_captcha_replay")
         _BOOTSTRAP_CACHE.clear()
         _KEY_CACHE.clear()
         _DB_ACTIVE_CACHE.clear()
@@ -2609,18 +2617,21 @@ def _check_ip_rate_limit(
     return _check_ip_rate_limit_sqlite(scope, ip, now=now)
 
 
-_CAPTCHA_SCOPES = {"signup", "resend", "reset", "change_email"}
-_DEFAULT_CAPTCHA_SCOPES = ("signup", "resend", "reset", "change_email")
+_CAPTCHA_SCOPES = {"login", "signup", "resend", "reset", "change_email"}
+_DEFAULT_CAPTCHA_SCOPES = (
+    "login", "signup", "resend", "reset", "change_email",
+)
 
 
 def _captcha_settings() -> Optional[dict[str, Any]]:
-    """Resolve CAPTCHA verifier and protected scopes from environment config."""
+    """Resolve CAPTCHA verifier, protected scopes, policy and replay config."""
     raw = (os.environ.get("JAMBU_OAUTH_CAPTCHA_PROVIDER") or "").strip()
     lowered = raw.lower()
     if not raw or lowered in ("off", "none"):
         return None
     try:
         verifier = captcha_from_env()
+        policy = parse_captcha_policy_from_env()
     except CaptchaError as exc:
         raise ValueError(str(exc)) from exc
     if verifier is None:
@@ -2642,11 +2653,43 @@ def _captcha_settings() -> Optional[dict[str, Any]]:
     token_field = getattr(verifier, "response_field", "captcha_token")
     if not isinstance(token_field, str) or not token_field.strip():
         token_field = "captcha_token"
+    replay_raw = os.environ.get("JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION")
+    if replay_raw is None or not replay_raw.strip():
+        replay_protection = True
+    else:
+        replay_protection = (
+            replay_raw.strip().lower() not in ("0", "false", "no", "off")
+        )
+    replay_backend = (
+        (os.environ.get("JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND") or "sqlite")
+        .strip().lower() or "sqlite"
+    )
+    if replay_backend not in ("sqlite", "redis"):
+        raise ValueError(
+            "JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND must be sqlite or redis"
+        )
+    raw_ttl = (
+        os.environ.get("JAMBU_OAUTH_CAPTCHA_REPLAY_TTL") or "300"
+    ).strip()
+    try:
+        replay_ttl = int(raw_ttl)
+    except ValueError as exc:
+        raise ValueError(
+            "JAMBU_OAUTH_CAPTCHA_REPLAY_TTL must be an integer"
+        ) from exc
+    if not 1 <= replay_ttl <= 86400:
+        raise ValueError(
+            "JAMBU_OAUTH_CAPTCHA_REPLAY_TTL must be between 1 and 86400"
+        )
     return {
         "provider": lowered,
         "scopes": scopes,
         "verifier": verifier,
         "token_field": token_field.strip(),
+        "policy": policy,
+        "replay_protection": replay_protection,
+        "replay_backend": replay_backend,
+        "replay_ttl": replay_ttl,
     }
 
 
@@ -2668,6 +2711,14 @@ def _captcha_status() -> dict[str, Any]:
         return status
     status["scopes"] = sorted(settings["scopes"])
     status["token_field"] = settings["token_field"]
+    status["replay_protection"] = settings["replay_protection"]
+    status["replay_backend"] = settings["replay_backend"]
+    status["replay_ttl"] = settings["replay_ttl"]
+    status["expected_hostnames"] = list(
+        settings["policy"]["expected_hostnames"]
+    )
+    status["expected_action"] = settings["policy"]["expected_action"]
+    status["min_score"] = settings["policy"]["min_score"]
     try:
         metadata = captcha_status(settings["verifier"])
     except CaptchaError as exc:
@@ -2699,6 +2750,41 @@ def _captcha_form_html(scope: str) -> str:
             '<p class="error" role="alert">'
             "CAPTCHA verification is currently unavailable.</p>"
         )
+
+
+def _claim_captcha_replay(token: str, settings: dict[str, Any]) -> bool:
+    """Atomically record successful CAPTCHA token use; False on replay/error."""
+    if not settings.get("replay_protection"):
+        return True
+    token_hash = _hash_token(token)
+    ttl = int(settings["replay_ttl"])
+    if settings.get("replay_backend") == "redis":
+        try:
+            backend = RedisRateLimitBackend.from_env()
+            key = f"{backend.prefix}captcha:{token_hash}"
+            return backend.claim_once(key, ttl)
+        except RedisRateLimitError as exc:
+            log.warning(
+                "OAuth CAPTCHA replay Redis backend unavailable; falling back "
+                "to SQLite: %s", str(exc)[:200],
+            )
+    try:
+        now = time.time()
+        with _connect() as conn:
+            conn.execute(
+                "DELETE FROM oauth_captcha_replay WHERE expires_at <= ?",
+                (now,),
+            )
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO oauth_captcha_replay "
+                "(token_hash, expires_at) VALUES (?, ?)",
+                (token_hash, now + ttl),
+            )
+            return cursor.rowcount == 1
+    except sqlite3.Error as exc:
+        raise CaptchaError(
+            f"CAPTCHA replay store unavailable: {str(exc)[:120]}"
+        ) from exc
 
 
 def _captcha_error_page(message: str, status_code: int) -> HTMLResponse:
@@ -2740,15 +2826,21 @@ async def _enforce_captcha(
         allowed = await asyncio.to_thread(
             verify_captcha, settings["verifier"], token,
             remote_ip=_client_ip(request), scope=scope,
+            policy=settings["policy"],
         )
-    except CaptchaError as exc:
+        if not allowed:
+            return _captcha_error_page("CAPTCHA verification failed.", 403)
+        fresh = await asyncio.to_thread(
+            _claim_captcha_replay, token, settings,
+        )
+    except (CaptchaError, RedisRateLimitError) as exc:
         log.warning(
             "OAuth CAPTCHA verification unavailable: %s", str(exc)[:200],
         )
         return _captcha_error_page(
             "CAPTCHA verification is unavailable. Please try again later.", 503,
         )
-    if not allowed:
+    if not fresh:
         return _captcha_error_page("CAPTCHA verification failed.", 403)
     return None
 
@@ -4573,6 +4665,7 @@ def _login_page(
 <input id="oauth-username" type="text" name="username" autocomplete="username" required>
 <label for="oauth-password">Password</label>
 <input id="oauth-password" type="password" name="password" autocomplete="current-password" required>
+{_captcha_form_html("login")}
 <button type="submit">Sign in</button>
 </form>"""
     account_links = ""
@@ -4632,6 +4725,7 @@ to authorize {html.escape(client_name)}.</p>
 <label for="oauth-otp">Authenticator or recovery code</label>
 <input id="oauth-otp" type="text" name="otp"
  autocomplete="one-time-code" maxlength="32" required autofocus>
+{_captcha_form_html("login")}
 <button type="submit">Verify</button>
 </form>
 </body></html>"""
@@ -4802,6 +4896,11 @@ async def authorize(request: Request) -> Response:
     if login_required():
         user = _session_user(request)
         if request.method == "POST" and action == "login":
+            captcha_response = await _enforce_captcha(
+                request, "login", params,
+            )
+            if captcha_response is not None:
+                return captcha_response
             candidate, early_response = _handle_login_post(
                 request, params=params, client_id=client_id,
                 redirect_uri=redirect_uri, challenge=challenge,

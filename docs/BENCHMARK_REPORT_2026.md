@@ -2525,3 +2525,72 @@ header signing integration (module plugins can adapt custom edge verifiers),
 and failed CAPTCHA checks still consume per-IP throttle budgets. Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance.
+
+## 38. CAPTCHA response policy, replay prevention and login/authorize coverage (18 December 2026)
+
+**What was added (`backend/core/captcha.py`, `backend/core/redis_rate_limit.py`, `backend/mcp_oauth_server.py`).**
+
+- **Response policy validation.** `normalize_captcha_policy` validates optional
+  comma-separated expected hostnames (lowercased, trailing-dot stripped,
+  DNS-character/length checks), exact expected action (max 256, no control
+  chars) and numeric finite min score 0.0–1.0 (booleans rejected).
+  `parse_captcha_policy_from_env` reads `..._EXPECTED_HOSTNAME`,
+  `..._EXPECTED_ACTION`, `..._MIN_SCORE`; `validate_captcha_policy` enforces
+  non-empty matching `hostname`, exact `action`, and numeric non-bool `score >=
+  min_score` on siteverify/plugin result payloads. `HttpCaptchaVerifier` applies
+  its policy to siteverify responses, renders Turnstile `data-action` when
+  configured, and exposes policy fields in `status()`. `verify_captcha` accepts
+  an explicit `policy` mapping for module plugins: dict results are validated
+  against it, bool-only plugins fail closed when policy is configured, while
+  `HttpCaptchaVerifier.policy_enforced=True` avoids double application.
+- **Single-use token replay prevention.** New `oauth_captcha_replay(token_hash
+  PRIMARY KEY, expires_at)` table (cleared by `reset_oauth_store`).
+  `_claim_captcha_replay` hashes tokens, prunes expired rows, and atomically
+  claims SQLite `INSERT OR IGNORE` after successful verification; replay
+  returns 403 "CAPTCHA verification failed." New
+  `RedisRateLimitBackend.claim_once(key, ttl)` uses `SET key 1 NX EX ttl` over
+  the existing RESP2 client; `JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND=redis` uses
+  `JAMBU_OAUTH_REDIS_URL/PREFIX/TIMEOUT` and key
+  `<prefix>captcha:<sha256(token)>`, falling back to SQLite with a warning on
+  Redis errors. `JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION` defaults enabled and
+  `JAMBU_OAUTH_CAPTCHA_REPLAY_TTL` defaults 300 s (validated 1–86400); status
+  adds replay fields.
+- **Login/authorize coverage.** `login` added to `_CAPTCHA_SCOPES` and default
+  scopes; `_login_page` and `_mfa_page` embed `_captcha_form_html("login")`;
+  `authorize()` enforces `_enforce_captcha(request, "login", params)` for
+  `POST action=login` before password/MFA verification.
+- **Tests + local evidence.** `tests/test_mcp_oauth_captcha.py` — **9 passed**
+  (up from 6): new
+  `test_captcha_response_policy_hostname_action_score` (mock siteverify policy
+  pass/fail matrix, Turnstile data-action, hostname lists, env factory policy,
+  invalid hostname/action/score env errors, status metadata),
+  `test_captcha_login_authorize_coverage_and_replay` (login/MFA widget,
+  `/oauth/authorize` missing/bad/valid tokens, session cookie only on success,
+  login token replay 403 without session, unique second token success), and
+  `test_captcha_replay_prevention_sqlite_redis_and_expiry` (SQLite row hash/TTL,
+  replay 403, expired row reuse, disable protection, Redis SET NX EX key/TTL/
+  replay with zero SQLite rows, Redis failure fallback SQLite replay block).
+  Existing flow/plugin tests updated for default login scope + distinct tokens +
+  plugin response policy.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **85 passed** in 20.38 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3250 passed, 15 skipped, 0 failed** in 129.64 s.
+- Ruff clean on changed files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (debug-prints 40,
+  long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
+- Remote GitHub Actions CI evidence for this commit is recorded below after
+  the temporary draft PR validation run.
+
+**Remaining limits.** CAPTCHA providers/policy are verified against local HTTP
+mocks and fake Redis servers, not live Cloudflare/hCaptcha/reCAPTCHA/Redis
+services; hostname/action/min-score checks only work when the provider returns
+those fields (hCaptcha/reCAPTCHA may omit action/score without enterprise
+features), missing fields fail closed. Replay prevention defaults to local
+SQLite; Redis mode falls back to SQLite during Redis outages (degrading
+cross-worker replay protection), replay claims are recorded only after provider
+success, and no nonce/request binding or background cache cleaner exists
+(claims prune expired rows opportunistically). Login coverage applies to
+password/MFA form POSTs on `/oauth/authorize`, not passkey WebAuthn login JSON
+endpoints, upstream OIDC redirects, consent/deny POSTs, token endpoints, or
+cloud WAF/CDN rules. Real-model `browser_task` pass@1 remains blocked by
+provider HTTP 402 insufficient balance.

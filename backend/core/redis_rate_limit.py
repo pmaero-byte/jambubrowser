@@ -203,6 +203,40 @@ class RedisRateLimitBackend:
                 except OSError:
                     pass
 
+    def claim_once(self, key: str, ttl_seconds: int) -> bool:
+        """Atomically claim *key* once with SET NX EX; return True if first."""
+        if not isinstance(key, str) or not key.strip():
+            raise RedisRateLimitError("Redis replay key is invalid")
+        try:
+            ttl = int(ttl_seconds)
+        except (TypeError, ValueError) as exc:
+            raise RedisRateLimitError("Redis replay TTL is invalid") from exc
+        if ttl < 1:
+            raise RedisRateLimitError("Redis replay TTL must be at least 1s")
+        sock: Optional[socket.socket] = None
+        reader: Any = None
+        try:
+            sock, reader = self._connect()
+            reply = self._command(
+                sock, reader, "SET", key, "1", "NX", "EX", str(ttl),
+            )
+            if reply == "OK":
+                return True
+            if reply is None:
+                return False
+            raise RedisRateLimitError("unexpected Redis replay SET reply")
+        finally:
+            if reader is not None:
+                try:
+                    reader.close()
+                except OSError:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
     def _connect(self) -> tuple[socket.socket, Any]:
         sock: Optional[socket.socket] = None
         try:

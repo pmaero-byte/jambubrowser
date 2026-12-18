@@ -234,7 +234,13 @@ JAMBU_OAUTH_CAPTCHA_SITE_KEY=
 JAMBU_OAUTH_CAPTCHA_SECRET=  # or JAMBU_OAUTH_CAPTCHA_SECRET_FILE
 JAMBU_OAUTH_CAPTCHA_VERIFY_URL=  # optional HTTPS siteverify override
 JAMBU_OAUTH_CAPTCHA_TIMEOUT=5.0
-JAMBU_OAUTH_CAPTCHA_SCOPES=signup,resend,reset,change_email
+JAMBU_OAUTH_CAPTCHA_SCOPES=login,signup,resend,reset,change_email
+JAMBU_OAUTH_CAPTCHA_EXPECTED_HOSTNAME=  # optional comma-separated hostnames
+JAMBU_OAUTH_CAPTCHA_EXPECTED_ACTION=  # optional exact action (e.g. signup/login)
+JAMBU_OAUTH_CAPTCHA_MIN_SCORE=  # optional 0.0-1.0 score threshold
+JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION=1
+JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND=sqlite  # or redis (existing JAMBU_OAUTH_REDIS_*)
+JAMBU_OAUTH_CAPTCHA_REPLAY_TTL=300
 
 # FIDO MDS3 AAGUID metadata policy (off by default)
 JAMBU_OAUTH_WEBAUTHN_MDS_POLICY=off  # or if-present / required

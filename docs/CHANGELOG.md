@@ -4,6 +4,49 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — CAPTCHA response policy, token replay protection and login/authorize coverage (18 December 2026)
+
+- **Response policy (`backend/core/captcha.py`).** `normalize_captcha_policy`,
+  `parse_captcha_policy_from_env` and `validate_captcha_policy` support
+  `JAMBU_OAUTH_CAPTCHA_EXPECTED_HOSTNAME` (comma list, case/trailing-dot
+  normalized/validated), `JAMBU_OAUTH_CAPTCHA_EXPECTED_ACTION` (exact match;
+  Turnstile widgets render escaped `data-action`) and
+  `JAMBU_OAUTH_CAPTCHA_MIN_SCORE` (0.0–1.0 numeric threshold). Built-in HTTP
+  verifiers apply the policy to siteverify JSON (`hostname`/`action`/numeric
+  non-bool `score`), rejecting missing/mismatched fields; dict-returning module
+  plugins are checked centrally by `verify_captcha` with the configured policy
+  while bool-only plugins fail closed when policy is configured. `status.captcha`
+  includes `expected_hostnames`, `expected_action` and `min_score`.
+- **Distributed/offline replay prevention (`backend/core/redis_rate_limit.py`,
+  `backend/mcp_oauth_server.py`).** New `oauth_captcha_replay` table stores
+  SHA-256 token hashes with TTL; successful CAPTCHA tokens must atomically claim
+  (`INSERT OR IGNORE`) once after verification or receive 403. New
+  `RedisRateLimitBackend.claim_once(key, ttl)` performs distributed `SET key 1
+  NX EX ttl` claims; `JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND=redis` uses the existing
+  `JAMBU_OAUTH_REDIS_*` URL/prefix/timeout settings and transparently falls back
+  to SQLite on Redis errors (warning log). `JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION`
+  defaults on (disable with `0`/false), TTL
+  `JAMBU_OAUTH_CAPTCHA_REPLAY_TTL` default 300 s (1–86400); expired rows are
+  pruned during claims; `reset_oauth_store()` clears replay rows. `status.captcha`
+  reports `replay_protection`, `replay_backend`, `replay_ttl`.
+- **Login/authorize flow coverage (`backend/mcp_oauth_server.py`).** New
+  `login` CAPTCHA scope is included in default scopes
+  (`login,signup,resend,reset,change_email`). `/oauth/authorize` login form and
+  MFA verification form embed the configured widget; `authorize()` verifies
+  CAPTCHA for `POST action=login` (password and MFA submissions) before user
+  verification/MFA handling. Out-of-scope or disabled flows remain unchanged.
+- **Tests + local evidence.** `tests/test_mcp_oauth_captcha.py` grows from 6 to
+  **9 tests**: new response-policy hostname/action/score unit/env tests (missing/
+  wrong/string/bool fields, Turnstile data-action, invalid env configs, plugin
+  dict policy/bool fail-closed), login/authorize widget + missing/bad/valid/
+  replay/unique-token HTTP coverage and MFA page widget, and SQLite replay
+  single-use/expiry/disabled plus Redis `SET NX EX` distributed claim/replay and
+  Redis-failure SQLite fallback. All OAuth suites (`tests/test_mcp_oauth_*.py`)
+  **85 passed** in 20.38 s; full backend suite **3250 passed, 15 skipped, 0
+  failed** in 129.64 s; ruff clean on changed files; code-health baseline gate
+  passes unchanged. Docs updated in `docs/MCP_REMOTE.md`,
+  `docs/DEVELOPER_GUIDE.md` and `docs/BENCHMARK_REPORT_2026.md` §38.
+
 ### Added — Pluggable CAPTCHA/edge abuse protection for OAuth flows (18 December 2026)
 
 - **CAPTCHA verifier module (`backend/core/captcha.py`).**
