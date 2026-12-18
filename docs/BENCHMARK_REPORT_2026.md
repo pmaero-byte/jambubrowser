@@ -2344,8 +2344,20 @@ blocked by provider HTTP 402 insufficient balance.
   docs/code_health_baseline.json` reports no regressions (new module public
   classes/methods documented; debug-prints 40, long functions 15, long files
   4, duplicate definitions 0, silent excepts 0).
-- Remote GitHub Actions CI evidence for this commit is recorded below after
-  the temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `5c3ae24`, temporary draft PR
+  [#12](https://github.com/pmaero-byte/jambubrowser/pull/12), closed after
+  recording evidence):
+  - `test` workflow run
+    [50271003190](https://github.com/pmaero-byte/jambubrowser/actions/runs/50271003190)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 3.40 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `155053063508`: egress **9 passed, 1 skipped** in 1.80 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/MDS3/key-provider/
+    email-abuse **64 passed** in 33.85 s (including all four new MDS3 tests).
+  - `Jambubrowser Audit` run
+    [50271003048](https://github.com/pmaero-byte/jambubrowser/actions/runs/50271003048)
+    — **success**.
 
 **Remaining limits.** MDS3 verification uses synthetic offline fixtures and
 mocked `_http_get` online fetch, not a live fidoalliance.org network test or

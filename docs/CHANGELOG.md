@@ -51,8 +51,14 @@ All notable changes to Jambubrowser.
   All OAuth suites (`tests/test_mcp_oauth_*.py`) **75 passed** in 16.38 s; full
   backend suite **3239 passed, 15 skipped, 0 failed** in 103.23 s; ruff clean
   on changed files; code-health baseline gate passes unchanged. CI kernel job
-  now includes `tests/test_mcp_oauth_mds.py`. Docs updated in
-  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  now includes `tests/test_mcp_oauth_mds.py`. Remote GitHub Actions on commit
+  `5c3ae24`
+  ([test run 50271003190](https://github.com/pmaero-byte/jambubrowser/actions/runs/50271003190))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 3.40 s, kernel job egress 9 passed/1 skipped in 1.80 s + OAuth
+  suites 64 passed in 33.85 s);
+  [Audit run 50271003048](https://github.com/pmaero-byte/jambubrowser/actions/runs/50271003048)
+  passed. Docs updated in `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
   `docs/BENCHMARK_REPORT_2026.md` §35.
 
 ### Added — Redis-compatible distributed OAuth rate limiting with SQLite fallback (18 December 2026)
