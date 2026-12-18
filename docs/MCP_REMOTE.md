@@ -618,6 +618,34 @@ optional upstream OIDC federation):
   `backend`, `sqlite_fallback`, `fallback_count`, `last_fallback_error`, and
   for Redis `host`, `port`, `tls`, `db`, `prefix`, `timeout`,
   `auth_configured`, `url_configured` (never credentials) or `error`.
+- **Pluggable CAPTCHA / edge abuse protection (`backend/core/captcha.py`):**
+  `JAMBU_OAUTH_CAPTCHA_PROVIDER` supports `off` (default), Cloudflare
+  `turnstile`, `hcaptcha`, Google `recaptcha`, or a duck-typed
+  `module:attr` verifier implementing `name`, `verify(token, *,
+  remote_ip, scope)`, `render_html()` and `status()` (factories/classes are
+  instantiated). Built-in HTTP verifiers POST `secret`, `response` and
+  `remoteip` to provider `siteverify` URLs (overridable via
+  `JAMBU_OAUTH_CAPTCHA_VERIFY_URL`; HTTPS enforced unless
+  `JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP=1` for local mocks; redirects must stay
+  allowed scheme; timeout `JAMBU_OAUTH_CAPTCHA_TIMEOUT` 0.5–30 s default 5 s),
+  require JSON `success: true` strictly, and render provider widget/script tags
+  with escaped `JAMBU_OAUTH_CAPTCHA_SITE_KEY` (`secret`/`secret_file` never
+  exposed in widgets/status/errors). Protected write flows default to
+  `JAMBU_OAUTH_CAPTCHA_SCOPES=signup,resend,reset,change_email` (subset
+  allowed): GET forms (`/oauth/signup`, `/oauth/resend`, `/oauth/forgot`,
+  `/oauth/reset`, `/oauth/change-email`) include the configured widget when
+  their scope is protected, and POST handlers verify the token after IP
+  throttling and request parsing but before validation/account/email actions.
+  Tokens are accepted from the provider response field (`cf-turnstile-response`,
+  `h-captcha-response`, `g-recaptcha-response` or plugin `response_field`),
+  generic `captcha_token`, `X-Captcha-Token`, or the provider field as a header.
+  Missing token -> HTTP 403 "CAPTCHA verification required"; verification
+  false -> 403 "CAPTCHA verification failed"; config/transport/JSON/provider
+  errors fail closed with HTTP 503 "CAPTCHA verification is unavailable" and a
+  warning log (no secrets logged); disabled or out-of-scope flows are
+  unchanged. `status.captcha` reports provider, enabled, scopes, token field and
+  verifier metadata (`name`, `kind`, configured booleans, verify URL/timeout)
+  or `error`.
 - **Pluggable key/secret providers (`backend/core/key_provider.py`):** signing
   keys and at-rest secrets (TOTP secrets, WebAuthn credential material) use a
   configurable provider (`JAMBU_OAUTH_KEY_PROVIDER` = `local` default,
@@ -678,14 +706,17 @@ optional upstream OIDC federation):
   `aws-kms` provider using optional `boto3`): the default local mode is
   unencrypted unless a master key is configured, and `aws-kms` is verified with
   an injected fake KMS client rather than live AWS credentials. Email templates,
-  resend and change-email flows plus
-  per-IP signup/reset/change-email throttling are built in; still no CAPTCHA or
-  edge/provider-specific WAF integration (SQLite default or optional
-  Redis-compatible fixed-window backend with SQLite fallback; forwarded headers
-  trusted only when explicitly enabled; Redis backend verified against an
-  in-process RESP2 fake server, not a live Redis cluster), and master-key
-  rotation is an explicit CLI
-  step rather than automatic background re-encryption. Passkeys support
+  resend and change-email flows plus per-IP signup/reset/change-email throttling
+  are built in (SQLite default or optional Redis-compatible fixed-window
+  backend with SQLite fallback; forwarded headers trusted only when explicitly
+  enabled; Redis backend verified against an in-process RESP2 fake server, not
+  a live Redis cluster), plus pluggable CAPTCHA/edge challenge verification for
+  signup/resend/reset/change-email write flows (built-in Turnstile/hCaptcha/
+  reCAPTCHA HTTP siteverify and module plugins; verified against a local HTTP
+  mock, not live vendor endpoints; no built-in cloud WAF/CDN rule management,
+  hostname/action/score policy checks, or CAPTCHA on login/authorize).
+  Master-key rotation is an explicit CLI step rather than automatic background
+  re-encryption. Passkeys support
   username-first, discoverable/username-less and conditional-UI login;
   attestation trust (`none`/`if-present`/`required`) is enforced for packed
   x5c chains with CA constraints and format/AAGUID allowlists against a static
@@ -798,6 +829,13 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_REDIS_URL` | Redis URL for rate limits: `redis://[user:password@]host:port/[db]` or `rediss://…` (default `redis://127.0.0.1:6379/0`) |
 | `JAMBU_OAUTH_REDIS_PREFIX` | Redis key prefix for throttle keys (default `jambu:oauth:ratelimit:`, max 128 printable chars) |
 | `JAMBU_OAUTH_REDIS_TIMEOUT` | Redis connect/read timeout seconds (default 1.0, allowed 0.05–30) |
+| `JAMBU_OAUTH_CAPTCHA_PROVIDER` | CAPTCHA/edge verifier: `off` (default), `turnstile`, `hcaptcha`, `recaptcha`, or `module:attr` |
+| `JAMBU_OAUTH_CAPTCHA_SITE_KEY` | Public widget site key for built-in HTTP CAPTCHA providers |
+| `JAMBU_OAUTH_CAPTCHA_SECRET` / `JAMBU_OAUTH_CAPTCHA_SECRET_FILE` | Secret key (or file) for built-in siteverify POSTs; never exposed in status/errors/widgets |
+| `JAMBU_OAUTH_CAPTCHA_VERIFY_URL` | Optional HTTPS verify endpoint override (`http://` only with `..._ALLOW_HTTP=1` for local mock/dev) |
+| `JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP` | `1`/`true`/`yes`/`on` permits `http://` verify URL override (local mock/dev only) |
+| `JAMBU_OAUTH_CAPTCHA_TIMEOUT` | Siteverify connect/read timeout seconds (default 5.0, range 0.5–30) |
+| `JAMBU_OAUTH_CAPTCHA_SCOPES` | Comma-separated protected scopes from `signup,resend,reset,change_email` (default all four) |
 | `JAMBU_OAUTH_RESET_RATE_LIMIT` / `JAMBU_OAUTH_RESET_RATE_WINDOW` | Per-IP forgot/reset request budget (default 10 per 300 s) |
 | `JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` / `JAMBU_OAUTH_EMAIL_CHANGE_RATE_WINDOW` | Per-IP change-email budget (default 5 per 300 s) |
 | `JAMBU_OAUTH_TRUST_FORWARDED_FOR` | `1` to trust first `X-Forwarded-For` as client IP (only behind a trusted proxy) |
@@ -1019,7 +1057,17 @@ the tool names.
   provider configuration errors, and master-key rotation/re-encryption tooling
   (previous-key decrypt, dry-run vs actual rewrite of TOTP/passkey/signing-key
   envelopes, CLI dry-run, old-key rejection, post-rotation passkey/token
-  functionality, missing-key/non-local errors). `tests/test_mcp_oauth_email_abuse.py` (8 tests) covers per-IP
+  functionality, missing-key/non-local errors). `tests/test_mcp_oauth_captcha.py`
+  (6 tests) covers built-in Turnstile/hCaptcha/reCAPTCHA widget escaping and
+  siteverify POST body/remoteip/success parsing against a local HTTP mock,
+  secret-file/env/timeout/HTTPS-allow-http config validation, malformed
+  JSON/HTTP 500/error status/wrong-secret behavior, module verifier plugin
+  loading/factory/dict-success/render/status/missing-method failures, all five
+  protected OAuth HTTP forms/widgets/POST failures/valid tokens (form,
+  generic field and header), scope subset behavior, plugin HTTP flow, and
+  misconfiguration/backend-failure fail-closed 503 behavior with no signup
+  token created or secret leakage. `tests/test_mcp_oauth_email_abuse.py`
+  (8 tests) covers per-IP
   signup/reset/change-email limits + 429/Retry-After + window reset + per-IP
   isolation + untrusted X-Forwarded-For ignoring, Redis backend protocol and
   URL configuration (shared state across two backend instances, hashed keys,

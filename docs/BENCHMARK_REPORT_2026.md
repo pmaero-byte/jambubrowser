@@ -2435,3 +2435,81 @@ trusted solely via the MDS signer chain and are not independently pinned or
 checked for CRL/OCSP revocation, and MDS3 network fetch tests remain mocked or
 offline-fixture based. Real-model `browser_task` pass@1 remains blocked by
 provider HTTP 402 insufficient balance.
+
+## 37. Pluggable CAPTCHA/edge abuse protection for OAuth flows (18 December 2026)
+
+**What was added (`backend/core/captcha.py`, `backend/mcp_oauth_server.py`).**
+
+- **Captcha abstraction + built-in HTTP siteverify providers.**
+  `CaptchaVerifier` interface (`verify`, `render_html`, `status`),
+  `HttpCaptchaVerifier` for Cloudflare Turnstile, hCaptcha and Google
+  reCAPTCHA (`CAPTCHA_PROVIDERS` verify URLs, script URLs, response fields,
+  widget classes), and `captcha_from_env()`. Widgets HTML-escape site keys;
+  status exposes only non-secret configured booleans/URLs/timeouts; secret
+  comes from `JAMBU_OAUTH_CAPTCHA_SECRET` or `..._SECRET_FILE`; verify URL
+  override must be HTTPS unless `JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP=1` (local
+  mock/dev); timeout range 0.5–30 s (default 5 s). Siteverify POST form fields
+  `secret`, `response`, `remoteip`, redirects must stay allowed scheme,
+  response size capped, strict JSON `success is True` required, malformed JSON/
+  non-200/network errors raise bounded `CaptchaError` without secrets.
+- **Duck-typed module plugins.** `module:attr` loads factories/classes/objects
+  validated for required `name`/`verify`/`render_html`/`status`, wraps plugin
+  exceptions/timeouts as `CaptchaError`, accepts bool or `{"success": bool}`
+  verification results strictly, and validates rendered widget/status shapes.
+- **OAuth flow enforcement.** Env vars: `..._PROVIDER` (`off` default,
+  `turnstile`, `hcaptcha`, `recaptcha`, `module:attr`), `..._SITE_KEY`,
+  `..._SECRET`/`..._SECRET_FILE`, `..._VERIFY_URL`, `..._ALLOW_HTTP`,
+  `..._TIMEOUT`, `..._SCOPES` (default `signup,resend,reset,change_email`).
+  Protected GET forms include verifier widget HTML or static unavailable
+  message on misconfiguration. POST handlers enforce CAPTCHA after IP throttle
+  and request parsing but before validation/account/email/token actions; token
+  extraction checks provider response field, generic `captcha_token`,
+  `X-Captcha-Token` header, or provider field header. Missing token -> 403
+  "CAPTCHA verification required"; false -> 403 "CAPTCHA verification failed";
+  config/transport/provider failure -> 503 unavailable + warning log. Status
+  `captcha` reports provider/enabled/scopes/token_field + verifier metadata or
+  `error`. `tests/test_mcp_oauth_captcha.py` added to CI kernel job command.
+- **Tests + local evidence.** New `tests/test_mcp_oauth_captcha.py` — **6
+  passed**:
+  - `test_builtin_http_verifiers_env_and_mock_siteverify`: provider widget
+    markup/field/default URLs, escaped site key, mock HTTP siteverify POST
+    secret/response/remoteip, good/bad/empty/oversized token handling, secret
+    file/env/timeout/status non-secret metadata.
+  - `test_http_verifier_errors_and_config_validation`: missing/unknown
+    provider, missing site key/secret/secret-file, HTTP verify URL rejection,
+    allow-http opt-in, timeout validation, malformed JSON/HTTP 500 errors,
+    wrong secret false without leakage.
+  - `test_module_plugin_loader_and_validation`: plugin instance/class factory,
+    dict strict success, render/status, import/attribute/factory/missing-method/
+    bad-render/bad-status errors.
+  - `test_captcha_protected_http_flows_and_widgets`: default off status;
+    Turnstile env status equality and no secret; widgets on all five GET forms;
+    signup/forgot/resend/reset/change-email missing/invalid/valid token flows
+    using form field, generic field and `X-Captcha-Token`, verifying no
+    signup token created on failed captcha and reset token not consumed before
+    captcha.
+  - `test_captcha_scope_subset_and_plugin_http_flow`: `SCOPES=signup` only
+    protects signup; plugin widget/field/status and HTTP signup flow records
+    remoteip/scope.
+  - `test_captcha_misconfig_and_backend_failure_fail_closed`: missing keys,
+    bad timeout, HTTPS rejection, unknown provider/scope, malformed/HTTP 500
+    backend failures all 503 fail-closed without tokens, then valid token
+    succeeds.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **82 passed** in 18.11 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3247 passed, 15 skipped, 0 failed** in 122.77 s.
+- Ruff clean on changed files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (debug-prints 40,
+  long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
+- Remote GitHub Actions CI evidence for this commit is recorded below after
+  the temporary draft PR validation run.
+
+**Remaining limits.** Built-in CAPTCHA providers are tested against a local
+loopback HTTP mock, not live Cloudflare/hCaptcha/reCAPTCHA siteverify
+endpoints; no hostname/action/score/sitekey-domain response policy checks, no
+token replay cache (relies on provider single-use), no CAPTCHA on login or
+authorize/consent flows, no built-in cloud WAF/CDN rule management or edge
+header signing integration (module plugins can adapt custom edge verifiers),
+and failed CAPTCHA checks still consume per-IP throttle budgets. Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance.

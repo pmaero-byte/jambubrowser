@@ -228,6 +228,14 @@ JAMBU_OAUTH_REDIS_URL=redis://127.0.0.1:6379/0
 JAMBU_OAUTH_REDIS_PREFIX=jambu:oauth:ratelimit:
 JAMBU_OAUTH_REDIS_TIMEOUT=1.0
 
+# Pluggable CAPTCHA/edge abuse protection for signup/resend/reset/change-email
+JAMBU_OAUTH_CAPTCHA_PROVIDER=off  # or turnstile/hcaptcha/recaptcha/module:attr
+JAMBU_OAUTH_CAPTCHA_SITE_KEY=
+JAMBU_OAUTH_CAPTCHA_SECRET=  # or JAMBU_OAUTH_CAPTCHA_SECRET_FILE
+JAMBU_OAUTH_CAPTCHA_VERIFY_URL=  # optional HTTPS siteverify override
+JAMBU_OAUTH_CAPTCHA_TIMEOUT=5.0
+JAMBU_OAUTH_CAPTCHA_SCOPES=signup,resend,reset,change_email
+
 # FIDO MDS3 AAGUID metadata policy (off by default)
 JAMBU_OAUTH_WEBAUTHN_MDS_POLICY=off  # or if-present / required
 JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE=/etc/jambu/mds-roots.pem

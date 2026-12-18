@@ -4,6 +4,48 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Pluggable CAPTCHA/edge abuse protection for OAuth flows (18 December 2026)
+
+- **CAPTCHA verifier module (`backend/core/captcha.py`).**
+  New `CaptchaVerifier` abstraction, `HttpCaptchaVerifier` and
+  `captcha_from_env()`: built-in Cloudflare Turnstile, hCaptcha and Google
+  reCAPTCHA siteverify support with provider widget/script markup, escaped site
+  key rendering, secret/secret-file loading, timeout validation (0.5–30 s), and
+  HTTPS-enforced verify URL override (explicit `JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP=1`
+  only for local mock/dev). Siteverify POSTs `secret`/`response`/`remoteip`,
+  requires strict JSON `success: true`, rejects oversized/malformed/error
+  responses, and never exposes secrets in status/errors. `module:attr` loads
+  duck-typed verifier factories/objects implementing `name`, `verify`,
+  `render_html` and `status`; wrappers normalize bool/dict success and wrap
+  plugin failures as `CaptchaError`.
+- **OAuth flow enforcement (`backend/mcp_oauth_server.py`).** New env vars
+  `JAMBU_OAUTH_CAPTCHA_PROVIDER`, `..._SITE_KEY`, `..._SECRET`/`..._SECRET_FILE`,
+  `..._VERIFY_URL`, `..._ALLOW_HTTP`, `..._TIMEOUT`, `..._SCOPES` (subset of
+  `signup,resend,reset,change_email`, default all). Protected GET forms
+  (`/oauth/signup`, `/oauth/resend`, `/oauth/forgot`, `/oauth/reset`,
+  `/oauth/change-email`) embed the widget (or non-leaking unavailable message
+  on misconfiguration); POST handlers verify tokens after IP throttle/request
+  parsing and before validation/account/email actions. Tokens accepted from
+  provider response field, generic `captcha_token`, `X-Captcha-Token`, or the
+  provider field header. Missing/invalid tokens return 403 no-store pages;
+  verifier/config/transport failures fail closed with 503 and warning logs;
+  disabled/out-of-scope flows unchanged. `status.captcha` reports provider,
+  enabled, scopes, token field and non-secret verifier metadata/errors.
+  CI kernel job includes `tests/test_mcp_oauth_captcha.py`.
+- **Tests + local evidence.** New `tests/test_mcp_oauth_captcha.py` (6 tests)
+  covers built-in widget escaping and siteverify POST body/success parsing via
+  a local HTTP mock, config/secret-file/HTTPS/timeout validation, malformed
+  JSON/HTTP 500/wrong-secret/raw error handling, module plugin loading/factory/
+  dict success/render/status/missing-method errors, all five protected HTTP
+  forms/widgets and POST failure/success paths (form field, generic field,
+  `X-Captcha-Token`), scope subset, plugin HTTP flow, and misconfiguration/
+  backend-failure fail-closed behavior with no credentials/tokens created and
+  no secret leakage. All OAuth suites (`tests/test_mcp_oauth_*.py`) **82
+  passed** in 18.11 s; full backend suite **3247 passed, 15 skipped, 0 failed**
+  in 122.77 s; ruff clean on changed files; code-health baseline gate passes
+  unchanged. Docs updated in `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md`
+  and `docs/BENCHMARK_REPORT_2026.md` §37.
+
 ### Added — MDS3 metadataStatement attestationRootCertificates trust integration (18 December 2026)
 
 - **Metadata attestation roots (`backend/core/fido_mds.py`).**

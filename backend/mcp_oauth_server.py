@@ -61,6 +61,13 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from backend.core.captcha import (
+    CaptchaError,
+    captcha_from_env,
+    captcha_status,
+    render_captcha,
+    verify_captcha,
+)
 from backend.core.fido_mds import (
     MDS3_DEFAULT_URL,
     Mds3Client,
@@ -2602,6 +2609,150 @@ def _check_ip_rate_limit(
     return _check_ip_rate_limit_sqlite(scope, ip, now=now)
 
 
+_CAPTCHA_SCOPES = {"signup", "resend", "reset", "change_email"}
+_DEFAULT_CAPTCHA_SCOPES = ("signup", "resend", "reset", "change_email")
+
+
+def _captcha_settings() -> Optional[dict[str, Any]]:
+    """Resolve CAPTCHA verifier and protected scopes from environment config."""
+    raw = (os.environ.get("JAMBU_OAUTH_CAPTCHA_PROVIDER") or "").strip()
+    lowered = raw.lower()
+    if not raw or lowered in ("off", "none"):
+        return None
+    try:
+        verifier = captcha_from_env()
+    except CaptchaError as exc:
+        raise ValueError(str(exc)) from exc
+    if verifier is None:
+        return None
+    raw_scopes = (
+        os.environ.get("JAMBU_OAUTH_CAPTCHA_SCOPES") or ""
+    ).strip()
+    scopes: set[str] = set()
+    if raw_scopes:
+        for part in raw_scopes.split(","):
+            token = part.strip().lower()
+            if not token:
+                continue
+            if token not in _CAPTCHA_SCOPES:
+                raise ValueError(f"unknown CAPTCHA scope: {token!r}")
+            scopes.add(token)
+    if not scopes:
+        scopes = set(_DEFAULT_CAPTCHA_SCOPES)
+    token_field = getattr(verifier, "response_field", "captcha_token")
+    if not isinstance(token_field, str) or not token_field.strip():
+        token_field = "captcha_token"
+    return {
+        "provider": lowered,
+        "scopes": scopes,
+        "verifier": verifier,
+        "token_field": token_field.strip(),
+    }
+
+
+def _captcha_status() -> dict[str, Any]:
+    """Return non-secret CAPTCHA configuration/status for OAuth status output."""
+    raw = (os.environ.get("JAMBU_OAUTH_CAPTCHA_PROVIDER") or "").strip()
+    lowered = raw.lower() or "off"
+    if lowered in ("off", "none"):
+        return {"provider": "off", "enabled": False, "scopes": []}
+    status: dict[str, Any] = {"provider": lowered, "enabled": True}
+    try:
+        settings = _captcha_settings()
+    except ValueError as exc:
+        status["error"] = str(exc)
+        return status
+    if settings is None:
+        status["enabled"] = False
+        status["scopes"] = []
+        return status
+    status["scopes"] = sorted(settings["scopes"])
+    status["token_field"] = settings["token_field"]
+    try:
+        metadata = captcha_status(settings["verifier"])
+    except CaptchaError as exc:
+        status["error"] = str(exc)
+        return status
+    for key, value in metadata.items():
+        if key not in ("scopes", "enabled"):
+            status[key] = value
+    return status
+
+
+def _captcha_form_html(scope: str) -> str:
+    """Render the configured CAPTCHA widget HTML for a protected form scope."""
+    try:
+        settings = _captcha_settings()
+    except ValueError as exc:
+        log.warning("OAuth CAPTCHA configuration invalid: %s", str(exc)[:200])
+        return (
+            '<p class="error" role="alert">'
+            "CAPTCHA verification is currently unavailable.</p>"
+        )
+    if settings is None or scope not in settings["scopes"]:
+        return ""
+    try:
+        return render_captcha(settings["verifier"])
+    except CaptchaError as exc:
+        log.warning("OAuth CAPTCHA widget unavailable: %s", str(exc)[:200])
+        return (
+            '<p class="error" role="alert">'
+            "CAPTCHA verification is currently unavailable.</p>"
+        )
+
+
+def _captcha_error_page(message: str, status_code: int) -> HTMLResponse:
+    return _account_page(
+        "CAPTCHA verification failed",
+        f'<p class="error" role="alert">{html.escape(message)}</p>',
+        status_code=status_code,
+    )
+
+
+async def _enforce_captcha(
+    request: Request, scope: str, params: dict[str, Any],
+) -> Optional[Response]:
+    """Verify CAPTCHA token when enabled for *scope*; return error page or None."""
+    try:
+        settings = _captcha_settings()
+    except ValueError as exc:
+        log.warning("OAuth CAPTCHA configuration invalid: %s", str(exc)[:200])
+        return _captcha_error_page(
+            "CAPTCHA verification is unavailable. Please try again later.", 503,
+        )
+    if settings is None or scope not in settings["scopes"]:
+        return None
+    token_field = str(settings["token_field"])
+    candidates = (
+        params.get(token_field),
+        params.get("captcha_token"),
+        request.headers.get("x-captcha-token"),
+        request.headers.get(token_field),
+    )
+    token = ""
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.strip():
+            token = candidate.strip()
+            break
+    if not token:
+        return _captcha_error_page("CAPTCHA verification required.", 403)
+    try:
+        allowed = await asyncio.to_thread(
+            verify_captcha, settings["verifier"], token,
+            remote_ip=_client_ip(request), scope=scope,
+        )
+    except CaptchaError as exc:
+        log.warning(
+            "OAuth CAPTCHA verification unavailable: %s", str(exc)[:200],
+        )
+        return _captcha_error_page(
+            "CAPTCHA verification is unavailable. Please try again later.", 503,
+        )
+    if not allowed:
+        return _captcha_error_page("CAPTCHA verification failed.", 403)
+    return None
+
+
 def _rate_limited_page(retry_after: int) -> HTMLResponse:
     response = _account_page(
         "Too many requests",
@@ -4752,6 +4903,7 @@ def _signup_page(
 <label for="signup-confirm">Confirm password</label>
 <input id="signup-confirm" type="password" name="password_confirm"
  autocomplete="new-password" required>
+{_captcha_form_html("signup")}
 <button type="submit">Create account</button>
 </form>
 <p class="subject">Already have an account? Sign in from your MCP client.
@@ -4770,6 +4922,7 @@ def _forgot_page(
 <label for="forgot-identifier">Username or email</label>
 <input id="forgot-identifier" type="text" name="identifier"
  value="{html.escape(identifier, quote=True)}" autocomplete="username" required>
+{_captcha_form_html("reset")}
 <button type="submit">Send reset link</button>
 </form>"""
     return _account_page("Reset password", body, status_code=status_code)
@@ -4790,6 +4943,7 @@ def _reset_page(
 <label for="reset-confirm">Confirm new password</label>
 <input id="reset-confirm" type="password" name="password_confirm"
  autocomplete="new-password" required>
+{_captcha_form_html("reset")}
 <button type="submit">Update password</button>
 </form>"""
     return _account_page("Choose a new password", body, status_code=status_code)
@@ -4814,6 +4968,7 @@ def _resend_page(
 <label for="resend-identifier">Username or email</label>
 <input id="resend-identifier" type="text" name="identifier"
  value="{html.escape(identifier, quote=True)}" autocomplete="username" required>
+{_captcha_form_html("resend")}
 <button type="submit">Resend verification email</button>
 </form>"""
     return _account_page("Resend verification", body, status_code=status_code)
@@ -4833,6 +4988,7 @@ def _change_email_page(
 <label for="change-email-new">New email</label>
 <input id="change-email-new" type="email" name="new_email"
  value="{html.escape(new_email, quote=True)}" autocomplete="email" required>
+{_captcha_form_html("change_email")}
 <button type="submit">Send confirmation link</button>
 </form>"""
     return _account_page("Change email", body, status_code=status_code)
@@ -4855,6 +5011,9 @@ async def signup(request: Request) -> Response:
         params = await _request_params(request)
     except OAuthServerError as exc:
         return _signup_page(error=exc.description, status_code=400)
+    captcha_response = await _enforce_captcha(request, "signup", params)
+    if captcha_response is not None:
+        return captcha_response
     username = params.get("username", "").strip()
     email = params.get("email", "").strip()
     password = params.get("password", "")
@@ -4960,6 +5119,9 @@ async def forgot_password(request: Request) -> Response:
         params = await _request_params(request)
     except OAuthServerError as exc:
         return _forgot_page(error=exc.description, status_code=400)
+    captcha_response = await _enforce_captcha(request, "reset", params)
+    if captcha_response is not None:
+        return captcha_response
     identifier = params.get("identifier", "").strip()
     if _email_backend() == "unconfigured":
         return _account_page(
@@ -5025,6 +5187,9 @@ async def reset_password(request: Request) -> Response:
             f'<p class="error" role="alert">{html.escape(exc.description)}</p>',
             status_code=400,
         )
+    captcha_response = await _enforce_captcha(request, "reset", params)
+    if captcha_response is not None:
+        return captcha_response
     token = params.get("token", "").strip()
     if validate_password_reset_token(token) is None:
         return _invalid_reset_page()
@@ -5068,6 +5233,9 @@ async def resend_verification(request: Request) -> Response:
         params = await _request_params(request)
     except OAuthServerError as exc:
         return _resend_page(error=exc.description, status_code=400)
+    captcha_response = await _enforce_captcha(request, "resend", params)
+    if captcha_response is not None:
+        return captcha_response
     identifier = params.get("identifier", "").strip()
     generic = _account_page(
         "Check your email",
@@ -5130,6 +5298,11 @@ async def change_email(request: Request) -> Response:
         params = await _request_params(request)
     except OAuthServerError as exc:
         return _change_email_page(user, error=exc.description, status_code=400)
+    captcha_response = await _enforce_captcha(
+        request, "change_email", params,
+    )
+    if captcha_response is not None:
+        return captcha_response
     new_email = params.get("new_email", "").strip()
     username = str(user["username"])
     try:
@@ -5895,6 +6068,7 @@ def auth_server_status() -> dict[str, Any]:
         "key_provider": provider_status,
         "webauthn_attestation": webauthn_attestation,
         "webauthn_mds": _webauthn_mds_status(),
+        "captcha": _captcha_status(),
         "jwks_kids": [str(k.get("kid")) for k in jwks_keys],
         "users": users,
         "user_count": len(users),

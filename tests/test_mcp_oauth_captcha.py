@@ -1,0 +1,762 @@
+"""Pluggable CAPTCHA/edge abuse protection tests for OAuth flows."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+import pytest
+
+REDIRECT = "http://localhost:8765/callback"
+RESOURCE = "http://testserver/mcp"
+ISSVER = "http://testserver/oauth"
+
+
+@pytest.fixture(autouse=True)
+def oauth_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("JAMBU_MCP_TOKEN", "static-token")
+    monkeypatch.setenv("JAMBU_MCP_PUBLIC_URL", "http://testserver")
+    for key in (
+        "JAMBU_OAUTH_DB", "JAMBU_OAUTH_CLIENTS",
+        "JAMBU_OAUTH_SIGNUP_ENABLED", "JAMBU_OAUTH_PASSWORD_RESET_ENABLED",
+        "JAMBU_OAUTH_EMAIL_BACKEND", "JAMBU_OAUTH_EMAIL_LINK_BASE",
+        "JAMBU_OAUTH_SMTP_HOST", "JAMBU_OAUTH_SMTP_FROM",
+        "JAMBU_OAUTH_TRUST_FORWARDED_FOR",
+        "JAMBU_OAUTH_SIGNUP_RATE_LIMIT", "JAMBU_OAUTH_SIGNUP_RATE_WINDOW",
+        "JAMBU_OAUTH_RESET_RATE_LIMIT", "JAMBU_OAUTH_RESET_RATE_WINDOW",
+        "JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT",
+        "JAMBU_OAUTH_EMAIL_CHANGE_RATE_WINDOW",
+        "JAMBU_OAUTH_VERIFY_TTL", "JAMBU_OAUTH_RESET_TTL",
+        "JAMBU_OAUTH_EMAIL_CHANGE_TTL",
+        "JAMBU_OAUTH_CAPTCHA_PROVIDER",
+        "JAMBU_OAUTH_CAPTCHA_SITE_KEY",
+        "JAMBU_OAUTH_CAPTCHA_SECRET",
+        "JAMBU_OAUTH_CAPTCHA_SECRET_FILE",
+        "JAMBU_OAUTH_CAPTCHA_VERIFY_URL",
+        "JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP",
+        "JAMBU_OAUTH_CAPTCHA_TIMEOUT",
+        "JAMBU_OAUTH_CAPTCHA_SCOPES",
+        "JAMBU_OAUTH_KEY_PROVIDER", "JAMBU_OAUTH_KEY_PROVIDER_COMMAND",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    db = tmp_path / "captcha.db"
+    monkeypatch.setenv("JAMBU_OAUTH_DB", str(db))
+    monkeypatch.setenv("JAMBU_OAUTH_CLIENTS", json.dumps({
+        "local-agent": {
+            "redirect_uris": [REDIRECT],
+            "scopes": ["mcp:read", "mcp:tools"],
+            "client_name": "Local Agent",
+        },
+    }))
+    from backend.core.key_provider import reset_key_provider_cache
+    from backend.mcp_http import reset_session_manager
+    from backend.mcp_oauth_server import reset_rate_limit_state
+
+    reset_key_provider_cache()
+    reset_session_manager()
+    reset_rate_limit_state()
+    yield db
+    reset_session_manager()
+    reset_rate_limit_state()
+    reset_key_provider_cache()
+
+
+@pytest.fixture
+def client(oauth_env):
+    from starlette.testclient import TestClient
+
+    from backend.mcp_http import build_app
+
+    with TestClient(build_app()) as c:
+        yield c
+
+
+class _CaptchaMockServer:
+    """Local HTTP siteverify mock recording secret/token/remoteip POSTs."""
+
+    def __init__(self):
+        self.requests = []
+        self.expected_secret = "secret-key"
+        self.valid_tokens = {"good-token"}
+        self.status_code = 200
+        self.malformed = False
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length)
+                fields = {
+                    key: values[0]
+                    for key, values in parse_qs(
+                        raw.decode("utf-8", "replace"),
+                        keep_blank_values=True,
+                    ).items()
+                }
+                with outer.lock:
+                    outer.requests.append(fields)
+                    status = outer.status_code
+                    malformed = outer.malformed
+                    ok = (
+                        fields.get("secret") == outer.expected_secret
+                        and fields.get("response") in outer.valid_tokens
+                    )
+                if status != 200:
+                    self.send_response(status)
+                    self.end_headers()
+                    self.wfile.write(b"mock error")
+                    return
+                if malformed:
+                    body = b"not-json"
+                else:
+                    body = json.dumps({"success": ok}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                return
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}/siteverify"
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True,
+        )
+        self.thread.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+def _enable_flows(monkeypatch):
+    monkeypatch.setenv("JAMBU_OAUTH_SIGNUP_ENABLED", "1")
+    monkeypatch.setenv("JAMBU_OAUTH_PASSWORD_RESET_ENABLED", "1")
+    monkeypatch.setenv("JAMBU_OAUTH_EMAIL_BACKEND", "console")
+
+
+def _set_http_captcha_env(monkeypatch, server, *, provider="turnstile"):
+    monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", provider)
+    monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_SITE_KEY", "site-key")
+    monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_SECRET", "secret-key")
+    monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_VERIFY_URL", server.url)
+    monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP", "1")
+    monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_TIMEOUT", "2")
+
+
+def _params():
+    from backend.mcp_oauth_server import pkce_challenge
+
+    verifier = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b"=").decode()
+    return verifier, {
+        "response_type": "code",
+        "client_id": "local-agent",
+        "redirect_uri": REDIRECT,
+        "code_challenge": pkce_challenge(verifier),
+        "code_challenge_method": "S256",
+        "scope": "mcp:read mcp:tools",
+        "state": "state-1",
+        "resource": RESOURCE,
+    }
+
+
+def _password_login(client, params, username, password):
+    return client.post("/oauth/authorize", data={
+        **params, "action": "login", "username": username,
+        "password": password,
+    }, follow_redirects=False)
+
+
+def _write_plugin(tmp_path):
+    plugin_name = "mock_captcha_plugin"
+    (tmp_path / f"{plugin_name}.py").write_text(
+        """
+class Verifier:
+    name = "mock-edge"
+    response_field = "edge_challenge"
+
+    def __init__(self):
+        self.seen = []
+
+    def verify(self, token, *, remote_ip="", scope=""):
+        self.seen.append((token, remote_ip, scope))
+        if token == "dict-ok":
+            return {"success": True}
+        if token == "string-true":
+            return {"success": "true"}
+        return {"success": token == "edge-ok"}
+
+    def render_html(self):
+        return '<div class="edge-captcha">edge widget</div>'
+
+    def status(self):
+        return {
+            "kind": "module", "name": "mock-edge", "provider": "mock-edge",
+            "challenge_configured": True,
+        }
+
+
+class VerifierClass(Verifier):
+    pass
+
+
+class BrokenFactory:
+    def __new__(cls):
+        raise RuntimeError("factory boom")
+
+
+class MissingVerify:
+    name = "missing-verify"
+    def render_html(self):
+        return ""
+    def status(self):
+        return {}
+
+
+class BadRender(Verifier):
+    def render_html(self):
+        return 123
+
+
+class BadStatus(Verifier):
+    def status(self):
+        return ["not", "a", "dict"]
+
+
+verifier = Verifier()
+""",
+        encoding="utf-8",
+    )
+    return plugin_name
+
+
+class TestCaptchaModule:
+    def test_builtin_http_verifiers_env_and_mock_siteverify(
+        self, monkeypatch, tmp_path,
+    ):
+        from backend.core import captcha as cap
+
+        with _CaptchaMockServer() as server:
+            for provider, field, script, widget_class in (
+                ("turnstile", "cf-turnstile-response",
+                 "challenges.cloudflare.com/turnstile/v0/api.js",
+                 "cf-turnstile"),
+                ("hcaptcha", "h-captcha-response",
+                 "js.hcaptcha.com/1/api.js", "h-captcha"),
+                ("recaptcha", "g-recaptcha-response",
+                 "www.google.com/recaptcha/api.js", "g-recaptcha"),
+            ):
+                verifier = cap.HttpCaptchaVerifier(
+                    provider=provider, site_key="site-key",
+                    secret="secret-key", verify_url=server.url,
+                    timeout=1.5, allow_http=True,
+                )
+                assert verifier.response_field == field
+                widget = cap.render_captcha(verifier)
+                assert widget_class in widget and script in widget
+                assert 'data-sitekey="site-key"' in widget
+                assert cap.verify_captcha(
+                    verifier, "good-token", remote_ip="203.0.113.5",
+                    scope="signup",
+                ) is True
+                assert server.requests[-1] == {
+                    "secret": "secret-key", "response": "good-token",
+                    "remoteip": "203.0.113.5",
+                }
+                assert cap.verify_captcha(
+                    verifier, "bad-token", remote_ip="203.0.113.5",
+                    scope="signup",
+                ) is False
+                before = len(server.requests)
+                assert cap.verify_captcha(verifier, "") is False
+                assert cap.verify_captcha(verifier, "x" * 5000) is False
+                assert len(server.requests) == before
+                status = cap.captcha_status(verifier)
+                assert status["kind"] == "http"
+                assert status["provider"] == provider
+                assert status["secret_configured"] is True
+                assert status["site_key_configured"] is True
+                assert "secret-key" not in json.dumps(status)
+                default_verifier = cap.HttpCaptchaVerifier(
+                    provider=provider, site_key="site-key", secret="secret-key",
+                )
+                assert default_verifier.verify_url == (
+                    cap.CAPTCHA_PROVIDERS[provider]["verify_url"]
+                )
+
+            escaped = cap.HttpCaptchaVerifier(
+                provider="turnstile", site_key='site"<x>', secret="s",
+            )
+            assert 'data-sitekey="site&quot;&lt;x&gt;"' in (
+                cap.render_captcha(escaped)
+            )
+
+            secret_file = tmp_path / "captcha.secret"
+            secret_file.write_text("secret-key\n", encoding="utf-8")
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", "hcaptcha")
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_SITE_KEY", "site-key")
+            monkeypatch.setenv(
+                "JAMBU_OAUTH_CAPTCHA_SECRET_FILE", str(secret_file),
+            )
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_VERIFY_URL", server.url)
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP", "1")
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_TIMEOUT", "3.5")
+            env_verifier = cap.captcha_from_env()
+            assert isinstance(env_verifier, cap.HttpCaptchaVerifier)
+            assert env_verifier.timeout == 3.5
+            assert cap.captcha_status(env_verifier)["allow_http"] is True
+            assert cap.verify_captcha(env_verifier, "good-token") is True
+
+    def test_http_verifier_errors_and_config_validation(
+        self, monkeypatch, tmp_path,
+    ):
+        from backend.core import captcha as cap
+
+        monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", raising=False)
+        assert cap.captcha_from_env() is None
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", "mystery")
+        with pytest.raises(cap.CaptchaError, match="unknown CAPTCHA provider"):
+            cap.captcha_from_env()
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", "turnstile")
+        with pytest.raises(cap.CaptchaError, match="SITE_KEY"):
+            cap.captcha_from_env()
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_SITE_KEY", "site-key")
+        with pytest.raises(cap.CaptchaError, match="SECRET"):
+            cap.captcha_from_env()
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_CAPTCHA_SECRET_FILE",
+            str(tmp_path / "missing-secret"),
+        )
+        with pytest.raises(cap.CaptchaError, match="secret file"):
+            cap.captcha_from_env()
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_SECRET", "secret-key")
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_CAPTCHA_VERIFY_URL", "http://127.0.0.1:9/verify",
+        )
+        with pytest.raises(cap.CaptchaError, match="must use https"):
+            cap.captcha_from_env()
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP", "1")
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_TIMEOUT", "not-numeric")
+        with pytest.raises(cap.CaptchaError, match="TIMEOUT"):
+            cap.captcha_from_env()
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_TIMEOUT", "0.1")
+        with pytest.raises(cap.CaptchaError, match="between"):
+            cap.captcha_from_env()
+        monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_TIMEOUT", "2")
+
+        with _CaptchaMockServer() as server:
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_VERIFY_URL", server.url)
+            verifier = cap.captcha_from_env()
+            assert isinstance(verifier, cap.HttpCaptchaVerifier)
+            server.malformed = True
+            with pytest.raises(cap.CaptchaError, match="invalid JSON"):
+                cap.verify_captcha(verifier, "good-token")
+            server.malformed = False
+            server.status_code = 500
+            with pytest.raises(cap.CaptchaError, match="request failed"):
+                cap.verify_captcha(verifier, "good-token")
+            server.status_code = 200
+            wrong_secret = cap.HttpCaptchaVerifier(
+                provider="turnstile", site_key="site-key", secret="wrong",
+                verify_url=server.url, allow_http=True,
+            )
+            assert cap.verify_captcha(wrong_secret, "good-token") is False
+            server.expected_secret = "changed-secret"
+            assert cap.verify_captcha(verifier, "good-token") is False
+
+    def test_module_plugin_loader_and_validation(
+        self, monkeypatch, tmp_path,
+    ):
+        from backend.core import captcha as cap
+
+        plugin_name = _write_plugin(tmp_path)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_CAPTCHA_PROVIDER", f"{plugin_name}:verifier",
+        )
+        verifier = cap.captcha_from_env()
+        assert verifier is not None and verifier.name == "mock-edge"
+        assert cap.verify_captcha(
+            verifier, "edge-ok", remote_ip="198.51.100.2", scope="signup",
+        ) is True
+        assert verifier.seen[-1] == ("edge-ok", "198.51.100.2", "signup")
+        assert cap.verify_captcha(verifier, "edge-bad") is False
+        assert cap.verify_captcha(verifier, "dict-ok") is True
+        assert cap.verify_captcha(verifier, "string-true") is False
+        assert "<div class=\"edge-captcha\">" in cap.render_captcha(verifier)
+        assert cap.captcha_status(verifier)["kind"] == "module"
+
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_CAPTCHA_PROVIDER", f"{plugin_name}:VerifierClass",
+        )
+        factory_verifier = cap.captcha_from_env()
+        assert isinstance(factory_verifier, type(verifier))
+        assert factory_verifier is not verifier
+
+        for provider, pattern in (
+            ("no_such_captcha_module:Thing", "cannot import"),
+            (f"{plugin_name}:Missing", "attribute not found"),
+            (f"{plugin_name}:BrokenFactory", "factory failed"),
+            (f"{plugin_name}:MissingVerify", "missing required method"),
+        ):
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", provider)
+            with pytest.raises(cap.CaptchaError, match=pattern):
+                cap.captcha_from_env()
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_CAPTCHA_PROVIDER", f"{plugin_name}:BadRender",
+        )
+        with pytest.raises(cap.CaptchaError, match="render_html must return"):
+            cap.render_captcha(cap.captcha_from_env())
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_CAPTCHA_PROVIDER", f"{plugin_name}:BadStatus",
+        )
+        with pytest.raises(cap.CaptchaError, match="status must return"):
+            cap.captcha_status(cap.captcha_from_env())
+        with pytest.raises(cap.CaptchaError, match="missing required method"):
+            cap.validate_captcha_verifier(object())
+
+
+class TestCaptchaOAuthFlows:
+    def test_captcha_protected_http_flows_and_widgets(
+        self, client, monkeypatch, oauth_env,
+    ):
+        from backend.mcp_oauth_server import (
+            auth_server_status,
+            create_password_reset,
+            create_user,
+            set_user_email,
+            validate_password_reset_token,
+        )
+
+        _enable_flows(monkeypatch)
+        monkeypatch.setenv("JAMBU_OAUTH_TRUST_FORWARDED_FOR", "1")
+        assert auth_server_status()["captcha"] == {
+            "provider": "off", "enabled": False, "scopes": [],
+        }
+        assert "cf-turnstile" not in client.get("/oauth/signup").text
+        with _CaptchaMockServer() as server:
+            _set_http_captcha_env(monkeypatch, server)
+            status = auth_server_status()["captcha"]
+            assert status == {
+                "provider": "turnstile", "enabled": True,
+                "scopes": ["change_email", "resend", "reset", "signup"],
+                "token_field": "cf-turnstile-response",
+                "name": "turnstile", "kind": "http",
+                "site_key_configured": True,
+                "secret_configured": True,
+                "verify_url": server.url,
+                "response_field": "cf-turnstile-response",
+                "timeout": 2.0, "allow_http": True,
+            }
+            assert "secret-key" not in json.dumps(status)
+
+            for path in ("/oauth/signup", "/oauth/forgot", "/oauth/resend"):
+                page = client.get(path)
+                assert page.status_code == 200
+                assert 'class="cf-turnstile"' in page.text
+                assert 'data-sitekey="site-key"' in page.text
+                assert (
+                    "challenges.cloudflare.com/turnstile/v0/api.js"
+                    in page.text
+                )
+
+            signup_data = {
+                "username": "alice", "email": "alice@example.com",
+                "password": "alice-password-1",
+                "password_confirm": "alice-password-1",
+            }
+            headers = {"X-Forwarded-For": "203.0.113.10"}
+            missing = client.post(
+                "/oauth/signup", data=signup_data, headers=headers,
+            )
+            assert missing.status_code == 403
+            assert "CAPTCHA verification required" in missing.text
+            assert server.requests == []
+            bad = client.post(
+                "/oauth/signup",
+                data={**signup_data, "cf-turnstile-response": "bad-token"},
+                headers=headers,
+            )
+            assert bad.status_code == 403
+            assert "CAPTCHA verification failed" in bad.text
+            assert server.requests[-1] == {
+                "secret": "secret-key", "response": "bad-token",
+                "remoteip": "203.0.113.10",
+            }
+            with sqlite3.connect(oauth_env) as conn:
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM oauth_signup_tokens"
+                ).fetchone()[0] == 0
+            ok = client.post(
+                "/oauth/signup",
+                data={**signup_data, "cf-turnstile-response": "good-token"},
+                headers=headers,
+            )
+            assert ok.status_code == 200 and "Check your email" in ok.text
+            with sqlite3.connect(oauth_env) as conn:
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM oauth_signup_tokens"
+                ).fetchone()[0] == 1
+
+            forgot_missing = client.post(
+                "/oauth/forgot", data={"identifier": "nobody"},
+                headers=headers,
+            )
+            assert forgot_missing.status_code == 403
+            forgot_ok = client.post(
+                "/oauth/forgot", data={"identifier": "nobody"},
+                headers={**headers, "X-Captcha-Token": "good-token"},
+            )
+            assert forgot_ok.status_code == 200
+            assert server.requests[-1]["response"] == "good-token"
+
+            resend_missing = client.post(
+                "/oauth/resend", data={"identifier": "nobody"},
+                headers=headers,
+            )
+            assert resend_missing.status_code == 403
+            resend_ok = client.post(
+                "/oauth/resend",
+                data={"identifier": "nobody", "captcha_token": "good-token"},
+                headers=headers,
+            )
+            assert resend_ok.status_code == 200
+            assert server.requests[-1]["response"] == "good-token"
+
+            create_user("carol", "carol-password-1")
+            set_user_email("carol", "carol@example.com")
+            reset = create_password_reset("carol")
+            assert reset is not None
+            reset_page = client.get(
+                "/oauth/reset", params={"token": reset["token"]},
+            )
+            assert reset_page.status_code == 200
+            assert 'class="cf-turnstile"' in reset_page.text
+            reset_data = {
+                "token": reset["token"],
+                "password": "carol-password-2",
+                "password_confirm": "carol-password-2",
+            }
+            reset_missing = client.post(
+                "/oauth/reset", data=reset_data, headers=headers,
+            )
+            assert reset_missing.status_code == 403
+            assert validate_password_reset_token(reset["token"]) is not None
+            reset_ok = client.post(
+                "/oauth/reset", data=reset_data,
+                headers={**headers, "X-Captcha-Token": "good-token"},
+            )
+            assert reset_ok.status_code == 200
+            assert "Password updated" in reset_ok.text
+            assert validate_password_reset_token(reset["token"]) is None
+
+            _, params = _params()
+            login = _password_login(
+                client, params, "carol", "carol-password-2",
+            )
+            assert login.status_code == 200 and "Signed in as" in login.text
+            change_page = client.get("/oauth/change-email")
+            assert change_page.status_code == 200
+            assert 'class="cf-turnstile"' in change_page.text
+            change_missing = client.post(
+                "/oauth/change-email", data={"new_email": "new@example.com"},
+                headers=headers,
+            )
+            assert change_missing.status_code == 403
+            change_ok = client.post(
+                "/oauth/change-email", data={"new_email": "new@example.com"},
+                headers={**headers, "X-Captcha-Token": "good-token"},
+            )
+            assert change_ok.status_code == 200
+            assert "Check your new email" in change_ok.text
+
+    def test_captcha_scope_subset_and_plugin_http_flow(
+        self, client, monkeypatch, oauth_env, tmp_path,
+    ):
+        from backend.mcp_oauth_server import auth_server_status
+
+        _enable_flows(monkeypatch)
+        with _CaptchaMockServer() as server:
+            _set_http_captcha_env(monkeypatch, server)
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_SCOPES", "signup")
+            assert auth_server_status()["captcha"]["scopes"] == ["signup"]
+            assert 'class="cf-turnstile"' in client.get(
+                "/oauth/signup",
+            ).text
+            assert "cf-turnstile" not in client.get("/oauth/forgot").text
+            assert "cf-turnstile" not in client.get("/oauth/resend").text
+            assert client.post(
+                "/oauth/forgot", data={"identifier": "nobody"},
+            ).status_code == 200
+            assert client.post(
+                "/oauth/resend", data={"identifier": "nobody"},
+            ).status_code == 200
+            assert server.requests == []
+            signup_data = {
+                "username": "alice", "email": "alice@example.com",
+                "password": "alice-password-1",
+                "password_confirm": "alice-password-1",
+            }
+            assert client.post(
+                "/oauth/signup", data=signup_data,
+            ).status_code == 403
+            assert server.requests == []
+
+        plugin_name = _write_plugin(tmp_path)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_SITE_KEY", raising=False)
+        monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_SECRET", raising=False)
+        monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_VERIFY_URL", raising=False)
+        monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP", raising=False)
+        monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_SCOPES", raising=False)
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_CAPTCHA_PROVIDER", f"{plugin_name}:verifier",
+        )
+        monkeypatch.setenv("JAMBU_OAUTH_TRUST_FORWARDED_FOR", "1")
+        page = client.get("/oauth/signup")
+        assert page.status_code == 200
+        assert 'class="edge-captcha"' in page.text
+        assert 'class="edge-captcha"' in client.get("/oauth/forgot").text
+        status = auth_server_status()["captcha"]
+        assert status["kind"] == "module"
+        assert status["name"] == "mock-edge"
+        assert status["token_field"] == "edge_challenge"
+        assert status["scopes"] == [
+            "change_email", "resend", "reset", "signup",
+        ]
+        assert status["challenge_configured"] is True
+
+        signup_data = {
+            "username": "bob", "email": "bob@example.com",
+            "password": "bob-password-2",
+            "password_confirm": "bob-password-2",
+        }
+        headers = {"X-Forwarded-For": "203.0.113.20"}
+        assert client.post(
+            "/oauth/signup", data=signup_data, headers=headers,
+        ).status_code == 403
+        assert client.post(
+            "/oauth/signup",
+            data={**signup_data, "edge_challenge": "edge-bad"},
+            headers=headers,
+        ).status_code == 403
+        ok = client.post(
+            "/oauth/signup",
+            data={**signup_data, "edge_challenge": "edge-ok"},
+            headers=headers,
+        )
+        assert ok.status_code == 200 and "Check your email" in ok.text
+        module = __import__(plugin_name)
+        assert ("edge-ok", "203.0.113.20", "signup") in module.verifier.seen
+
+    def test_captcha_misconfig_and_backend_failure_fail_closed(
+        self, client, monkeypatch, oauth_env, caplog,
+    ):
+        import logging
+
+        from backend.mcp_oauth_server import auth_server_status
+
+        _enable_flows(monkeypatch)
+        caplog.set_level(logging.WARNING, logger="jambu.mcp.oauth_server")
+        monkeypatch.setenv("JAMBU_OAUTH_SIGNUP_RATE_LIMIT", "50")
+        signup_data = {
+            "username": "alice", "email": "alice@example.com",
+            "password": "alice-password-1",
+            "password_confirm": "alice-password-1",
+        }
+        with _CaptchaMockServer() as server:
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", "turnstile")
+            status = auth_server_status()["captcha"]
+            assert "SITE_KEY" in status["error"]
+            page = client.get("/oauth/signup")
+            assert "CAPTCHA verification is currently unavailable" in page.text
+            failed = client.post(
+                "/oauth/signup",
+                data={**signup_data, "captcha_token": "good-token"},
+            )
+            assert failed.status_code == 503
+            assert "CAPTCHA verification is unavailable" in failed.text
+            with sqlite3.connect(oauth_env) as conn:
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM oauth_signup_tokens"
+                ).fetchone()[0] == 0
+
+            _set_http_captcha_env(monkeypatch, server)
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_TIMEOUT", "bad")
+            assert "TIMEOUT" in auth_server_status()["captcha"]["error"]
+            assert client.post(
+                "/oauth/signup", data=signup_data,
+            ).status_code == 503
+
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_TIMEOUT", "2")
+            monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP")
+            assert "must use https" in auth_server_status()["captcha"]["error"]
+            assert client.post(
+                "/oauth/signup", data=signup_data,
+            ).status_code == 503
+
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_ALLOW_HTTP", "1")
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_PROVIDER", "mystery")
+            assert "unknown CAPTCHA provider" in (
+                auth_server_status()["captcha"]["error"]
+            )
+            assert client.post(
+                "/oauth/signup", data=signup_data,
+            ).status_code == 503
+
+            _set_http_captcha_env(monkeypatch, server)
+            monkeypatch.setenv("JAMBU_OAUTH_CAPTCHA_SCOPES", "signup,bogus")
+            assert "unknown CAPTCHA scope" in (
+                auth_server_status()["captcha"]["error"]
+            )
+            assert client.post(
+                "/oauth/signup", data=signup_data,
+            ).status_code == 503
+            monkeypatch.delenv("JAMBU_OAUTH_CAPTCHA_SCOPES")
+
+            server.malformed = True
+            malformed = client.post(
+                "/oauth/signup",
+                data={**signup_data, "captcha_token": "good-token"},
+            )
+            assert malformed.status_code == 503
+            assert "secret-key" not in malformed.text
+            server.malformed = False
+            server.status_code = 500
+            backend_error = client.post(
+                "/oauth/signup",
+                data={**signup_data, "captcha_token": "good-token"},
+            )
+            assert backend_error.status_code == 503
+            server.status_code = 200
+            bad_token = client.post(
+                "/oauth/signup",
+                data={**signup_data, "captcha_token": "bad-token"},
+            )
+            assert bad_token.status_code == 403
+            with sqlite3.connect(oauth_env) as conn:
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM oauth_signup_tokens"
+                ).fetchone()[0] == 0
+            ok = client.post(
+                "/oauth/signup",
+                data={**signup_data, "captcha_token": "good-token"},
+            )
+            assert ok.status_code == 200 and "Check your email" in ok.text
+            assert "CAPTCHA" in caplog.text
