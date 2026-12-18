@@ -21,7 +21,7 @@ jobs:
       - name: Install minimal live-test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest cryptography PyJWT boto3
+          pip install pytest cryptography PyJWT boto3 fastapi sqlite-vec psutil httpx
 
       - name: Run env-gated live-service integration tests
         env:
@@ -35,4 +35,4 @@ jobs:
           JAMBU_LIVE_CAPTCHA_SITE_KEY: ${{ secrets.JAMBU_LIVE_CAPTCHA_SITE_KEY }}
           JAMBU_LIVE_CAPTCHA_SECRET: ${{ secrets.JAMBU_LIVE_CAPTCHA_SECRET }}
           JAMBU_LIVE_CAPTCHA_VALID_TOKEN: ${{ secrets.JAMBU_LIVE_CAPTCHA_VALID_TOKEN }}
-        run: python -m pytest tests/test_live_integrations.py -v --tb=short
+        run: python -m pytest --noconftest tests/test_live_integrations.py -v --tb=short

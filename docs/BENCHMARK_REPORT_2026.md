@@ -2647,9 +2647,12 @@ provider HTTP 402 insufficient balance.
     URL/timeout and response policy envs), runs `captcha_from_env`,
     `render_captcha`, and live siteverify rejection of an invalid token (and
     accepts `JAMBU_LIVE_CAPTCHA_VALID_TOKEN` if provided).
-  New `.github/workflows/live-services.yml` runs `tests/test_live_integrations.py`
-  on pull_request/workflow_dispatch with GitHub secrets/vars; empty secrets
-  cause tests to skip. It installs only pytest/cryptography/PyJWT/boto3.
+  New `.github/workflows/live-services.yml` runs
+  `python -m pytest --noconftest tests/test_live_integrations.py` (bypassing
+  the repo test conftest autouse imports when no secrets are configured) on
+  pull_request/workflow_dispatch with GitHub secrets/vars; empty secrets cause
+  tests to skip. It installs pytest/cryptography/PyJWT/boto3/fastapi/
+  sqlite-vec/psutil/httpx for backend-core imports when live secrets exist.
 - **Tests + local evidence.** `tests/test_mcp_oauth_captcha.py` —
   **11 passed** (up from 9): passkey page/widget/JS/conditional suppression and
   finish JSON missing/bad/valid/replay/unique-token plus login-scope disable;
