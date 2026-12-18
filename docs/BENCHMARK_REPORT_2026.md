@@ -2741,8 +2741,24 @@ balance.
   docs/code_health_baseline.json` reports no regressions. Docs updated in
   `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md`, `docs/CHANGELOG.md`, and this
   section.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `4948671`, temporary draft PR
+  [#17](https://github.com/pmaero-byte/jambubrowser/pull/17), closed after
+  recording evidence):
+  - `test` workflow run
+    [50286429883](https://github.com/pmaero-byte/jambubrowser/actions/runs/50286429883)
+    — **all 7 jobs success**: Lint + format, Frontend build + lint, Backend
+    tests on Python 3.10 / 3.11 / 3.12, Backend integration **27 passed** in
+    3.22 s, and Linux netns egress isolation + OAuth/TOTP (live) job: egress
+    **9 passed, 1 skipped** in 2.59 s and OAuth/CAPTCHA/edge suites **79
+    passed** in 42.19 s (the kernel lane now explicitly includes
+    `tests/test_mcp_oauth_edge_auth.py` and the 12-test CAPTCHA suite).
+  - `Jambubrowser Audit` run
+    [50286429859](https://github.com/pmaero-byte/jambubrowser/actions/runs/50286429859)
+    — **success**.
+  - `Live service integrations` run
+    [50286429863](https://github.com/pmaero-byte/jambubrowser/actions/runs/50286429863)
+    — **success with 3 skipped** (Redis/AWS KMS/CAPTCHA secrets unset; skips
+    expected).
 
 **Remaining limits.** Signed edge headers are verified in-process only (no
 vendor-specific CDN worker/signing script or live edge deployment tested).

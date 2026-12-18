@@ -38,7 +38,19 @@ All notable changes to Jambubrowser.
   **90 passed** in 34.68 s. Full backend suite (excluding live e2e / real-LLM /
   search / socks): **3256 passed, 18 skipped, 0 failed** in 120.52 s. Ruff
   clean on changed files; `tools/code_health.py --base
-  docs/code_health_baseline.json` no regressions. Docs updated in
+  docs/code_health_baseline.json` no regressions. Remote GitHub Actions at
+  commit `4948671` (temporary draft PR
+  [#17](https://github.com/pmaero-byte/jambubrowser/pull/17), closed after
+  recording evidence): `test` run
+  [50286429883](https://github.com/pmaero-byte/jambubrowser/actions/runs/50286429883)
+  **all 7 jobs success** (kernel job: egress **9 passed, 1 skipped** in 2.59 s,
+  OAuth/CAPTCHA/edge suites **79 passed** in 42.19 s; backend integration **27
+  passed** in 3.22 s; Python 3.10/3.11/3.12, lint and frontend jobs success);
+  `Jambubrowser Audit` run
+  [50286429859](https://github.com/pmaero-byte/jambubrowser/actions/runs/50286429859)
+  **success**; `Live service integrations` run
+  [50286429863](https://github.com/pmaero-byte/jambubrowser/actions/runs/50286429863)
+  **success with 3 env-gated skips** (live secrets unset). Docs updated in
   `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
   `docs/BENCHMARK_REPORT_2026.md` §40.
 
