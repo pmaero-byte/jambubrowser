@@ -2501,8 +2501,20 @@ provider HTTP 402 insufficient balance.
 - Ruff clean on changed files; `tools/code_health.py --baseline
   docs/code_health_baseline.json` reports no regressions (debug-prints 40,
   long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
-- Remote GitHub Actions CI evidence for this commit is recorded below after
-  the temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `4a972e9`, temporary draft PR
+  [#14](https://github.com/pmaero-byte/jambubrowser/pull/14), closed after
+  recording evidence):
+  - `test` workflow run
+    [50275422682](https://github.com/pmaero-byte/jambubrowser/actions/runs/50275422682)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 3.21 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `155067976271`: egress **9 passed, 1 skipped** in 2.08 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/MDS3/CAPTCHA/key-provider/
+    email-abuse **71 passed** in 41.29 s (including all six new CAPTCHA tests).
+  - `Jambubrowser Audit` run
+    [50275422457](https://github.com/pmaero-byte/jambubrowser/actions/runs/50275422457)
+    — **success**.
 
 **Remaining limits.** Built-in CAPTCHA providers are tested against a local
 loopback HTTP mock, not live Cloudflare/hCaptcha/reCAPTCHA siteverify

@@ -43,8 +43,14 @@ All notable changes to Jambubrowser.
   no secret leakage. All OAuth suites (`tests/test_mcp_oauth_*.py`) **82
   passed** in 18.11 s; full backend suite **3247 passed, 15 skipped, 0 failed**
   in 122.77 s; ruff clean on changed files; code-health baseline gate passes
-  unchanged. Docs updated in `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md`
-  and `docs/BENCHMARK_REPORT_2026.md` §37.
+  unchanged. Remote GitHub Actions on commit `4a972e9`
+  ([test run 50275422682](https://github.com/pmaero-byte/jambubrowser/actions/runs/50275422682))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 3.21 s, kernel job egress 9 passed/1 skipped in 2.08 s + OAuth
+  suites 71 passed in 41.29 s);
+  [Audit run 50275422457](https://github.com/pmaero-byte/jambubrowser/actions/runs/50275422457)
+  passed. Docs updated in `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §37.
 
 ### Added — MDS3 metadataStatement attestationRootCertificates trust integration (18 December 2026)
 
