@@ -68,6 +68,10 @@ from backend.core.key_provider import (
     unwrap_secret,
     wrap_secret,
 )
+from backend.core.redis_rate_limit import (
+    RedisRateLimitBackend,
+    RedisRateLimitError,
+)
 from backend.mcp_oauth import (
     canonical_resource_uri,
     issuer_for_base,
@@ -450,6 +454,7 @@ def reset_oauth_store() -> None:
         _DB_ACTIVE_CACHE.clear()
         _OIDC_CACHE.clear()
         reset_key_provider_cache()
+        reset_rate_limit_state()
     except Exception:  # noqa: BLE001 - reset best-effort
         log.debug("OAuth store reset failed", exc_info=True)
 
@@ -2445,10 +2450,10 @@ def _ip_rate_config(scope: str) -> tuple[int, int]:
     )
 
 
-def _check_ip_rate_limit(
+def _check_ip_rate_limit_sqlite(
     scope: str, ip: str, *, now: Optional[float] = None,
 ) -> tuple[bool, int]:
-    """Record an attempt for (scope, ip); return (allowed, retry_after_s)."""
+    """Record an attempt for (scope, ip) in SQLite; return (allowed, retry)."""
     now_val = time.time() if now is None else float(now)
     max_attempts, window = _ip_rate_config(scope)
     with _connect() as conn:
@@ -2498,6 +2503,94 @@ def _check_ip_rate_limit(
             (scope, ip, count, window_start, blocked_until, now_val),
         )
     return blocked_until is None, retry_after
+
+
+_RATE_LIMIT_STATE_LOCK = threading.Lock()
+_RATE_LIMIT_FALLBACK_COUNT = 0
+_RATE_LIMIT_LAST_ERROR: Optional[str] = None
+
+
+def reset_rate_limit_state() -> None:
+    """Clear Redis fallback counters and last error (tests/store resets)."""
+    global _RATE_LIMIT_FALLBACK_COUNT, _RATE_LIMIT_LAST_ERROR
+    with _RATE_LIMIT_STATE_LOCK:
+        _RATE_LIMIT_FALLBACK_COUNT = 0
+        _RATE_LIMIT_LAST_ERROR = None
+
+
+def _rate_limit_backend_name() -> str:
+    raw = (os.environ.get("JAMBU_OAUTH_RATE_LIMIT_BACKEND") or "").strip()
+    return raw.lower() or "sqlite"
+
+
+def _record_rate_limit_fallback(exc: Exception) -> None:
+    global _RATE_LIMIT_FALLBACK_COUNT, _RATE_LIMIT_LAST_ERROR
+    message = str(exc)[:200]
+    with _RATE_LIMIT_STATE_LOCK:
+        _RATE_LIMIT_FALLBACK_COUNT += 1
+        _RATE_LIMIT_LAST_ERROR = message
+    log.warning(
+        "OAuth IP rate-limit Redis backend unavailable; falling back to "
+        "SQLite: %s", message,
+    )
+
+
+def _rate_limit_status() -> dict[str, Any]:
+    """Return non-secret rate-limit backend configuration/degradation state."""
+    backend_name = _rate_limit_backend_name()
+    with _RATE_LIMIT_STATE_LOCK:
+        count = _RATE_LIMIT_FALLBACK_COUNT
+        last_error = _RATE_LIMIT_LAST_ERROR
+    status: dict[str, Any] = {
+        "backend": backend_name,
+        "sqlite_fallback": True,
+        "fallback_count": count,
+        "last_fallback_error": last_error,
+    }
+    if backend_name in ("sqlite", "local"):
+        status["backend"] = "sqlite"
+        return status
+    if backend_name in ("redis", "redis-compatible"):
+        status["backend"] = "redis"
+        status["url_configured"] = bool(
+            (os.environ.get("JAMBU_OAUTH_REDIS_URL") or "").strip()
+        )
+        try:
+            status.update(RedisRateLimitBackend.from_env().describe())
+        except RedisRateLimitError as exc:
+            status["error"] = str(exc)
+        return status
+    status["error"] = (
+        "JAMBU_OAUTH_RATE_LIMIT_BACKEND must be sqlite or redis"
+    )
+    return status
+
+
+def _check_ip_rate_limit(
+    scope: str, ip: str, *, now: Optional[float] = None,
+) -> tuple[bool, int]:
+    """Record an attempt for (scope, ip) in Redis or SQLite fallback.
+
+    Redis-compatible failures and invalid backend configuration are recorded
+    in status and transparently fall back to SQLite so throttling never fails
+    open when the distributed store is unavailable.
+    """
+    backend_name = _rate_limit_backend_name()
+    if backend_name in ("sqlite", "local"):
+        return _check_ip_rate_limit_sqlite(scope, ip, now=now)
+    if backend_name in ("redis", "redis-compatible"):
+        try:
+            backend = RedisRateLimitBackend.from_env()
+            max_attempts, window = _ip_rate_config(scope)
+            return backend.check(scope, ip, max_attempts, window)
+        except RedisRateLimitError as exc:
+            _record_rate_limit_fallback(exc)
+            return _check_ip_rate_limit_sqlite(scope, ip, now=now)
+    exc = RedisRateLimitError(
+        f"unsupported JAMBU_OAUTH_RATE_LIMIT_BACKEND: {backend_name!r}"
+    )
+    _record_rate_limit_fallback(exc)
+    return _check_ip_rate_limit_sqlite(scope, ip, now=now)
 
 
 def _rate_limited_page(retry_after: int) -> HTMLResponse:
@@ -5618,6 +5711,7 @@ def auth_server_status() -> dict[str, Any]:
         "login_required": login_required(),
         "signup_enabled": signup_enabled(),
         "password_reset_enabled": password_reset_enabled(),
+        "rate_limit_backend": _rate_limit_status(),
         "email_backend": _email_backend(),
         "oidc": oidc_status,
         "auto_approve": (os.environ.get("JAMBU_OAUTH_AUTO_APPROVE") or "").strip(),

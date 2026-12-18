@@ -222,6 +222,12 @@ AGENT_VPN_PROXY=socks5://127.0.0.1:9050
 # Search
 SEARXNG_URL=http://localhost:8888/search
 
+# OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
+JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis
+JAMBU_OAUTH_REDIS_URL=redis://127.0.0.1:6379/0
+JAMBU_OAUTH_REDIS_PREFIX=jambu:oauth:ratelimit:
+JAMBU_OAUTH_REDIS_TIMEOUT=1.0
+
 # Sandbox (/exec): force SubprocessSandbox instead of Docker
 JAMBU_SANDBOX_DISABLE_DOCKER=1
 ```

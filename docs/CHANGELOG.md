@@ -4,6 +4,56 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Redis-compatible distributed OAuth rate limiting with SQLite fallback (18 December 2026)
+
+- **Redis-compatible throttle backend (`backend/core/redis_rate_limit.py`).**
+  New standard-library RESP2 Redis client (no third-party Redis SDK) with
+  `RedisRateLimitBackend(url, prefix, timeout)` and `from_env()`: parses
+  `redis://`/`rediss://` URLs (username/password, database path, TLS via
+  `ssl.create_default_context`), optional AUTH (ACL username/password or
+  password-only) and SELECT, short-lived connections with connect/read
+  timeouts, hashed namespaced keys (`<prefix><scope>:<sha256(ip)[:32]>`), and
+  fixed-window checks via `SET key 1 NX PX <window_ms>` / `INCR` / `PEXPIRE` /
+  `PTTL` returning `(allowed, retry_after)` from remaining Redis TTL. Errors
+  are wrapped as `RedisRateLimitError` with bounded messages; `describe()`
+  returns non-secret metadata (`host`, `port`, `tls`, `db`, `prefix`,
+  `timeout`, `auth_configured`).
+- **OAuth server wiring + fallback (`backend/mcp_oauth_server.py`).** New env
+  vars: `JAMBU_OAUTH_RATE_LIMIT_BACKEND` (`sqlite` default, `redis`),
+  `JAMBU_OAUTH_REDIS_URL` (default `redis://127.0.0.1:6379/0`),
+  `JAMBU_OAUTH_REDIS_PREFIX` (default `jambu:oauth:ratelimit:`),
+  `JAMBU_OAUTH_REDIS_TIMEOUT` (default 1.0 s; 0.05–30 s). In `redis` mode the
+  existing signup/resend/reset/change-email scopes use the shared Redis key
+  counters; any connection/auth/TLS/protocol error or invalid configuration
+  logs a warning, increments `fallback_count`/`last_fallback_error` and
+  transparently falls back to the SQLite `oauth_ip_throttle` path so abuse
+  protection never fails open. `status.rate_limit_backend` reports non-secret
+  configuration/degradation state; `reset_rate_limit_state()` clears counters
+  (also called by `reset_oauth_store()`). Invalid backend names are reported
+  in status and fall back to SQLite.
+- **Tests + local evidence.** `tests/test_mcp_oauth_email_abuse.py` grows from
+  4 to **8 tests** with an in-process fake RESP2 Redis server:
+  - `test_redis_backend_protocol_shared_state_and_url_config`: two backend
+    instances share counters in Redis, hashed keys, blocked/Retry-After PTTL,
+    window expiry via server clock, AUTH username/password and password-only
+    forms, SELECT DB, rediss/TLS + percent-decoded credential metadata with
+    secrets excluded, invalid URL/timeout/prefix/parameter errors, unreachable
+    connection error hiding password.
+  - `test_redis_http_throttling_all_scopes_and_window_reset`: HTTP signup/reset/
+    change-email throttling via fake Redis (GET unthrottled, 400/400/429,
+    Retry-After exact TTL-derived values, per-IP isolation, Redis-only keys and
+    zero SQLite throttle rows, window expiry/reset, status metadata).
+  - `test_redis_failure_falls_back_to_sqlite_and_reports_status`: unreachable
+    authenticated Redis URL falls back to SQLite 429 behavior, stores fallback
+    counters/last error without leaking password, logs warning.
+  - `test_invalid_rate_limit_backend_and_redis_url_fallback`: unknown backend
+    and invalid Redis URL both fall back to SQLite and report status errors.
+  All OAuth suites (`tests/test_mcp_oauth_*.py`) **71 passed** in 16.10 s; full
+  backend suite **3234 passed, 15 skipped, 0 failed** in 107.73 s; ruff clean on
+  changed files; code-health baseline gate passes unchanged. Docs updated in
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §34.
+
 ### Added — AWS KMS vendor key/secret provider (18 December 2026)
 
 - **Optional AWS KMS adapter (`backend/core/key_provider.py`).**

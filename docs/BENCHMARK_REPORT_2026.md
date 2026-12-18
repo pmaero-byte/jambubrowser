@@ -2176,3 +2176,86 @@ credential chain; there is no per-key IAM policy validation, KMS key rotation
 automation, or multi-region replication. The `command`/`module:attr` providers
 remain available for other KMS/HSM vendors. Real-model `browser_task` pass@1
 remains blocked by provider HTTP 402 insufficient balance.
+
+## 34. Redis-compatible distributed OAuth rate limiting with SQLite fallback (18 December 2026)
+
+**What was added (`backend/core/redis_rate_limit.py`, `backend/mcp_oauth_server.py`).**
+
+- **Standard-library Redis-compatible client.** New `RedisRateLimitBackend`
+  implements a short-lived RESP2 connection per check (no Redis SDK
+  dependency): URL parser for `redis://`/`rediss://` with optional username/
+  password (percent-decoded), database path, TLS via
+  `ssl.create_default_context`, query/fragment rejection, host/port/path
+  validation; prefix validation (default `jambu:oauth:ratelimit:`, max 128
+  printable chars); timeout validation (default 1.0 s, 0.05–30 s). `from_env()`
+  reads `JAMBU_OAUTH_REDIS_URL`, `JAMBU_OAUTH_REDIS_PREFIX`,
+  `JAMBU_OAUTH_REDIS_TIMEOUT`. Connections perform `AUTH` (ACL
+  `username password` when non-default username, otherwise `password`) and
+  `SELECT` when db > 0, with connect/read timeout and explicit close; RESP2
+  parser handles simple strings, errors, integers and bulk strings; errors are
+  wrapped with bounded messages that exclude credentials. `describe()` exposes
+  non-secret metadata only (`host`, `port`, `tls`, `db`, `prefix`, `timeout`,
+  `auth_configured`).
+- **Fixed-window algorithm.** Keys are hashed/namespaced
+  (`<prefix><scope>:<sha256(ip)[:32]>`). Each check runs `SET key 1 NX PX
+  <window_ms>`: success means attempt 1; otherwise `INCR` (with `PEXPIRE` if
+  the key was recreated after expiry) gives the count. Attempts above
+  `max_attempts` return `(False, retry_after)` where retry is
+  `max(1, ceil(PTTL/1000))`; allowed attempts return `(True, 0)`. Blocked
+  attempts increment the counter without extending the fixed window, matching
+  SQLite retry timing closely while sharing counters across workers.
+- **OAuth integration + SQLite fallback.** `JAMBU_OAUTH_RATE_LIMIT_BACKEND`
+  (`sqlite` default, `redis`/`redis-compatible` alias, unknown values report
+  error + fallback). Redis mode applies to all existing IP throttle scopes
+  (signup, resend, reset/forgot, reset POST, change-email) using
+  `_ip_rate_config`. Any `RedisRateLimitError` (connection/TLS/auth/protocol/
+  misconfiguration) logs a warning, increments locked
+  `fallback_count`/`last_fallback_error`, and executes the existing SQLite
+  `oauth_ip_throttle` path; `status.rate_limit_backend` reports backend,
+  `sqlite_fallback`, fallback stats, Redis describe metadata or `error`.
+  `reset_rate_limit_state()` clears fallback counters and is invoked by
+  `reset_oauth_store()`.
+
+**Tests + local evidence.**
+
+- `tests/test_mcp_oauth_email_abuse.py` — **8 passed** (up from 4), with an
+  in-process `_FakeRedisServer` RESP2 implementation supporting SET NX PX,
+  INCR, PEXPIRE, PTTL, AUTH, SELECT, controlled clock and shared state:
+  - `test_redis_backend_protocol_shared_state_and_url_config`: two backend
+    objects share counts, hashed keys do not include raw IPs, PTTL-derived
+    retry values, expiry/reset via clock, AUTH username/password + password-
+    only forms, SELECT DB, command recording, rediss/TLS metadata with
+    percent-decoded password excluded, invalid URL/timeout/prefix/parameter
+    errors, unreachable server error excludes password.
+  - `test_redis_http_throttling_all_scopes_and_window_reset`: fake Redis
+    server in HTTP flows for signup (GET unthrottled, 400/400/429, Retry-After
+    300, per-IP isolation, hashed key/counter/expiry, zero SQLite rows), reset
+    forgot 200/429 Retry-After 60, reset window expiry, change-email 400/429
+    Retry-After 45, and full `status.rate_limit_backend` equality.
+  - `test_redis_failure_falls_back_to_sqlite_and_reports_status`: closed port
+    with authenticated URL falls back to SQLite (400 then 429, SQLite row),
+    records fallback counters/last error/describe metadata, logs warning, and
+    never exposes password in status.
+  - `test_invalid_rate_limit_backend_and_redis_url_fallback`: unsupported
+    backend value and malformed Redis URL both fall back to SQLite and report
+    status errors/counters.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **71 passed** in 16.10 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3234 passed, 15 skipped, 0 failed** in 107.73 s.
+- Ruff clean on changed files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (new module has
+  docstrings on public classes/methods; debug-prints 40, long functions 15,
+  long files 4, duplicate definitions 0, silent excepts 0).
+- Remote GitHub Actions CI evidence for this commit is recorded below after
+  the temporary draft PR validation run.
+
+**Remaining limits.** Redis compatibility is implemented against an in-process
+RESP2 fake server and protocol unit tests, not a live Redis/Valkey cluster;
+there is no connection pooling (short-lived connection per check), Redis
+Sentinel/Cluster discovery, TLS client certificates/custom CA configuration,
+or server-side Lua atomicity (SET NX PX + INCR/PEXPIRE; the PEXPIRE recovery
+path only handles key expiry between commands). Fallback is per-check in
+process (SQLite `oauth_ip_throttle`, single-host shared file); there is no
+cross-node SQLite fallback, health-check circuit breaker, CAPTCHA, or
+edge/provider WAF integration. Real-model `browser_task` pass@1 remains
+blocked by provider HTTP 402 insufficient balance.

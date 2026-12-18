@@ -547,7 +547,24 @@ optional upstream OIDC federation):
   `JAMBU_OAUTH_TRUST_FORWARDED_FOR=1` trusts the first `X-Forwarded-For` value
   only when deployed behind a trusted reverse proxy. Windows expire and reset
   counts; blocked requests include retry seconds; failed signup/reset/change
-  validations still count to deter abuse.
+  validations still count to deter abuse. The default backend is SQLite;
+  `JAMBU_OAUTH_RATE_LIMIT_BACKEND=redis` switches to a Redis-compatible
+  distributed backend (`backend/core/redis_rate_limit.py`) using a
+  standard-library RESP2 client (no Redis SDK dependency) with short-lived
+  connections per check, `redis://` or `rediss://` TLS URLs with optional
+  username/password/database path, `JAMBU_OAUTH_REDIS_URL`,
+  `JAMBU_OAUTH_REDIS_PREFIX` (default `jambu:oauth:ratelimit:`) and
+  `JAMBU_OAUTH_REDIS_TIMEOUT` (default 1.0 s, range 0.05–30 s). Keys hash the
+  client IP (`<prefix><scope>:<sha256[:32]>`) and fixed windows are shared
+  across workers through `SET key 1 NX PX <window_ms>`, `INCR`, `PEXPIRE` and
+  `PTTL` (blocked `Retry-After` derives from the remaining Redis TTL; blocked
+  attempts keep the same window expiry). Any Redis connection/auth/TLS/protocol
+  failure or invalid configuration logs a warning, increments fallback stats
+  and transparently falls back to SQLite `oauth_ip_throttle` so throttling
+  never fails open; `status.rate_limit_backend` reports
+  `backend`, `sqlite_fallback`, `fallback_count`, `last_fallback_error`, and
+  for Redis `host`, `port`, `tls`, `db`, `prefix`, `timeout`,
+  `auth_configured`, `url_configured` (never credentials) or `error`.
 - **Pluggable key/secret providers (`backend/core/key_provider.py`):** signing
   keys and at-rest secrets (TOTP secrets, WebAuthn credential material) use a
   configurable provider (`JAMBU_OAUTH_KEY_PROVIDER` = `local` default,
@@ -610,8 +627,11 @@ optional upstream OIDC federation):
   an injected fake KMS client rather than live AWS credentials. Email templates,
   resend and change-email flows plus
   per-IP signup/reset/change-email throttling are built in; still no CAPTCHA or
-  distributed/edge rate limiter (SQLite per-IP only; forwarded headers trusted
-  only when explicitly enabled), and master-key rotation is an explicit CLI
+  edge/provider-specific WAF integration (SQLite default or optional
+  Redis-compatible fixed-window backend with SQLite fallback; forwarded headers
+  trusted only when explicitly enabled; Redis backend verified against an
+  in-process RESP2 fake server, not a live Redis cluster), and master-key
+  rotation is an explicit CLI
   step rather than automatic background re-encryption. Passkeys support
   username-first, discoverable/username-less and conditional-UI login;
   attestation trust (`none`/`if-present`/`required`) is enforced for packed
@@ -706,6 +726,10 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_EMAIL_TEMPLATES_DIR` | Directory of `<kind>_subject.txt`/`<kind>_body.txt` template overrides (overrides JSON) |
 | `JAMBU_OAUTH_EMAIL_CHANGE_TTL` | Email-change confirmation token lifetime seconds (default 3600) |
 | `JAMBU_OAUTH_SIGNUP_RATE_LIMIT` / `JAMBU_OAUTH_SIGNUP_RATE_WINDOW` | Per-IP signup + resend request budget (default 10 per 300 s) |
+| `JAMBU_OAUTH_RATE_LIMIT_BACKEND` | IP throttle backend: `sqlite` (default) or `redis` (Redis-compatible distributed fixed-window with SQLite fallback) |
+| `JAMBU_OAUTH_REDIS_URL` | Redis URL for rate limits: `redis://[user:password@]host:port/[db]` or `rediss://…` (default `redis://127.0.0.1:6379/0`) |
+| `JAMBU_OAUTH_REDIS_PREFIX` | Redis key prefix for throttle keys (default `jambu:oauth:ratelimit:`, max 128 printable chars) |
+| `JAMBU_OAUTH_REDIS_TIMEOUT` | Redis connect/read timeout seconds (default 1.0, allowed 0.05–30) |
 | `JAMBU_OAUTH_RESET_RATE_LIMIT` / `JAMBU_OAUTH_RESET_RATE_WINDOW` | Per-IP forgot/reset request budget (default 10 per 300 s) |
 | `JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` / `JAMBU_OAUTH_EMAIL_CHANGE_RATE_WINDOW` | Per-IP change-email budget (default 5 per 300 s) |
 | `JAMBU_OAUTH_TRUST_FORWARDED_FOR` | `1` to trust first `X-Forwarded-For` as client IP (only behind a trusted proxy) |
@@ -915,10 +939,17 @@ the tool names.
   provider configuration errors, and master-key rotation/re-encryption tooling
   (previous-key decrypt, dry-run vs actual rewrite of TOTP/passkey/signing-key
   envelopes, CLI dry-run, old-key rejection, post-rotation passkey/token
-  functionality, missing-key/non-local errors). `tests/test_mcp_oauth_email_abuse.py` (4 tests) covers per-IP
+  functionality, missing-key/non-local errors). `tests/test_mcp_oauth_email_abuse.py` (8 tests) covers per-IP
   signup/reset/change-email limits + 429/Retry-After + window reset + per-IP
-  isolation + untrusted X-Forwarded-For ignoring, custom email templates via
-  JSON/directory/fallback, resend verification rotation/single-use/generic
-  silence, change-email auth validation/duplicate/unchanged/rate limit/token
-  hashing/single-use confirmation/expiry/delivery cleanup/federated/disabled
-  rejection.
+  isolation + untrusted X-Forwarded-For ignoring, Redis backend protocol and
+  URL configuration (shared state across two backend instances, hashed keys,
+  fixed-window expiry/PTTL Retry-After, AUTH username/password forms, SELECT
+  DB, rediss/TLS metadata, credential-free descriptions, invalid URL/timeout/
+  prefix errors, unreachable connection hiding password), HTTP throttling for
+  all scopes over a fake RESP2 Redis server with window expiry and zero SQLite
+  usage, Redis failure fallback to SQLite with warning/status counters and
+  secret-free errors, and invalid backend/Redis URL fallback behavior, custom
+  email templates via JSON/directory/fallback, resend verification
+  rotation/single-use/generic silence, change-email auth
+  validation/duplicate/unchanged/rate limit/token hashing/single-use
+  confirmation/expiry/delivery cleanup/federated/disabled rejection.
