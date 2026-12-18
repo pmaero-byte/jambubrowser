@@ -2412,8 +2412,21 @@ insufficient balance.
 - Ruff clean on changed files; `tools/code_health.py --baseline
   docs/code_health_baseline.json` reports no regressions (debug-prints 40,
   long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
-- Remote GitHub Actions CI evidence for this commit is recorded below after
-  the temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `402fd35`, temporary draft PR
+  [#13](https://github.com/pmaero-byte/jambubrowser/pull/13), closed after
+  recording evidence):
+  - `test` workflow run
+    [50272958045](https://github.com/pmaero-byte/jambubrowser/actions/runs/50272958045)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 2.87 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `155059685689`: egress **9 passed, 1 skipped** in 1.71 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/MDS3/key-provider/
+    email-abuse **65 passed** in 29.11 s (including the new MDS metadata-root
+    attestation trust test).
+  - `Jambubrowser Audit` run
+    [50272958247](https://github.com/pmaero-byte/jambubrowser/actions/runs/50272958247)
+    — **success**.
 
 **Remaining limits.** MDS metadata roots are merged only per registration from
 the cached/in-memory verified statement and are not persisted into a global

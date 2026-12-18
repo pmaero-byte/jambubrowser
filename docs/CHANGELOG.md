@@ -39,8 +39,14 @@ All notable changes to Jambubrowser.
   empty metadata roots fail closed, credential counts/status checks). All OAuth
   suites (`tests/test_mcp_oauth_*.py`) **76 passed** in 15.69 s; full backend
   suite **3240 passed, 15 skipped, 0 failed** in 122.85 s; ruff clean on changed
-  files; code-health baseline gate passes unchanged. Docs updated in
-  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  files; code-health baseline gate passes unchanged. Remote GitHub Actions on
+  commit `402fd35`
+  ([test run 50272958045](https://github.com/pmaero-byte/jambubrowser/actions/runs/50272958045))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 2.87 s, kernel job egress 9 passed/1 skipped in 1.71 s + OAuth
+  suites 65 passed in 29.11 s);
+  [Audit run 50272958247](https://github.com/pmaero-byte/jambubrowser/actions/runs/50272958247)
+  passed. Docs updated in `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
   `docs/BENCHMARK_REPORT_2026.md` §36.
 
 ### Added — FIDO MDS3 metadata lookup, caching and allowed-authenticator policy (18 December 2026)
