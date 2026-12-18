@@ -2665,8 +2665,28 @@ provider HTTP 402 insufficient balance.
   (excluding live e2e / real-LLM / search / socks): **3252 passed, 18 skipped,
   0 failed** in 120.09 s. Ruff clean on changed files; `tools/code_health.py
   --baseline docs/code_health_baseline.json` reports no regressions.
-- Remote GitHub Actions CI evidence for this commit is recorded below after
-  the temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `e2fd24a`, temporary draft PR
+  [#16](https://github.com/pmaero-byte/jambubrowser/pull/16), closed after
+  recording evidence):
+  - `test` workflow run
+    [50283924647](https://github.com/pmaero-byte/jambubrowser/actions/runs/50283924647)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 3.30 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `155096892902`: egress **9 passed, 1 skipped** in 1.96 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/MDS3/CAPTCHA/key-provider/
+    email-abuse **76 passed** in 42.01 s (including the new passkey/OIDC/
+    consent tests).
+  - `Jambubrowser Audit` run
+    [50283924716](https://github.com/pmaero-byte/jambubrowser/actions/runs/50283924716)
+    — **success**.
+  - `Live service integrations` run
+    [50283924667](https://github.com/pmaero-byte/jambubrowser/actions/runs/50283924667)
+    — **success** with **3 skipped** (Redis/AWS KMS/CAPTCHA secrets unset;
+    skips are expected). The initial run on `3b04e7b` failed because the live
+    job's conftest autouse imported backend modules requiring sqlite-vec; fix
+    commit `e2fd24a` runs with `--noconftest` and installs backend-core deps
+    for when secrets are supplied.
 
 **Remaining limits.** Live Redis/AWS KMS/CAPTCHA tests are env-gated and skip
 in normal CI without repository secrets; live AWS KMS creates a real key

@@ -1125,7 +1125,8 @@ the tool names.
   key create/sign + symmetric encrypt/decrypt/context mismatch (best-effort
   7-day key deletion), and live CAPTCHA siteverify invalid-token rejection
   (plus valid token when provided). `.github/workflows/live-services.yml` runs
-  this lane on PR/dispatch with secrets/vars and skips tests when unset.
+  this lane on PR/dispatch with `--noconftest` (and backend-core deps) plus
+  secrets/vars and skips tests when unset.
   `tests/test_mcp_oauth_email_abuse.py` (8 tests) covers per-IP
   signup/reset/change-email limits + 429/Retry-After + window reset + per-IP
   isolation + untrusted X-Forwarded-For ignoring, Redis backend protocol and

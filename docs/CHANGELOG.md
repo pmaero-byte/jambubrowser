@@ -43,7 +43,17 @@ All notable changes to Jambubrowser.
   (`tests/test_mcp_oauth_*.py`) **87 passed** in 26.40 s; live integration tests
   skip cleanly when env vars unset (3 skipped); full backend suite **3252
   passed, 18 skipped, 0 failed** in 120.09 s; ruff clean on changed files;
-  code-health baseline gate passes unchanged. Docs updated in
+  code-health baseline gate passes unchanged. Remote GitHub Actions on commit
+  `e2fd24a`
+  ([test run 50283924647](https://github.com/pmaero-byte/jambubrowser/actions/runs/50283924647))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 3.30 s, kernel job egress 9 passed/1 skipped in 1.96 s + OAuth
+  suites 76 passed in 42.01 s);
+  [Audit run 50283924716](https://github.com/pmaero-byte/jambubrowser/actions/runs/50283924716)
+  passed; [Live service integrations run 50283924667](https://github.com/pmaero-byte/jambubrowser/actions/runs/50283924667)
+  passed with 3 env-gated skips (the initial 3b04e7b run failed because the
+  live job's conftest autouse imported uninstalled sqlite-vec; fixed in
+  `e2fd24a` with `--noconftest` and backend-core deps). Docs updated in
   `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
   `docs/BENCHMARK_REPORT_2026.md` §39.
 
