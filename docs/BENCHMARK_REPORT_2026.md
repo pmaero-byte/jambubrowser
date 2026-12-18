@@ -2084,3 +2084,83 @@ Trust roots, CRLs and OCSP responses are synthetic test PKIs in local/CI tests,
 not independently audited production trust material. Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance.
+
+## 33. AWS KMS vendor-specific key/secret provider (18 December 2026)
+
+**What was added (`backend/core/key_provider.py`, `pyproject.toml`).**
+
+- **`AwsKmsKeyProvider` (`JAMBU_OAUTH_KEY_PROVIDER=aws-kms`).** Vendor-specific
+  provider behind the existing `KeyProvider` abstraction using optional
+  `boto3` (lazy import; `kms = ["boto3>=1.26.0"]` optional dependency extra).
+  `AwsKmsKeyProvider(client=...)` supports injected clients;
+  otherwise `_create_aws_kms_client` builds `boto3.client("kms")` with
+  `region_name`/`endpoint_url` from
+  `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION`/`..._ENDPOINT_URL` and a
+  botocore `Config(connect_timeout=timeout, read_timeout=timeout,
+  retries={"max_attempts": 1})` using `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT`.
+- **Signing operations.** `create_rsa_signing_key` calls
+  KMS `CreateKey(KeySpec="RSA_2048", KeyUsage="SIGN_VERIFY",
+  Description="Jambubrowser OAuth RS256 signing key")`, validates
+  `KeyMetadata` and `KeySpec` (`RSA_2048`/`RSA_3072`/`RSA_4096`), then calls
+  `GetPublicKey(KeyId=key_ref)`, parses DER SPKI with cryptography, verifies it
+  is an RSA public key, derives `kid = "jambu-" + sha256(spki).hexdigest()[:16]`
+  and builds public JWK via `pyjwt.algorithms.RSAAlgorithm.to_jwk` adding
+  `kid`/`alg=RS256`/`use=sig`. The KMS key ARN is stored as `oauth_signing_keys`
+  `key_ref` with provider `aws-kms` (no private key in SQLite).
+  `sign_rs256` calls KMS `Sign(KeyId=key_ref, Message=signing_input,
+  MessageType="RAW", SigningAlgorithm="RSASSA_PKCS1_V1_5_SHA_256")` and requires
+  non-empty `Signature`.
+- **Secret encryption.** `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID` names the
+  symmetric CMK used by `encrypt_secret`/`decrypt_secret`; operations pass
+  `EncryptionContext={"jambu-context": context}`, encode `CiphertextBlob` as
+  unpadded base64url inside `kp1:aws-kms:` envelopes, and reject plaintext >
+  4096 bytes, malformed base64url, missing blobs/plaintext, and non-UTF-8
+  decrypted bytes. Without a configured symmetric key ID, signing works,
+  `encrypts_secrets` is false (`secret_encryption=false`) and encryption ops
+  raise guidance mentioning `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID`.
+- **Error handling and introspection.** `_kms` validates dict responses,
+  requires callable client operations, and wraps SDK failures with
+  `AWS KMS <op> failed: <Code>: <bounded message>` (no payloads/secrets).
+  `status` reports `name`, `kind="aws-kms"`, `secret_encryption`, optional
+  `region`, `endpoint_configured`, `encryption_key_configured` and `timeout`.
+  `_provider_config_key` now includes the three AWS KMS env vars so provider
+  cache invalidation tracks them; loader error/unknown-provider messages list
+  `aws-kms`.
+
+**Tests + local evidence.**
+
+- `tests/test_mcp_oauth_key_provider.py` — **8 passed** (up from 6):
+  - `test_aws_kms_provider_create_sign_encrypt_and_errors`: status metadata,
+    CreateKey/GetPublicKey/Sign/Encrypt request fields, RSA JWK and RS256
+    signature verification, randomized encryption + context mismatch failure,
+    >4096-byte plaintext rejection, invalid ciphertext, signing-only mode
+    guidance, wrapped `AccessDeniedException`, input validation, malformed
+    responses (missing key id, non-dict response, unsupported KeySpec, missing
+    PublicKey, invalid DER, non-RSA EC key, empty Signature, missing
+    CiphertextBlob/Plaintext, non-UTF-8, missing operation), optional boto3
+    client construction kwargs/timeouts, client init error and missing boto3
+    error.
+  - `test_aws_kms_provider_end_to_end`: env-selected `aws-kms` provider with
+    injected fake KMS client and factory capture; TOTP and passkey at-rest
+    envelopes; client-credentials token issuance/validation through KMS
+    `Sign`; active signing key ARN/provider stored in SQLite; status metadata;
+    `rotate_signing_key` with JWKS grace and old/new token validation; CLI
+    `status` in subprocess without boto3.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **67 passed** in 13.74 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3229 passed, 15 skipped, 0 failed** in 111.08 s.
+- Ruff clean on changed files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (debug-prints 40,
+  long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
+- Remote GitHub Actions CI evidence for this commit is recorded below after
+  the temporary draft PR validation run.
+
+**Remaining limits.** AWS KMS is verified with an injected in-memory fake KMS
+client and mocked optional `boto3` module, not against live AWS KMS
+credentials (no real AWS account/network integration test). Only AWS KMS is
+vendor-supported; no GCP/Azure KMS or PKCS#11/HSM adapter. Symmetric secret
+encryption requires one configured CMK key ID and uses boto3's standard
+credential chain; there is no per-key IAM policy validation, KMS key rotation
+automation, or multi-region replication. The `command`/`module:attr` providers
+remain available for other KMS/HSM vendors. Real-model `browser_task` pass@1
+remains blocked by provider HTTP 402 insufficient balance.

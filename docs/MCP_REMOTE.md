@@ -551,7 +551,7 @@ optional upstream OIDC federation):
 - **Pluggable key/secret providers (`backend/core/key_provider.py`):** signing
   keys and at-rest secrets (TOTP secrets, WebAuthn credential material) use a
   configurable provider (`JAMBU_OAUTH_KEY_PROVIDER` = `local` default,
-  `command`, or `module:attr`). `local` generates RS256 keys and stores PEM in
+  `command`, `aws-kms`, or `module:attr`). `local` generates RS256 keys and stores PEM in
   SQLite; when `JAMBU_OAUTH_MASTER_KEY` (32-byte base64/hex) or
   `JAMBU_OAUTH_MASTER_KEY_FILE` is set it encrypts signing keys, TOTP secrets
   and passkey public-key material with AES-256-GCM (random nonce, context as
@@ -564,7 +564,27 @@ optional upstream OIDC federation):
   opaque `key_ref` (never a private key PEM) and provider tag
   (`JAMBU_OAUTH_KEY_PROVIDER_NAME`, default `command`) in
   `oauth_signing_keys.provider`; JWT RS256 signatures are produced through the
-  KMS/HSM command. `module:attr` imports a `KeyProvider` factory/class and
+  KMS/HSM command. `aws-kms` is a vendor-specific AWS KMS provider using the
+  optional `boto3` dependency (`pip install boto3`, also exposed as the `kms`
+  optional extra in `pyproject.toml`): clients are created lazily via
+  `boto3.client("kms")` using standard AWS credential resolution with optional
+  `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION` and
+  `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_ENDPOINT_URL` (VPC endpoint/LocalStack) and
+  connect/read timeout `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT`. Key creation calls
+  KMS `CreateKey(KeySpec=RSA_2048, KeyUsage=SIGN_VERIFY)` +
+  `GetPublicKey` and stores the KMS key ARN as the opaque `key_ref` (provider
+  tag `aws-kms`, default name `aws-kms`); signing calls KMS
+  `Sign(MessageType=RAW, SigningAlgorithm=RSASSA_PKCS1_V1_5_SHA_256)`. When
+  `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID` names a symmetric CMK, TOTP/
+  WebAuthn secrets are encrypted/decrypted with KMS `Encrypt`/`Decrypt` using
+  `EncryptionContext={"jambu-context": context}` and stored as base64url
+  `CiphertextBlob` envelopes `kp1:aws-kms:…`; without that key ID signing
+  works but `secret_encryption=false` and encryption operations fail closed
+  with `AWS_KMS_KEY_ID` guidance. KMS API errors are wrapped with their error
+  code and bounded message (no credentials or payloads); malformed/empty KMS
+  responses fail closed. `AwsKmsKeyProvider(client=...)` accepts an injected
+  client for tests/custom transports. `module:attr` imports a `KeyProvider`
+  factory/class and
   validates required methods. Secret envelopes are tagged `kp1:<provider>:…`
   and decryption fails closed if the active provider differs from the writer;
   switching provider requires `rotate-key` so a new active key is minted
@@ -584,9 +604,11 @@ optional upstream OIDC federation):
   email-token verification, password reset, TOTP MFA with hashed recovery codes,
   per-account lockout and WebAuthn/passkeys; upstream OIDC federation covers
   enterprise SSO/MFA. Secret protection is pluggable (`local` AES-GCM with a
-  master key, or `command`/`module` KMS/HSM adapters), though the default local
-  mode is unencrypted unless a master key is configured and no vendor-specific
-  KMS SDK is bundled. Email templates, resend and change-email flows plus
+  master key, `command`/`module` KMS/HSM adapters, or the vendor-specific
+  `aws-kms` provider using optional `boto3`): the default local mode is
+  unencrypted unless a master key is configured, and `aws-kms` is verified with
+  an injected fake KMS client rather than live AWS credentials. Email templates,
+  resend and change-email flows plus
   per-IP signup/reset/change-email throttling are built in; still no CAPTCHA or
   distributed/edge rate limiter (SQLite per-IP only; forwarded headers trusted
   only when explicitly enabled), and master-key rotation is an explicit CLI
@@ -671,10 +693,13 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_REVOCATION_POLICY` | `off` (default), `if-present`, or `required` CRL/OCSP revocation policy for verified attestation chains (`required` needs attestation policy `required`) |
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_CRLS_FILE` | PEM bundle of `X509 CRL` blocks or one DER CRL used for attestation revocation checks |
 | `JAMBU_OAUTH_WEBAUTHN_ATTESTATION_OCSP_FILE` | PEM bundle of `OCSP RESPONSE` blocks or one DER OCSP response used for attestation revocation checks (at least one of CRLs/OCSP file is required when revocation policy is not `off`) |
-| `JAMBU_OAUTH_KEY_PROVIDER` | `local` (default), `command`, or `module:attr` key/secret provider |
+| `JAMBU_OAUTH_KEY_PROVIDER` | `local` (default), `command`, `aws-kms`, or `module:attr` key/secret provider |
 | `JAMBU_OAUTH_KEY_PROVIDER_COMMAND` | Command argv for `command` provider (JSON stdin/stdout KMS/HSM adapter) |
-| `JAMBU_OAUTH_KEY_PROVIDER_NAME` | Stable provider tag stored with keys/envelopes (default `command`) |
-| `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT` | Command provider per-operation timeout seconds (default 15) |
+| `JAMBU_OAUTH_KEY_PROVIDER_NAME` | Stable provider tag stored with keys/envelopes (default `command`; `aws-kms` for AWS KMS) |
+| `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT` | Command/AWS KMS provider per-operation timeout seconds (default 15) |
+| `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION` | Optional AWS region for `aws-kms` boto3 client (default boto3/AWS environment resolution) |
+| `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_ENDPOINT_URL` | Optional custom AWS KMS endpoint URL (VPC endpoint/LocalStack) |
+| `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID` | Symmetric AWS KMS CMK ID/ARN for secret encryption/decryption; unset keeps signing-only mode (`secret_encryption=false`) |
 | `JAMBU_OAUTH_MASTER_KEY` / `JAMBU_OAUTH_MASTER_KEY_FILE` | 32-byte base64/base64url or 64-char hex master key (or file) enabling local AES-256-GCM encryption |
 | `JAMBU_OAUTH_MASTER_KEY_PREVIOUS` / `JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE` | Optional previous master key for staged rotation decryption (`reencrypt-secrets`) |
 | `JAMBU_OAUTH_EMAIL_TEMPLATES` | JSON template overrides `{kind: {subject, body}}` for `verify`/`reset`/`change_email` |
@@ -872,18 +897,25 @@ the tool names.
   counts, delegated OCSP registration success/metadata, revoked response
   rejection without storage, missing coverage, malformed bundle and missing
   revocation source fail-closed behavior.
-  `tests/test_mcp_oauth_key_provider.py` (6 tests) covers local
+  `tests/test_mcp_oauth_key_provider.py` (8 tests) covers local
   AES-256-GCM encrypt/decrypt + context/wrong-key/validation failures, local
   RSA key create/sign/verify, master-key at-rest encryption of signing keys/
   TOTP/passkey material + passkey login/token issuance/CLI status, legacy
   plaintext compatibility after enabling a master key, fake `command` KMS
   plugin end-to-end (KMS-held private key, opaque key_ref stored, RS256 token
   issuance/validation, rotation + JWKS grace, encrypted TOTP/passkey),
-  `module:attr` plugin loading and invalid provider configuration errors, and
-  master-key rotation/re-encryption tooling (previous-key decrypt, dry-run vs
-  actual rewrite of TOTP/passkey/signing-key envelopes, CLI dry-run, old-key
-  rejection, post-rotation passkey/token functionality, missing-key/non-local
-  errors). `tests/test_mcp_oauth_email_abuse.py` (4 tests) covers per-IP
+  `aws-kms` provider unit coverage (KMS CreateKey/GetPublicKey/Sign request
+  parameters, RSA JWK derivation and signature verification, Encrypt/Decrypt
+  context binding and envelope encoding, missing encryption-key mode, wrapped
+  KMS error code, malformed responses, missing operation, optional `boto3`
+  client factory config and missing-dependency/client-init errors), `aws-kms`
+  end-to-end through the OAuth server (TOTP/passkey at-rest encryption,
+  client-credentials token issuance/validation, provider metadata, `rotate-key`
+  rotation + JWKS grace, CLI status), `module:attr` plugin loading and invalid
+  provider configuration errors, and master-key rotation/re-encryption tooling
+  (previous-key decrypt, dry-run vs actual rewrite of TOTP/passkey/signing-key
+  envelopes, CLI dry-run, old-key rejection, post-rotation passkey/token
+  functionality, missing-key/non-local errors). `tests/test_mcp_oauth_email_abuse.py` (4 tests) covers per-IP
   signup/reset/change-email limits + 429/Retry-After + window reset + per-IP
   isolation + untrusted X-Forwarded-For ignoring, custom email templates via
   JSON/directory/fallback, resend verification rotation/single-use/generic

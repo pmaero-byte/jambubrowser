@@ -10,6 +10,12 @@ at-rest secrets (TOTP secrets, WebAuthn credential material). Built-ins:
   master key secrets remain legacy plaintext for backwards compatibility.
 * ``command`` — runs ``JAMBU_OAUTH_KEY_PROVIDER_COMMAND`` per operation over
   stdin/stdout JSON (see protocol below), suitable for wrapping a KMS/HSM CLI.
+* ``aws-kms`` — optional AWS KMS provider backed by ``boto3`` (lazy import;
+  construct with an injected client for tests/custom transports). Creates
+  ``RSA_2048`` ``SIGN_VERIFY`` keys, signs with
+  ``RSASSA_PKCS1_V1_5_SHA_256``, and encrypts/decrypts secrets with a
+  configured symmetric CMK and encryption context
+  ``{"jambu-context": context}``.
 * ``module:attr`` — imports a Python class/factory from ``JAMBU_OAUTH_KEY_PROVIDER``
   returning an object implementing the ``KeyProvider`` methods.
 
@@ -392,6 +398,245 @@ class CommandKeyProvider(KeyProvider):
         }
 
 
+class AwsKmsKeyProvider(KeyProvider):
+    """AWS KMS provider using optional boto3 or an injected client.
+
+    Signing keys are RSA asymmetric KMS keys; secret encryption uses the
+    symmetric CMK configured with ``JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID``
+    and binds each operation to ``EncryptionContext={"jambu-context": context}``.
+    """
+
+    kind = "aws-kms"
+
+    def __init__(
+        self, *, client: Any = None, name: Optional[str] = None,
+        region: Optional[str] = None, endpoint_url: Optional[str] = None,
+        encryption_key_id: Optional[str] = None,
+    ):
+        self._injected_client = client
+        self._client_obj: Any = None
+        self._client_lock = threading.Lock()
+        self.name = (
+            (name or os.environ.get("JAMBU_OAUTH_KEY_PROVIDER_NAME") or "aws-kms")
+            .strip()
+        ) or "aws-kms"
+        self.region = self._config_value(
+            region, "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION",
+        )
+        self.endpoint_url = self._config_value(
+            endpoint_url, "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_ENDPOINT_URL",
+        )
+        self.encryption_key_id = self._config_value(
+            encryption_key_id, "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID",
+        )
+        raw_timeout = (
+            os.environ.get("JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT") or "15"
+        ).strip()
+        try:
+            self.timeout = max(1.0, float(raw_timeout))
+        except ValueError:
+            self.timeout = 15.0
+
+    @staticmethod
+    def _config_value(override: Optional[str], env_name: str) -> str:
+        raw = override if override is not None else os.environ.get(env_name)
+        return str(raw or "").strip()
+
+    @property
+    def encrypts_secrets(self) -> bool:
+        return bool(self.encryption_key_id)
+
+    def _get_client(self) -> Any:
+        if self._injected_client is not None:
+            return self._injected_client
+        with self._client_lock:
+            if self._client_obj is None:
+                self._client_obj = _create_aws_kms_client(
+                    region_name=self.region or None,
+                    endpoint_url=self.endpoint_url or None,
+                    timeout=self.timeout,
+                )
+            return self._client_obj
+
+    def _kms(self, operation: str, **kwargs: Any) -> dict[str, Any]:
+        client = self._get_client()
+        method = getattr(client, operation, None)
+        if not callable(method):
+            raise KeyProviderError(
+                f"AWS KMS client missing operation: {operation}"
+            )
+        try:
+            response = method(**kwargs)
+        except KeyProviderError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - AWS SDK call failure
+            code = ""
+            raw = getattr(exc, "response", None)
+            if isinstance(raw, dict):
+                error = raw.get("Error")
+                if isinstance(error, dict):
+                    code = str(error.get("Code") or "")
+            prefix = f"{code}: " if code else ""
+            raise KeyProviderError(
+                f"AWS KMS {operation} failed: {prefix}{str(exc)[:200]}"
+            ) from exc
+        if not isinstance(response, dict):
+            raise KeyProviderError(
+                f"AWS KMS {operation} returned invalid response"
+            )
+        return response
+
+    def create_rsa_signing_key(self) -> tuple[str, str, dict[str, Any]]:
+        """Create an RSA signing key in AWS KMS and return kid/key_ref/JWK."""
+        response = self._kms(
+            "create_key", KeySpec="RSA_2048", KeyUsage="SIGN_VERIFY",
+            Description="Jambubrowser OAuth RS256 signing key",
+        )
+        meta = response.get("KeyMetadata")
+        if not isinstance(meta, dict):
+            raise KeyProviderError("AWS KMS create_key missing KeyMetadata")
+        key_ref = meta.get("Arn") or meta.get("KeyId")
+        if not isinstance(key_ref, str) or not key_ref.strip():
+            raise KeyProviderError("AWS KMS create_key missing key id")
+        spec = meta.get("KeySpec")
+        if spec is not None and str(spec) not in (
+            "RSA_2048", "RSA_3072", "RSA_4096",
+        ):
+            raise KeyProviderError(
+                f"AWS KMS returned unsupported key spec: {spec}"
+            )
+        public_response = self._kms("get_public_key", KeyId=key_ref)
+        public_der = public_response.get("PublicKey")
+        if not isinstance(public_der, (bytes, bytearray)) or not public_der:
+            raise KeyProviderError("AWS KMS get_public_key missing PublicKey")
+        try:
+            public_key = serialization.load_der_public_key(bytes(public_der))
+        except Exception as exc:  # noqa: BLE001 - malformed DER
+            raise KeyProviderError(
+                "AWS KMS returned invalid public key"
+            ) from exc
+        if not isinstance(public_key, rsa.RSAPublicKey):
+            raise KeyProviderError("AWS KMS public key is not an RSA key")
+        spki = public_key.public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        kid = "jambu-" + hashlib.sha256(spki).hexdigest()[:16]
+        jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(public_key))
+        jwk.update({"kid": kid, "alg": "RS256", "use": "sig"})
+        return kid, key_ref.strip(), jwk
+
+    def sign_rs256(
+        self, *, key_ref: str, kid: str, signing_input: bytes,
+    ) -> bytes:
+        """Sign *signing_input* with AWS KMS RSASSA_PKCS1_V1_5_SHA_256."""
+        if not isinstance(key_ref, str) or not key_ref.strip():
+            raise KeyProviderError("AWS KMS signing key reference is empty")
+        if not isinstance(signing_input, (bytes, bytearray)):
+            raise KeyProviderError("signing input must be bytes")
+        response = self._kms(
+            "sign", KeyId=key_ref, Message=bytes(signing_input),
+            MessageType="RAW",
+            SigningAlgorithm="RSASSA_PKCS1_V1_5_SHA_256",
+        )
+        signature = response.get("Signature")
+        if not isinstance(signature, (bytes, bytearray)) or not signature:
+            raise KeyProviderError("AWS KMS returned empty signature")
+        return bytes(signature)
+
+    def _require_encryption_key_id(self) -> str:
+        if not self.encryption_key_id:
+            raise KeyProviderError(
+                "AWS KMS secret encryption requires "
+                "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID"
+            )
+        return self.encryption_key_id
+
+    def encrypt_secret(self, plaintext: str, *, context: str) -> str:
+        """Encrypt *plaintext* with the configured symmetric KMS CMK."""
+        if not isinstance(plaintext, str):
+            raise KeyProviderError("plaintext must be a string")
+        raw = plaintext.encode("utf-8")
+        if len(raw) > 4096:
+            raise KeyProviderError("AWS KMS plaintext exceeds 4096 bytes")
+        response = self._kms(
+            "encrypt", KeyId=self._require_encryption_key_id(),
+            Plaintext=raw,
+            EncryptionContext={"jambu-context": str(context)},
+        )
+        blob = response.get("CiphertextBlob")
+        if not isinstance(blob, (bytes, bytearray)) or not blob:
+            raise KeyProviderError("AWS KMS encrypt missing CiphertextBlob")
+        return _b64url_encode(bytes(blob))
+
+    def decrypt_secret(self, ciphertext: str, *, context: str) -> str:
+        """Decrypt a base64url KMS CiphertextBlob bound to *context*."""
+        try:
+            blob = _b64url_decode(ciphertext)
+        except KeyProviderError as exc:
+            raise KeyProviderError("invalid AWS KMS ciphertext") from exc
+        if not blob:
+            raise KeyProviderError("invalid AWS KMS ciphertext")
+        response = self._kms(
+            "decrypt", KeyId=self._require_encryption_key_id(),
+            CiphertextBlob=blob,
+            EncryptionContext={"jambu-context": str(context)},
+        )
+        plaintext = response.get("Plaintext")
+        if not isinstance(plaintext, (bytes, bytearray)):
+            raise KeyProviderError("AWS KMS decrypt missing Plaintext")
+        try:
+            return bytes(plaintext).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise KeyProviderError(
+                "AWS KMS plaintext is not UTF-8"
+            ) from exc
+
+    def status(self) -> dict[str, Any]:
+        """Return non-secret AWS KMS provider status."""
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "secret_encryption": self.encrypts_secrets,
+            "region": self.region or None,
+            "endpoint_configured": bool(self.endpoint_url),
+            "encryption_key_configured": bool(self.encryption_key_id),
+            "timeout": self.timeout,
+        }
+
+
+def _create_aws_kms_client(
+    *, region_name: Optional[str] = None, endpoint_url: Optional[str] = None,
+    timeout: float = 15.0,
+) -> Any:
+    """Create a boto3 KMS client; boto3 remains an optional dependency."""
+    try:
+        import boto3
+        from botocore.config import Config
+    except ImportError as exc:
+        raise KeyProviderError(
+            "AWS KMS provider requires optional 'boto3' package "
+            "(pip install boto3)"
+        ) from exc
+    kwargs: dict[str, Any] = {
+        "config": Config(
+            connect_timeout=float(timeout),
+            read_timeout=float(timeout),
+            retries={"max_attempts": 1},
+        ),
+    }
+    if region_name:
+        kwargs["region_name"] = region_name
+    if endpoint_url:
+        kwargs["endpoint_url"] = endpoint_url
+    try:
+        return boto3.client("kms", **kwargs)
+    except Exception as exc:  # noqa: BLE001 - client configuration failure
+        raise KeyProviderError(
+            f"cannot create AWS KMS client: {exc}"
+        ) from exc
+
+
 _PROVIDER_LOCK = threading.Lock()
 _PROVIDER_CACHE: dict[str, KeyProvider] = {}
 
@@ -404,6 +649,9 @@ def _provider_config_key() -> str:
             "JAMBU_OAUTH_KEY_PROVIDER_COMMAND",
             "JAMBU_OAUTH_KEY_PROVIDER_NAME",
             "JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT",
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION",
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_ENDPOINT_URL",
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID",
         )
     )
 
@@ -429,7 +677,8 @@ def _provider_from_module(spec: str) -> KeyProvider:
     module_name, sep, attr = spec.partition(":")
     if not sep or not module_name or not attr:
         raise KeyProviderError(
-            "key provider must be 'local', 'command', or 'module:attr'"
+            "key provider must be 'local', 'command', 'aws-kms', "
+            "or 'module:attr'"
         )
     try:
         module = importlib.import_module(module_name)
@@ -458,10 +707,13 @@ def _create_provider() -> KeyProvider:
                 "JAMBU_OAUTH_KEY_PROVIDER_COMMAND"
             )
         return CommandKeyProvider(shlex.split(command_raw))
+    if lowered in ("aws-kms", "aws_kms"):
+        return AwsKmsKeyProvider()
     if ":" in raw:
         return _provider_from_module(raw)
     raise KeyProviderError(
-        f"unknown key provider {raw!r}; use 'local', 'command', or 'module:attr'"
+        f"unknown key provider {raw!r}; use 'local', 'command', 'aws-kms', "
+        "or 'module:attr'"
     )
 
 

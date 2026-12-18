@@ -4,6 +4,47 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — AWS KMS vendor key/secret provider (18 December 2026)
+
+- **Optional AWS KMS adapter (`backend/core/key_provider.py`).**
+  New `JAMBU_OAUTH_KEY_PROVIDER=aws-kms` provider backed by optional `boto3`
+  (`pyproject.toml` adds `kms = ["boto3>=1.26.0"]` extra; no runtime dependency
+  added). `AwsKmsKeyProvider` lazily builds `boto3.client("kms")` with standard
+  AWS credential resolution, optional region/endpoint URL, and connect/read
+  timeout from `JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT`; an injected `client=` is
+  supported for custom transports/tests. `create_rsa_signing_key` calls KMS
+  `CreateKey(KeySpec=RSA_2048, KeyUsage=SIGN_VERIFY)` then `GetPublicKey`,
+  validates the DER SPKI is RSA, derives a stable `jambu-` kid from its
+  SHA-256, and returns the KMS key ARN as opaque `key_ref` plus public JWK
+  (no private key stored in SQLite). `sign_rs256` calls KMS `Sign` with
+  `MessageType=RAW`, `SigningAlgorithm=RSASSA_PKCS1_V1_5_SHA_256`. When
+  `JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID` is set, secrets encrypt/decrypt via
+  KMS symmetric CMK `Encrypt`/`Decrypt` with
+  `EncryptionContext={"jambu-context": context}`, storing base64url
+  `CiphertextBlob` envelopes `kp1:aws-kms:…`; without it signing works with
+  `secret_encryption=false` and encryption ops fail with `AWS_KMS_KEY_ID`
+  guidance. Malformed/empty KMS responses, missing operations, and SDK errors
+  (wrapped with AWS error code and bounded message) fail closed.
+  `status` reports `kind=aws-kms`, `name`, `secret_encryption`, optional
+  `region`, `endpoint_configured`, `encryption_key_configured` and `timeout`.
+  Provider cache/config key includes the new AWS KMS env vars; unknown-provider
+  error text and docs list `aws-kms`.
+- **Tests + local evidence.** `tests/test_mcp_oauth_key_provider.py` grows
+  from 6 to **8 tests**: `test_aws_kms_provider_create_sign_encrypt_and_errors`
+  covers KMS request parameters (CreateKey/GetPublicKey/Sign/Encrypt/Decrypt),
+  JWK derivation/signature verification, encryption-context binding, missing
+  encryption-key mode, wrapped KMS error codes, invalid/malformed responses,
+  missing operations, optional `boto3` client factory config and
+  missing-dependency/client-init errors; `test_aws_kms_provider_end_to_end`
+  covers env-selected `aws-kms` provider construction with injected fake KMS
+  client, TOTP/passkey at-rest encryption envelopes, client-credentials token
+  issuance/validation through KMS signing, provider metadata, `rotate-key`
+  rotation + JWKS grace, and CLI `status`. All OAuth suites
+  (`tests/test_mcp_oauth_*.py`) **67 passed** in 13.74 s; full backend suite
+  **3229 passed, 15 skipped, 0 failed** in 111.08 s; ruff clean on changed
+  files; code-health baseline gate passes unchanged. Docs updated in
+  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §33.
+
 ### Added — OCSP response validation for attestation revocation (2026-12-17)
 
 - **Signed OCSP response bundle parsing (`backend/mcp_webauthn.py`).**

@@ -12,8 +12,9 @@ import sys
 import time
 
 import pytest
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 RESOURCE = "http://testserver/mcp"
 ISSUER = "http://testserver/oauth"
@@ -51,6 +52,9 @@ def oauth_env(monkeypatch, tmp_path):
         "JAMBU_OAUTH_WEBAUTHN_ORIGIN", "JAMBU_OAUTH_WEBAUTHN_RP_NAME",
         "JAMBU_OAUTH_KEY_PROVIDER", "JAMBU_OAUTH_KEY_PROVIDER_COMMAND",
         "JAMBU_OAUTH_KEY_PROVIDER_NAME", "JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT",
+        "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION",
+        "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_ENDPOINT_URL",
+        "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID",
         "JAMBU_OAUTH_MASTER_KEY", "JAMBU_OAUTH_MASTER_KEY_FILE",
         "JAMBU_OAUTH_MASTER_KEY_PREVIOUS",
         "JAMBU_OAUTH_MASTER_KEY_PREVIOUS_FILE",
@@ -315,6 +319,128 @@ elif op == "decrypt":
 else:
     raise SystemExit("unknown op: " + str(op))
 """
+
+
+class FakeAwsKmsClientError(RuntimeError):
+    def __init__(self, code="AccessDeniedException", message="Access denied"):
+        super().__init__(message)
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+class FakeAwsKmsClient:
+    """In-memory stand-in for boto3 KMS client operations used by provider."""
+
+    def __init__(
+        self,
+        symmetric_key_id="arn:aws:kms:us-test-1:123456789012:key/symmetric",
+    ):
+        self.symmetric_key_id = symmetric_key_id
+        self.keys = {}
+        self.calls = []
+        self.fail_operation = None
+        self.public_key_override = None
+        self.create_key_response_override = None
+        self.sign_response_override = None
+        self.encrypt_response_override = None
+        self.decrypt_response_override = None
+        self._secret = hashlib.sha256(b"fake-aws-kms-secret").digest()
+
+    def _maybe_fail(self, operation):
+        if self.fail_operation == operation:
+            raise FakeAwsKmsClientError()
+
+    def create_key(self, **kwargs):
+        self._maybe_fail("create_key")
+        self.calls.append(("create_key", kwargs))
+        if self.create_key_response_override is not None:
+            return self.create_key_response_override
+        private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        key_id = (
+            "arn:aws:kms:us-test-1:123456789012:key/"
+            f"{len(self.keys) + 1:08d}"
+        )
+        self.keys[key_id] = private
+        return {"KeyMetadata": {
+            "Arn": key_id, "KeyId": key_id.rsplit("/", 1)[-1],
+            "KeySpec": kwargs.get("KeySpec"),
+            "KeyUsage": kwargs.get("KeyUsage"),
+        }}
+
+    def get_public_key(self, **kwargs):
+        self._maybe_fail("get_public_key")
+        self.calls.append(("get_public_key", kwargs))
+        if self.public_key_override is not None:
+            return self.public_key_override
+        key = self.keys[kwargs["KeyId"]]
+        der = key.public_key().public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        return {"PublicKey": der, "KeySpec": "RSA_2048"}
+
+    def sign(self, **kwargs):
+        self._maybe_fail("sign")
+        self.calls.append(("sign", kwargs))
+        if self.sign_response_override is not None:
+            return self.sign_response_override
+        if (
+            kwargs.get("MessageType") != "RAW"
+            or kwargs.get("SigningAlgorithm")
+            != "RSASSA_PKCS1_V1_5_SHA_256"
+        ):
+            raise ValueError("unexpected sign parameters")
+        key = self.keys[kwargs["KeyId"]]
+        signature = key.sign(
+            kwargs["Message"], padding.PKCS1v15(), hashes.SHA256(),
+        )
+        return {"Signature": signature, "KeyId": kwargs["KeyId"]}
+
+    def encrypt(self, **kwargs):
+        self._maybe_fail("encrypt")
+        self.calls.append(("encrypt", kwargs))
+        if self.encrypt_response_override is not None:
+            return self.encrypt_response_override
+        if kwargs.get("KeyId") != self.symmetric_key_id:
+            raise FakeAwsKmsClientError("NotFoundException", "wrong key")
+        nonce = os.urandom(12)
+        context = json.dumps(
+            kwargs.get("EncryptionContext") or {}, sort_keys=True,
+        ).encode("utf-8")
+        ciphertext = AESGCM(self._secret).encrypt(
+            nonce, kwargs["Plaintext"], context,
+        )
+        return {
+            "CiphertextBlob": b"fake-kms:" + nonce + ciphertext,
+            "KeyId": kwargs["KeyId"],
+        }
+
+    def decrypt(self, **kwargs):
+        self._maybe_fail("decrypt")
+        self.calls.append(("decrypt", kwargs))
+        if self.decrypt_response_override is not None:
+            return self.decrypt_response_override
+        if kwargs.get("KeyId") != self.symmetric_key_id:
+            raise FakeAwsKmsClientError("NotFoundException", "wrong key")
+        blob = kwargs.get("CiphertextBlob") or b""
+        prefix = b"fake-kms:"
+        if not blob.startswith(prefix):
+            raise FakeAwsKmsClientError("InvalidCiphertextException")
+        raw = blob[len(prefix):]
+        if len(raw) < 12 + 16:
+            raise FakeAwsKmsClientError("InvalidCiphertextException")
+        nonce, ciphertext = raw[:12], raw[12:]
+        context = json.dumps(
+            kwargs.get("EncryptionContext") or {}, sort_keys=True,
+        ).encode("utf-8")
+        try:
+            plaintext = AESGCM(self._secret).decrypt(
+                nonce, ciphertext, context,
+            )
+        except Exception as exc:  # noqa: BLE001 - tampered/context mismatch
+            raise FakeAwsKmsClientError(
+                "InvalidCiphertextException", "decrypt failed",
+            ) from exc
+        return {"Plaintext": plaintext, "KeyId": kwargs["KeyId"]}
 
 
 class TestLocalKeyProvider:
@@ -772,6 +898,341 @@ class TestExternalKeyProviders:
         assert validate_jwt_access_token(
             token2, expected_issuer=ISSUER,
         )["client_id"] == "confidential-agent"
+
+    def test_aws_kms_provider_create_sign_encrypt_and_errors(
+        self, monkeypatch,
+    ):
+        import types
+
+        from backend.core import key_provider as kp
+
+        fake = FakeAwsKmsClient()
+        provider = kp.AwsKmsKeyProvider(
+            client=fake, region="us-test-1",
+            endpoint_url="https://kms.test",
+            encryption_key_id=fake.symmetric_key_id,
+        )
+        assert provider.name == "aws-kms" and provider.kind == "aws-kms"
+        assert provider.encrypts_secrets is True
+        assert provider.status() == {
+            "name": "aws-kms", "kind": "aws-kms",
+            "secret_encryption": True, "region": "us-test-1",
+            "endpoint_configured": True,
+            "encryption_key_configured": True, "timeout": 15.0,
+        }
+        kid, key_ref, jwk = provider.create_rsa_signing_key()
+        assert kid.startswith("jambu-") and jwk["kid"] == kid
+        assert jwk["kty"] == "RSA" and jwk["alg"] == "RS256"
+        assert jwk["use"] == "sig"
+        assert key_ref.startswith("arn:aws:kms:") and key_ref in fake.keys
+        assert "PRIVATE" not in key_ref
+        signing_input = b"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9"
+        signature = provider.sign_rs256(
+            key_ref=key_ref, kid=kid, signing_input=signing_input,
+        )
+        pyjwt_rsa_public(jwk).verify(
+            signature, signing_input, padding.PKCS1v15(), hashes.SHA256(),
+        )
+        create_call = next(
+            kwargs for op, kwargs in fake.calls if op == "create_key"
+        )
+        assert create_call["KeySpec"] == "RSA_2048"
+        assert create_call["KeyUsage"] == "SIGN_VERIFY"
+        sign_call = next(
+            kwargs for op, kwargs in fake.calls if op == "sign"
+        )
+        assert sign_call["MessageType"] == "RAW"
+        assert sign_call["SigningAlgorithm"] == "RSASSA_PKCS1_V1_5_SHA_256"
+
+        token1 = provider.encrypt_secret("totp-secret", context="totp:alice")
+        token2 = provider.encrypt_secret("totp-secret", context="totp:alice")
+        assert token1 != token2
+        assert provider.decrypt_secret(token1, context="totp:alice") == (
+            "totp-secret"
+        )
+        encrypt_call = next(
+            kwargs for op, kwargs in fake.calls if op == "encrypt"
+        )
+        assert encrypt_call["KeyId"] == fake.symmetric_key_id
+        assert encrypt_call["EncryptionContext"] == {
+            "jambu-context": "totp:alice",
+        }
+        with pytest.raises(kp.KeyProviderError, match="decrypt failed"):
+            provider.decrypt_secret(token1, context="totp:bob")
+        with pytest.raises(kp.KeyProviderError, match="invalid AWS KMS ciphertext"):
+            provider.decrypt_secret("é", context="x")
+        with pytest.raises(kp.KeyProviderError, match="exceeds 4096"):
+            provider.encrypt_secret("x" * 4097, context="x")
+
+        no_enc = kp.AwsKmsKeyProvider(client=fake)
+        assert no_enc.encrypts_secrets is False
+        assert no_enc.status()["encryption_key_configured"] is False
+        with pytest.raises(kp.KeyProviderError, match="AWS_KMS_KEY_ID"):
+            no_enc.encrypt_secret("x", context="x")
+        with pytest.raises(kp.KeyProviderError, match="AWS_KMS_KEY_ID"):
+            no_enc.decrypt_secret(token1, context="totp:alice")
+
+        fake.fail_operation = "sign"
+        with pytest.raises(
+            kp.KeyProviderError,
+            match="AWS KMS sign failed: AccessDeniedException",
+        ):
+            provider.sign_rs256(
+                key_ref=key_ref, kid=kid, signing_input=b"payload",
+            )
+        fake.fail_operation = None
+        with pytest.raises(kp.KeyProviderError, match="reference is empty"):
+            provider.sign_rs256(key_ref="", kid=kid, signing_input=b"x")
+        with pytest.raises(kp.KeyProviderError, match="must be bytes"):
+            provider.sign_rs256(
+                key_ref=key_ref, kid=kid, signing_input="not-bytes",  # type: ignore[arg-type]
+            )
+        with pytest.raises(kp.KeyProviderError, match="plaintext must be"):
+            provider.encrypt_secret(b"bytes", context="x")  # type: ignore[arg-type]
+
+        # Malformed/invalid KMS responses are rejected cleanly.
+        bad = FakeAwsKmsClient()
+        bad.create_key_response_override = {"KeyMetadata": {}}
+        with pytest.raises(kp.KeyProviderError, match="missing key id"):
+            kp.AwsKmsKeyProvider(client=bad).create_rsa_signing_key()
+        bad = FakeAwsKmsClient()
+        bad.create_key_response_override = ["not", "dict"]
+        with pytest.raises(kp.KeyProviderError, match="invalid response"):
+            kp.AwsKmsKeyProvider(client=bad).create_rsa_signing_key()
+        bad = FakeAwsKmsClient()
+        bad.create_key_response_override = {"KeyMetadata": {
+            "Arn": "arn:aws:kms:test:1:key/x", "KeySpec": "ECC_NIST_P256",
+        }}
+        with pytest.raises(kp.KeyProviderError, match="unsupported key spec"):
+            kp.AwsKmsKeyProvider(client=bad).create_rsa_signing_key()
+        bad = FakeAwsKmsClient()
+        bad.public_key_override = {}
+        with pytest.raises(kp.KeyProviderError, match="missing PublicKey"):
+            kp.AwsKmsKeyProvider(client=bad).create_rsa_signing_key()
+        bad = FakeAwsKmsClient()
+        bad.public_key_override = {"PublicKey": b"bad-der"}
+        with pytest.raises(kp.KeyProviderError, match="invalid public key"):
+            kp.AwsKmsKeyProvider(client=bad).create_rsa_signing_key()
+        ec_spki = ec.generate_private_key(ec.SECP256R1()).public_key(
+        ).public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        bad = FakeAwsKmsClient()
+        bad.public_key_override = {"PublicKey": ec_spki}
+        with pytest.raises(kp.KeyProviderError, match="not an RSA key"):
+            kp.AwsKmsKeyProvider(client=bad).create_rsa_signing_key()
+        bad = FakeAwsKmsClient()
+        bad.sign_response_override = {"Signature": b""}
+        with pytest.raises(kp.KeyProviderError, match="empty signature"):
+            kp.AwsKmsKeyProvider(client=bad).sign_rs256(
+                key_ref="arn:key", kid="kid", signing_input=b"x",
+            )
+        bad = FakeAwsKmsClient()
+        bad.encrypt_response_override = {}
+        with pytest.raises(kp.KeyProviderError, match="missing CiphertextBlob"):
+            kp.AwsKmsKeyProvider(
+                client=bad, encryption_key_id=fake.symmetric_key_id,
+            ).encrypt_secret("x", context="x")
+        bad = FakeAwsKmsClient()
+        bad.decrypt_response_override = {}
+        with pytest.raises(kp.KeyProviderError, match="missing Plaintext"):
+            kp.AwsKmsKeyProvider(
+                client=bad, encryption_key_id=fake.symmetric_key_id,
+            ).decrypt_secret(token1, context="totp:alice")
+        bad = FakeAwsKmsClient()
+        bad.decrypt_response_override = {"Plaintext": b"\xff"}
+        with pytest.raises(kp.KeyProviderError, match="not UTF-8"):
+            kp.AwsKmsKeyProvider(
+                client=bad, encryption_key_id=fake.symmetric_key_id,
+            ).decrypt_secret(token1, context="totp:alice")
+        with pytest.raises(kp.KeyProviderError, match="missing operation"):
+            kp.AwsKmsKeyProvider(client=object()).sign_rs256(
+                key_ref="arn:key", kid="kid", signing_input=b"x",
+            )
+
+        # Optional boto3 client factory configuration, missing dependency and
+        # client construction errors.
+        seen = {}
+        fake_boto3 = types.ModuleType("boto3")
+
+        def fake_client(service, **kwargs):
+            seen["service"] = service
+            seen["kwargs"] = kwargs
+            return fake
+
+        fake_boto3.client = fake_client
+        botocore_mod = types.ModuleType("botocore")
+        config_mod = types.ModuleType("botocore.config")
+
+        class FakeConfig:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        config_mod.Config = FakeConfig
+        botocore_mod.config = config_mod
+        botocore_mod.config = config_mod
+        monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+        monkeypatch.setitem(sys.modules, "botocore", botocore_mod)
+        monkeypatch.setitem(sys.modules, "botocore.config", config_mod)
+        created = kp._create_aws_kms_client(
+            region_name="us-east-1", endpoint_url="https://kms.example",
+            timeout=5.0,
+        )
+        assert created is fake and seen["service"] == "kms"
+        assert seen["kwargs"]["region_name"] == "us-east-1"
+        assert seen["kwargs"]["endpoint_url"] == "https://kms.example"
+        assert seen["kwargs"]["config"].kwargs == {
+            "connect_timeout": 5.0, "read_timeout": 5.0,
+            "retries": {"max_attempts": 1},
+        }
+
+        def boom_client(service, **kwargs):
+            raise RuntimeError("client boom")
+
+        fake_boto3.client = boom_client
+        with pytest.raises(
+            kp.KeyProviderError, match="cannot create AWS KMS client",
+        ):
+            kp._create_aws_kms_client()
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "boto3", None)
+            mp.setitem(sys.modules, "botocore", None)
+            mp.setitem(sys.modules, "botocore.config", None)
+            with pytest.raises(kp.KeyProviderError, match="boto3"):
+                kp._create_aws_kms_client()
+
+    def test_aws_kms_provider_end_to_end(
+        self, client, oauth_env, monkeypatch,
+    ):
+        from backend.core import key_provider as kp
+        from backend.mcp_oauth import validate_jwt_access_token
+        from backend.mcp_oauth_server import (
+            _totp_code,
+            auth_server_status,
+            confirm_totp,
+            create_user,
+            enroll_totp,
+            rotate_signing_key,
+        )
+
+        fake = FakeAwsKmsClient(
+            symmetric_key_id="arn:aws:kms:us-test-1:123456789012:key/sym",
+        )
+        factory_calls = []
+
+        def fake_factory(**kwargs):
+            factory_calls.append(kwargs)
+            return fake
+
+        monkeypatch.setattr(kp, "_create_aws_kms_client", fake_factory)
+        monkeypatch.setenv("JAMBU_OAUTH_KEY_PROVIDER", "aws-kms")
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION", "us-test-1",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_ENDPOINT_URL",
+            "https://kms.example.test",
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID", fake.symmetric_key_id,
+        )
+        monkeypatch.setenv("JAMBU_OAUTH_KEY_PROVIDER_TIMEOUT", "7")
+        kp.reset_key_provider_cache()
+
+        create_user("alice", "alice-password-1")
+        enroll = enroll_totp("alice")
+        confirm_totp(
+            "alice", _totp_code(enroll["secret"], at=time.time()),
+            at=time.time(),
+        )
+        with sqlite3.connect(oauth_env) as conn:
+            stored_totp = conn.execute(
+                "SELECT totp_secret FROM oauth_users WHERE username = 'alice'"
+            ).fetchone()[0]
+        assert stored_totp.startswith("kp1:aws-kms:")
+        assert enroll["secret"] not in stored_totp
+        stored_pk, _ = _register_and_login_passkey(oauth_env, create=False)
+        assert stored_pk.startswith("kp1:aws-kms:")
+        assert any(op == "encrypt" for op, _kw in fake.calls)
+
+        token_res = client.post("/oauth/token", data={
+            "grant_type": "client_credentials",
+            "client_id": "confidential-agent",
+            "client_secret": "top-secret",
+            "scope": "mcp:read mcp:tools",
+            "resource": RESOURCE,
+        })
+        assert token_res.status_code == 200, token_res.text
+        token1 = token_res.json()["access_token"]
+        assert validate_jwt_access_token(
+            token1, expected_issuer=ISSUER,
+        )["client_id"] == "confidential-agent"
+        with sqlite3.connect(oauth_env) as conn:
+            row = conn.execute(
+                "SELECT kid, provider, private_pem FROM oauth_signing_keys "
+                "WHERE active = 1"
+            ).fetchone()
+        old_kid, provider_name, key_ref = row
+        assert provider_name == "aws-kms"
+        assert key_ref.startswith("arn:aws:kms:us-test-1:")
+        assert key_ref in fake.keys
+        assert "BEGIN PRIVATE KEY" not in key_ref
+        assert any(op == "sign" and kw["KeyId"] == key_ref for op, kw in fake.calls)
+
+        status = auth_server_status()["key_provider"]
+        assert status["name"] == "aws-kms" and status["kind"] == "aws-kms"
+        assert status["secret_encryption"] is True
+        assert status["region"] == "us-test-1"
+        assert status["endpoint_configured"] is True
+        assert status["encryption_key_configured"] is True
+        assert status["timeout"] == 7.0
+        assert factory_calls == [{
+            "region_name": "us-test-1",
+            "endpoint_url": "https://kms.example.test",
+            "timeout": 7.0,
+        }]
+
+        rotated = rotate_signing_key(grace_seconds=3600)
+        assert rotated["provider"] == "aws-kms"
+        assert rotated["new_kid"].startswith("jambu-")
+        assert rotated["new_kid"] != old_kid
+        jwks = client.get("/oauth/jwks.json").json()["keys"]
+        assert {key["kid"] for key in jwks} >= {
+            old_kid, rotated["new_kid"],
+        }
+        token2_res = client.post("/oauth/token", data={
+            "grant_type": "client_credentials",
+            "client_id": "confidential-agent",
+            "client_secret": "top-secret",
+            "scope": "mcp:read",
+            "resource": RESOURCE,
+        })
+        assert token2_res.status_code == 200, token2_res.text
+        token2 = token2_res.json()["access_token"]
+        assert validate_jwt_access_token(
+            token1, expected_issuer=ISSUER,
+        )["client_id"] == "confidential-agent"
+        assert validate_jwt_access_token(
+            token2, expected_issuer=ISSUER,
+        )["client_id"] == "confidential-agent"
+
+        # CLI status reports AWS KMS metadata without requiring boto3/network.
+        env = {
+            **os.environ, "JAMBU_OAUTH_DB": str(oauth_env),
+            "JAMBU_OAUTH_KEY_PROVIDER": "aws-kms",
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_REGION": "us-test-1",
+            "JAMBU_OAUTH_KEY_PROVIDER_AWS_KMS_KEY_ID": fake.symmetric_key_id,
+        }
+        cli = subprocess.run(
+            [sys.executable, "-m", "backend.mcp_oauth_server", "status"],
+            capture_output=True, text=True, timeout=30, env=env,
+        )
+        assert cli.returncode == 0, cli.stderr
+        parsed = json.loads(cli.stdout)
+        assert parsed["key_provider"]["kind"] == "aws-kms"
+        assert parsed["key_provider"]["secret_encryption"] is True
+        assert parsed["key_provider"]["region"] == "us-test-1"
 
     def test_module_plugin_loader_and_invalid_configuration(
         self, monkeypatch, tmp_path,

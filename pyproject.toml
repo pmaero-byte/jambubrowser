@@ -68,6 +68,7 @@ dev = [
     "ruff>=0.1.0",
     "mypy>=1.7.0",
 ]
+kms = ["boto3>=1.26.0"]
 # Local LLM inference on Apple Silicon. Lives in its own venv (mlx-venv)
 # because it requires Python 3.11+. Not part of the base install.
 mlx = ["mlx-lm", "mlx-vlm"]
