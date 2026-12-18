@@ -2698,3 +2698,57 @@ revoke/JWKS endpoints, or passkey conditional UI while login CAPTCHA is active
 and off by default; no cloud WAF/CDN rule integration. Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance.
+
+## 40. Passkey login begin CAPTCHA/rate limiting and signed edge/CDN headers (18 December 2026)
+
+**What was added (`backend/mcp_oauth_server.py`, `backend/core/edge_auth.py`, `tests/test_mcp_oauth_captcha.py`, `tests/test_mcp_oauth_edge_auth.py`).**
+
+- **Passkey login begin CAPTCHA.** The remaining passkey CAPTCHA gap is closed by
+  enforcing `login`-scope CAPTCHA on `POST /oauth/webauthn/login/begin` before a
+  WebAuthn challenge is issued. The passkey page JavaScript sends the collected
+  token in the begin JSON payload; failures return JSON `captcha_required` (403),
+  `captcha_failed` (403) or `captcha_unavailable` (503). Finish no longer asks
+  for a second CAPTCHA because only a CAPTCHA-verified begin can issue a
+  challenge.
+- **Per-IP passkey rate limiting.** Begin and finish share the new
+  `passkey_login` fixed-window scope (`JAMBU_OAUTH_PASSKEY_RATE_LIMIT` default
+  30 per `JAMBU_OAUTH_PASSKEY_RATE_WINDOW` 300 s), returning JSON 429
+  `rate_limited` with `Retry-After` through SQLite or the optional Redis rate
+  limit backend.
+- **Optional signed edge/CDN headers (`backend/core/edge_auth.py`).** Setting
+  `JAMBU_OAUTH_EDGE_HMAC_SECRET` (or `_FILE`) enables HMAC-SHA256 verification
+  of edge-provided client IP, timestamp and CAPTCHA-verified headers. The
+  canonical signature covers timestamp, client IP, uppercase method, path and
+  CAPTCHA header value; header names, max skew (default 300 s, range 1–3600)
+  and secret file are configurable. Invalid/missing/expired/mismatched headers
+  are rejected with fallback to existing forwarding/peer behavior. Valid signed
+  context supplies the authoritative client IP for IP throttling and CAPTCHA
+  `remoteip`; `JAMBU_OAUTH_EDGE_CAPTCHA_BYPASS=1` allows a validly signed
+  CAPTCHA-verified header (`1`/`true`/`yes`/`on`) to skip origin CAPTCHA
+  verification. `status.edge_headers` exposes non-secret configuration or
+  `error`.
+- **Tests + local evidence.** `tests/test_mcp_oauth_captcha.py` — **12 passed**
+  (passkey page widget/JS/conditional suppression + begin JSON
+  missing/bad/valid/replay and per-IP begin/finish 429 rate limiting).
+  New `tests/test_mcp_oauth_edge_auth.py` — **2 passed** (HMAC validation,
+  skew boundaries, custom headers, env/file errors + full OAuth flow showing
+  signed IP overrides spoofed `X-Forwarded-For` for throttle buckets/CAPTCHA
+  `remoteip`, bypass vs non-bypass enforcement, invalid/expired signature fail
+  closed, status secret-free). All OAuth suites (`tests/test_mcp_oauth_*.py`):
+  **90 passed** in 34.68 s. Full backend suite (excluding live e2e / real-LLM /
+  search / socks): **3256 passed, 18 skipped, 0 failed** in 120.52 s. Ruff clean
+  on changed files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions. Docs updated in
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md`, `docs/CHANGELOG.md`, and this
+  section.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Signed edge headers are verified in-process only (no
+vendor-specific CDN worker/signing script or live edge deployment tested).
+Passkey finish is not independently CAPTCHA-gated (begin gates challenge
+issuance and finish is rate-limited); token/revoke/JWKS and OIDC callback
+endpoints remain outside CAPTCHA scope. Consent CAPTCHA remains optional/off by
+default. Live Redis/AWS KMS/CAPTCHA tests still skip without repository secrets,
+and real-model `browser_task` pass@1 remains blocked by provider HTTP 402
+insufficient balance.

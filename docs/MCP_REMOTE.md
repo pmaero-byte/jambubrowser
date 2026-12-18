@@ -645,17 +645,19 @@ optional upstream OIDC federation):
   `/oauth/change-email`, `/oauth/authorize` login and MFA forms, and
   `/oauth/passkey`) include the configured widget when their scope is
   protected; `login` scope covers `/oauth/authorize` `POST action=login`
-  (password/MFA), `/oauth/webauthn/login/finish` JSON login, and upstream
-  `/oauth/oidc/start`. Passkey login page JavaScript collects the token from
-  the configured field names (`captcha_token`, provider response fields) into
-  the finish JSON payload and skips automatic conditional-UI mediation while
-  CAPTCHA is required; finish errors return JSON `captcha_required` (403),
-  `captcha_failed` (403) or `captcha_unavailable` (503) before consuming the
-  WebAuthn challenge. `/oauth/oidc/start` (GET/POST) renders a CAPTCHA
-  interstitial preserving the OAuth request params on GET and verifies the
-  token on POST before creating OIDC transaction state/redirecting to the
-  provider. Optional `consent` scope renders widgets on the consent page and
-  verifies `decision=approve|deny|cancel` POSTs. Other POST handlers verify
+  (password/MFA), `/oauth/webauthn/login/begin` JSON login (challenge issuance),
+  and upstream `/oauth/oidc/start`. Passkey login page JavaScript collects the
+  token from configured/generic/provider field names into the begin JSON
+  payload and skips automatic conditional-UI mediation while CAPTCHA is
+  required; begin errors return JSON `captcha_required` (403), `captcha_failed`
+  (403) or `captcha_unavailable` (503) before issuing a WebAuthn challenge.
+  Passkey login begin and finish are additionally rate-limited per IP via
+  `JAMBU_OAUTH_PASSKEY_RATE_LIMIT` / `..._RATE_WINDOW` (default 30 per 300 s;
+  429 JSON `rate_limited` with `Retry-After`). `/oauth/oidc/start` (GET/POST)
+  renders a CAPTCHA interstitial preserving the OAuth request params on GET and
+  verifies the token on POST before creating OIDC transaction state/redirecting
+  to the provider. Optional `consent` scope renders widgets on the consent page
+  and verifies `decision=approve|deny|cancel` POSTs. Other POST handlers verify
   the token after IP throttling/request parsing but before
   validation/account/email/login actions. Tokens are accepted from the provider
   response field (`cf-turnstile-response`, `h-captcha-response`,
@@ -675,6 +677,23 @@ optional upstream OIDC federation):
   `status.captcha` reports provider, enabled, scopes, token field, replay
   settings, expected response policy and verifier metadata (`name`, `kind`,
   configured booleans, verify URL/timeout) or `error`.
+- **Optional signed edge/CDN headers (`backend/core/edge_auth.py`):** setting
+  `JAMBU_OAUTH_EDGE_HMAC_SECRET` (or `..._FILE`) enables HMAC-SHA256
+  verification of edge-supplied client IP/timestamp/CAPTCHA-verified headers.
+  Canonical signature input is newline-joined `timestamp`, `client_ip`,
+  uppercase `method`, `path` and CAPTCHA header value; headers are
+  configurable via `JAMBU_OAUTH_EDGE_CLIENT_IP_HEADER`,
+  `..._TIMESTAMP_HEADER`, `..._SIGNATURE_HEADER` and `..._CAPTCHA_HEADER`
+  (defaults `X-Jambu-Edge-Client-IP`, `X-Jambu-Edge-Timestamp`,
+  `X-Jambu-Edge-Signature`, `X-Jambu-Edge-Captcha-Verified`). Timestamps must
+  be integer epoch seconds within `JAMBU_OAUTH_EDGE_MAX_SKEW` (default 300,
+  allowed 1–3600); malformed/missing/expired/mismatched signatures are
+  rejected and fall back to the existing `X-Forwarded-For`/peer behavior.
+  Valid signed context makes the edge client IP authoritative for IP throttling
+  and CAPTCHA `remoteip`; with `JAMBU_OAUTH_EDGE_CAPTCHA_BYPASS=1`, a signed
+  `CAPTCHA verified` header value (`1`/`true`/`yes`/`on`) skips origin CAPTCHA
+  verification for that request (no token replay claim). `status.edge_headers`
+  reports enabled header names/max skew/bypass or `error` without secrets.
 - **Pluggable key/secret providers (`backend/core/key_provider.py`):** signing
   keys and at-rest secrets (TOTP secrets, WebAuthn credential material) use a
   configurable provider (`JAMBU_OAUTH_KEY_PROVIDER` = `local` default,
@@ -744,9 +763,11 @@ optional upstream OIDC federation):
   reCAPTCHA HTTP siteverify and module plugins with hostname/action/min-score
   response policy and single-use replay protection via SQLite or Redis with
   SQLite fallback; verified against a local HTTP mock, not live vendor
-  endpoints; no built-in cloud WAF/CDN rule management; CAPTCHA covers
-  password/MFA login, passkey finish, upstream OIDC start interstitial and
-  optional consent, but not passkey login begin or token/revoke/JWKS endpoints).
+  endpoints; optional signed edge/CDN HMAC client-IP and CAPTCHA-bypass headers
+  verified in-process; no built-in cloud WAF/CDN rule management; CAPTCHA
+  covers password/MFA login, passkey login begin (challenge issuance), upstream
+  OIDC start interstitial and optional consent, but not token/revoke/JWKS
+  endpoints).
   An env-gated live-service test lane (`tests/test_live_integrations.py` +
   `.github/workflows/live-services.yml`) skips unless live Redis/AWS KMS/CAPTCHA
   secrets are configured.
@@ -879,6 +900,11 @@ optional upstream OIDC federation):
 | `JAMBU_OAUTH_CAPTCHA_REPLAY_TTL` | Replay claim lifetime seconds (default 300, range 1–86400) |
 | `JAMBU_OAUTH_RESET_RATE_LIMIT` / `JAMBU_OAUTH_RESET_RATE_WINDOW` | Per-IP forgot/reset request budget (default 10 per 300 s) |
 | `JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT` / `JAMBU_OAUTH_EMAIL_CHANGE_RATE_WINDOW` | Per-IP change-email budget (default 5 per 300 s) |
+| `JAMBU_OAUTH_PASSKEY_RATE_LIMIT` / `JAMBU_OAUTH_PASSKEY_RATE_WINDOW` | Per-IP passkey login begin/finish budget (default 30 per 300 s) |
+| `JAMBU_OAUTH_EDGE_HMAC_SECRET` / `JAMBU_OAUTH_EDGE_HMAC_SECRET_FILE` | Shared HMAC-SHA256 secret (or file) for signed edge/CDN headers; unset disables edge auth |
+| `JAMBU_OAUTH_EDGE_CLIENT_IP_HEADER` / `JAMBU_OAUTH_EDGE_TIMESTAMP_HEADER` / `JAMBU_OAUTH_EDGE_SIGNATURE_HEADER` / `JAMBU_OAUTH_EDGE_CAPTCHA_HEADER` | Optional signed edge header names (defaults `X-Jambu-Edge-Client-IP`, `X-Jambu-Edge-Timestamp`, `X-Jambu-Edge-Signature`, `X-Jambu-Edge-Captcha-Verified`) |
+| `JAMBU_OAUTH_EDGE_MAX_SKEW` | Allowed edge timestamp skew seconds (default 300, range 1–3600) |
+| `JAMBU_OAUTH_EDGE_CAPTCHA_BYPASS` | `1`/`true`/`yes`/`on` lets a validly signed edge CAPTCHA-verified header skip origin CAPTCHA verification |
 | `JAMBU_OAUTH_TRUST_FORWARDED_FOR` | `1` to trust first `X-Forwarded-For` as client IP (only behind a trusted proxy) |
 | `JAMBU_OAUTH_CODE_TTL` / `JAMBU_OAUTH_ACCESS_TTL` / `JAMBU_OAUTH_REFRESH_TTL` | Token lifetimes in seconds (defaults 120 / 3600 / 30 days) |
 | `JAMBU_MCP_STATE_KEY` | HMAC key for MRTR `requestState` (defaults to OAuth secret/token) |
@@ -1099,7 +1125,7 @@ the tool names.
   (previous-key decrypt, dry-run vs actual rewrite of TOTP/passkey/signing-key
   envelopes, CLI dry-run, old-key rejection, post-rotation passkey/token
   functionality, missing-key/non-local errors). `tests/test_mcp_oauth_captcha.py`
-  (11 tests) covers built-in Turnstile/hCaptcha/reCAPTCHA widget escaping and
+  (12 tests) covers built-in Turnstile/hCaptcha/reCAPTCHA widget escaping and
   siteverify POST body/remoteip/success parsing against a local HTTP mock,
   secret-file/env/timeout/HTTPS-allow-http config validation, malformed
   JSON/HTTP 500/error status/wrong-secret behavior, hostname/action/score
@@ -1108,8 +1134,9 @@ the tool names.
   loading/factory/dict-success/policy/render/status/missing-method failures,
   login `/oauth/authorize` and MFA widget coverage with login POST missing/
   bad/valid tokens and replay rejection, passkey page widget/JS/conditional-UI
-  suppression + JSON finish captcha_required/captcha_failed/valid/replay/unique
-  token flows and login-scope disablement, upstream OIDC `/oauth/oidc/start`
+  suppression + JSON begin captcha_required/captcha_failed/valid/replay and
+  per-IP passkey begin/finish 429 rate limiting (ability to issue challenges
+  gated before finish), upstream OIDC `/oauth/oidc/start`
   GET interstitial/POST missing/bad/valid/replay tokens with no state before
   CAPTCHA and optional `consent` scope page widget + approve POST enforcement,
   SQLite replay single-use/expiry/disable and Redis replay `SET NX EX` +
@@ -1117,6 +1144,13 @@ the tool names.
   valid tokens (form, generic field and header), scope subset behavior, plugin
   HTTP flow with policy enforcement, and misconfiguration/backend-failure
   fail-closed 503 behavior with no signup token created or secret leakage.
+  `tests/test_mcp_oauth_edge_auth.py` (2 tests) covers HMAC canonical signature
+  validation (header tampering, method/path/secret mismatch, skew boundaries,
+  custom header names, env/file config/errors) and full OAuth edge flow:
+  signed client IP overrides spoofed `X-Forwarded-For` for throttle buckets and
+  CAPTCHA `remoteip`, signed CAPTCHA-verified bypass skips origin verification,
+  invalid/expired/wrong-captcha signatures fail closed, and non-bypass mode
+  still requires origin tokens; `status.edge_headers` never leaks secrets.
   `tests/test_live_integrations.py` (3 tests) skips unless
   `JAMBU_LIVE_REDIS_URL`, a symmetric `JAMBU_LIVE_AWS_KMS_KEY_ID` + boto3
   (optional AWS env/endpoint), and `JAMBU_LIVE_CAPTCHA_PROVIDER`/`SITE_KEY`/

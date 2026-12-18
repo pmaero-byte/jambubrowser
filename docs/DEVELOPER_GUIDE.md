@@ -242,6 +242,19 @@ JAMBU_OAUTH_CAPTCHA_REPLAY_PROTECTION=1
 JAMBU_OAUTH_CAPTCHA_REPLAY_BACKEND=sqlite  # or redis (existing JAMBU_OAUTH_REDIS_*)
 JAMBU_OAUTH_CAPTCHA_REPLAY_TTL=300
 
+# Optional signed edge/CDN headers (HMAC-SHA256 client IP + CAPTCHA bypass)
+# JAMBU_OAUTH_EDGE_HMAC_SECRET=  # or JAMBU_OAUTH_EDGE_HMAC_SECRET_FILE
+# JAMBU_OAUTH_EDGE_CLIENT_IP_HEADER=X-Jambu-Edge-Client-IP
+# JAMBU_OAUTH_EDGE_TIMESTAMP_HEADER=X-Jambu-Edge-Timestamp
+# JAMBU_OAUTH_EDGE_SIGNATURE_HEADER=X-Jambu-Edge-Signature
+# JAMBU_OAUTH_EDGE_CAPTCHA_HEADER=X-Jambu-Edge-Captcha-Verified
+# JAMBU_OAUTH_EDGE_MAX_SKEW=300
+# JAMBU_OAUTH_EDGE_CAPTCHA_BYPASS=0  # 1 lets signed CAPTCHA-verified header skip origin verify
+
+# Passkey login per-IP throttle (begin + finish)
+JAMBU_OAUTH_PASSKEY_RATE_LIMIT=30
+JAMBU_OAUTH_PASSKEY_RATE_WINDOW=300
+
 # Optional env-gated live-service integration tests (tests/test_live_integrations.py)
 # JAMBU_LIVE_REDIS_URL=redis://127.0.0.1:6379/0
 # JAMBU_LIVE_AWS_KMS_KEY_ID=<symmetric CMK ARN>  # + AWS creds/region + boto3

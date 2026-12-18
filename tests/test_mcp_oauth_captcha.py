@@ -605,40 +605,40 @@ class TestCaptchaOAuthFlows:
             assert "Complete the CAPTCHA first." in page.text
             assert "if (captchaConfig.required) { return; }" in page.text
             headers = {"X-Forwarded-For": "203.0.113.60"}
-            login_begin = client.post(
-                "/oauth/webauthn/login/begin", json={"username": "alice"},
-            )
-            assert login_begin.status_code == 200
-            assertion = auth.assertion_credential(
-                login_begin.json()["challenge"], counter=1,
-            )
             missing = client.post(
-                "/oauth/webauthn/login/finish",
-                json={"credential": assertion}, headers=headers,
+                "/oauth/webauthn/login/begin",
+                json={"username": "alice"}, headers=headers,
             )
             assert missing.status_code == 403
             assert missing.json()["error"] == "captcha_required"
             assert "CAPTCHA verification required" in missing.json()[
                 "error_description"
             ]
-            assert "jambu_oauth_session=" not in missing.headers.get(
-                "set-cookie", "",
-            )
             bad = client.post(
-                "/oauth/webauthn/login/finish",
-                json={"credential": assertion, "captcha_token": "bad-token"},
+                "/oauth/webauthn/login/begin",
+                json={
+                    "username": "alice", "captcha_token": "bad-token",
+                },
                 headers=headers,
             )
             assert bad.status_code == 403
             assert bad.json()["error"] == "captcha_failed"
             assert server.requests[-1]["remoteip"] == "203.0.113.60"
-            ok = client.post(
-                "/oauth/webauthn/login/finish",
+            login_begin = client.post(
+                "/oauth/webauthn/login/begin",
                 json={
-                    "credential": assertion,
+                    "username": "alice",
                     "captcha_token": "passkey-token-1",
                 },
                 headers=headers,
+            )
+            assert login_begin.status_code == 200
+            assertion = auth.assertion_credential(
+                login_begin.json()["challenge"], counter=1,
+            )
+            ok = client.post(
+                "/oauth/webauthn/login/finish",
+                json={"credential": assertion}, headers=headers,
             )
             assert ok.status_code == 200
             body = ok.json()
@@ -649,26 +649,31 @@ class TestCaptchaOAuthFlows:
             assert passkey_credential_count("alice") == 1
 
             client.cookies.clear()
-            begin2 = client.post(
-                "/oauth/webauthn/login/begin", json={"username": "alice"},
-            ).json()
-            assertion2 = auth.assertion_credential(
-                begin2["challenge"], counter=2,
-            )
             replay = client.post(
-                "/oauth/webauthn/login/finish",
+                "/oauth/webauthn/login/begin",
                 json={
-                    "credential": assertion2,
+                    "username": "alice",
                     "captcha_token": "passkey-token-1",
                 },
                 headers=headers,
             )
             assert replay.status_code == 403
             assert replay.json()["error"] == "captcha_failed"
+            begin2 = client.post(
+                "/oauth/webauthn/login/begin",
+                json={
+                    "username": "alice",
+                    "captcha_token": "passkey-token-2",
+                },
+                headers=headers,
+            )
+            assert begin2.status_code == 200
+            assertion2 = auth.assertion_credential(
+                begin2.json()["challenge"], counter=2,
+            )
             fresh = client.post(
                 "/oauth/webauthn/login/finish",
-                json={"credential": assertion2},
-                headers={**headers, "X-Captcha-Token": "passkey-token-2"},
+                json={"credential": assertion2}, headers=headers,
             )
             assert fresh.status_code == 200
             assert fresh.json()["sign_count"] == 2
@@ -680,6 +685,59 @@ class TestCaptchaOAuthFlows:
             assert no_widget.status_code == 200
             assert 'class="cf-turnstile"' not in no_widget.text
             assert 'data-sitekey=' not in no_widget.text
+            assert client.post(
+                "/oauth/webauthn/login/begin",
+                json={"username": "alice"},
+                headers={"X-Forwarded-For": "203.0.113.61"},
+            ).status_code == 200
+
+    def test_passkey_login_begin_and_finish_ip_rate_limit(
+        self, client, monkeypatch, oauth_env,
+    ):
+        _enable_flows(monkeypatch)
+        monkeypatch.setenv("JAMBU_OAUTH_TRUST_FORWARDED_FOR", "1")
+        monkeypatch.setenv("JAMBU_OAUTH_PASSKEY_RATE_LIMIT", "2")
+        monkeypatch.setenv("JAMBU_OAUTH_PASSKEY_RATE_WINDOW", "60")
+        headers = {"X-Forwarded-For": "203.0.113.70"}
+        for _ in range(2):
+            response = client.post(
+                "/oauth/webauthn/login/begin",
+                json={"username": "nobody"}, headers=headers,
+            )
+            assert response.status_code == 200
+        blocked = client.post(
+            "/oauth/webauthn/login/begin",
+            json={"username": "nobody"}, headers=headers,
+        )
+        assert blocked.status_code == 429
+        assert blocked.json()["error"] == "rate_limited"
+        assert int(blocked.headers["Retry-After"]) >= 1
+        assert client.post(
+            "/oauth/webauthn/login/begin",
+            json={"username": "nobody"},
+            headers={"X-Forwarded-For": "203.0.113.71"},
+        ).status_code == 200
+        finish_headers = {"X-Forwarded-For": "203.0.113.72"}
+        for _ in range(2):
+            response = client.post(
+                "/oauth/webauthn/login/finish",
+                json={"credential": {}}, headers=finish_headers,
+            )
+            assert response.status_code == 401
+        blocked_finish = client.post(
+            "/oauth/webauthn/login/finish",
+            json={"credential": {}}, headers=finish_headers,
+        )
+        assert blocked_finish.status_code == 429
+        assert blocked_finish.json()["error"] == "rate_limited"
+        with sqlite3.connect(oauth_env) as conn:
+            rows = conn.execute(
+                "SELECT ip, attempt_count FROM oauth_ip_throttle "
+                "WHERE scope = 'passkey_login'"
+            ).fetchall()
+        counts = dict(rows)
+        assert counts["203.0.113.70"] == 3
+        assert counts["203.0.113.72"] == 3
 
     def test_captcha_oidc_start_and_optional_consent_scope(
         self, client, monkeypatch, oauth_env,

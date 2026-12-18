@@ -4,6 +4,44 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Passkey login begin CAPTCHA/rate limiting and signed edge/CDN headers (18 December 2026)
+
+- **Passkey login begin CAPTCHA + IP throttling
+  (`backend/mcp_oauth_server.py`).** `login`-scope CAPTCHA is now enforced on
+  `POST /oauth/webauthn/login/begin` before WebAuthn challenge issuance (the
+  passkey page JS sends the collected token in the begin JSON), returning JSON
+  `captcha_required`/`captcha_failed` (403) or `captcha_unavailable` (503);
+  finish no longer requires a second CAPTCHA because begin gates issuance.
+  Both passkey login begin and finish share a per-IP fixed-window throttle
+  (`passkey_login` scope, `JAMBU_OAUTH_PASSKEY_RATE_LIMIT` default 30 per
+  `JAMBU_OAUTH_PASSKEY_RATE_WINDOW` 300 s) returning 429 JSON `rate_limited`
+  with `Retry-After`. Conditional-UI mediation remains disabled while login
+  CAPTCHA is required.
+- **Optional signed edge/CDN headers (`backend/core/edge_auth.py`,
+  `backend/mcp_oauth_server.py`).** `JAMBU_OAUTH_EDGE_HMAC_SECRET` /
+  `..._FILE` enables HMAC-SHA256 verification of edge-supplied client IP,
+  timestamp and CAPTCHA-verified headers (canonical newline-joined timestamp,
+  client IP, uppercase method, path and CAPTCHA header value; configurable
+  header names, timestamp skew `JAMBU_OAUTH_EDGE_MAX_SKEW` default 300 s
+  range 1–3600, malformed/invalid headers rejected). Valid signed context makes
+  the edge client IP authoritative for IP throttle buckets and CAPTCHA
+  `remoteip`; with `JAMBU_OAUTH_EDGE_CAPTCHA_BYPASS=1` a signed verified
+  CAPTCHA header value (`1`/`true`/`yes`/`on`) skips origin CAPTCHA
+  verification without consuming a token. `status.edge_headers` reports
+  non-secret header config/max skew/bypass or `error`.
+- **Tests + local evidence.** `tests/test_mcp_oauth_captcha.py` — **12 passed**
+  (added passkey begin CAPTCHA JSON errors/valid/replay + per-IP begin/finish
+  429 rate-limit coverage) and new
+  `tests/test_mcp_oauth_edge_auth.py` — **2 passed** (signature/env/file/skew
+  validation + full signed edge IP/throttle/CAPTCHA bypass and fail-closed
+  flows, no secret leakage). All OAuth suites (`tests/test_mcp_oauth_*.py`):
+  **90 passed** in 34.68 s. Full backend suite (excluding live e2e / real-LLM /
+  search / socks): **3256 passed, 18 skipped, 0 failed** in 120.52 s. Ruff
+  clean on changed files; `tools/code_health.py --base
+  docs/code_health_baseline.json` no regressions. Docs updated in
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §40.
+
 ### Added — CAPTCHA passkey/OIDC/consent coverage and live-service integration lane (18 December 2026)
 
 - **Passkey login CAPTCHA (`backend/mcp_oauth_server.py`).**

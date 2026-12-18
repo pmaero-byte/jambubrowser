@@ -69,6 +69,11 @@ from backend.core.captcha import (
     render_captcha,
     verify_captcha,
 )
+from backend.core.edge_auth import (
+    EdgeAuthError,
+    edge_auth_from_env,
+    edge_context_from_headers,
+)
 from backend.core.fido_mds import (
     MDS3_DEFAULT_URL,
     Mds3Client,
@@ -2447,7 +2452,37 @@ def _base_email_fields(
     }
 
 
+def _edge_request_state(
+    request: Request,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    try:
+        settings = edge_auth_from_env()
+    except EdgeAuthError as exc:
+        log.debug(
+            "OAuth edge header signing configuration invalid: %s",
+            str(exc)[:200],
+        )
+        return None, None
+    if settings is None:
+        return None, None
+    context = edge_context_from_headers(
+        request.headers,
+        method=request.method,
+        path=request.url.path,
+        secret=settings["secret"],
+        client_ip_header=settings["client_ip_header"],
+        timestamp_header=settings["timestamp_header"],
+        signature_header=settings["signature_header"],
+        captcha_header=settings["captcha_header"],
+        max_skew=settings["max_skew"],
+    )
+    return settings, context
+
+
 def _client_ip(request: Request) -> str:
+    _edge_settings, edge_context = _edge_request_state(request)
+    if edge_context is not None:
+        return str(edge_context["client_ip"])[:64]
     if _truthy_env("JAMBU_OAUTH_TRUST_FORWARDED_FOR"):
         forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0]
         if forwarded.strip():
@@ -2467,6 +2502,11 @@ def _ip_rate_config(scope: str) -> tuple[int, int]:
         return (
             max(1, _int_env("JAMBU_OAUTH_RESET_RATE_LIMIT", 10)),
             max(1, _int_env("JAMBU_OAUTH_RESET_RATE_WINDOW", 300)),
+        )
+    if scope == "passkey_login":
+        return (
+            max(1, _int_env("JAMBU_OAUTH_PASSKEY_RATE_LIMIT", 30)),
+            max(1, _int_env("JAMBU_OAUTH_PASSKEY_RATE_WINDOW", 300)),
         )
     return (
         max(1, _int_env("JAMBU_OAUTH_EMAIL_CHANGE_RATE_LIMIT", 5)),
@@ -2711,6 +2751,29 @@ def _captcha_scope_required(scope: str) -> bool:
     return _captcha_client_config(scope)[0]
 
 
+def _edge_auth_status() -> dict[str, Any]:
+    configured = bool(
+        (os.environ.get("JAMBU_OAUTH_EDGE_HMAC_SECRET") or "").strip()
+        or (os.environ.get("JAMBU_OAUTH_EDGE_HMAC_SECRET_FILE") or "").strip()
+    )
+    try:
+        settings = edge_auth_from_env()
+    except EdgeAuthError as exc:
+        return {"enabled": configured, "error": str(exc)}
+    if settings is None:
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "secret_configured": True,
+        "client_ip_header": settings["client_ip_header"],
+        "timestamp_header": settings["timestamp_header"],
+        "signature_header": settings["signature_header"],
+        "captcha_header": settings["captcha_header"],
+        "max_skew": settings["max_skew"],
+        "captcha_bypass": settings["captcha_bypass"],
+    }
+
+
 def _captcha_status() -> dict[str, Any]:
     """Return non-secret CAPTCHA configuration/status for OAuth status output."""
     raw = (os.environ.get("JAMBU_OAUTH_CAPTCHA_PROVIDER") or "").strip()
@@ -2849,6 +2912,14 @@ async def _enforce_captcha(
         )
     if settings is None or scope not in settings["scopes"]:
         return None
+    edge_settings, edge_context = _edge_request_state(request)
+    if (
+        edge_settings is not None
+        and edge_settings.get("captcha_bypass")
+        and edge_context is not None
+        and edge_context.get("captcha_verified")
+    ):
+        return None
     token_field = str(settings["token_field"])
     candidates = (
         params.get(token_field),
@@ -2904,6 +2975,19 @@ def _rate_limited_page(retry_after: int) -> HTMLResponse:
     )
     response.headers["Retry-After"] = str(max(1, int(retry_after)))
     return response
+
+
+def _rate_limited_json_response(
+    retry_after: int, message: str = "Too many requests. Please try again later.",
+) -> JSONResponse:
+    return JSONResponse(
+        {"error": "rate_limited", "error_description": message},
+        status_code=429,
+        headers={
+            "Retry-After": str(max(1, int(retry_after))),
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 def _deliver_email(to_address: str, subject: str, body: str) -> None:
@@ -5649,6 +5733,8 @@ async function startPasskeyLogin(username, opts) {
     if (!options.silent) { statusEl.textContent = 'Waiting for passkey...'; }
     const payload = Object.assign({}, oauthParams);
     if (username) { payload.username = username; }
+    const captchaToken = getCaptchaToken();
+    if (captchaToken) { payload.captcha_token = captchaToken; }
     const beginRes = await fetch('/oauth/webauthn/login/begin', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
@@ -5679,12 +5765,9 @@ async function startPasskeyLogin(username, opts) {
       },
       clientExtensionResults: assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
     };
-    const captchaToken = getCaptchaToken();
-    const finishBody = {credential: credential};
-    if (captchaToken) { finishBody.captcha_token = captchaToken; }
     const finishRes = await fetch('/oauth/webauthn/login/finish', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(finishBody)
+      body: JSON.stringify({credential: credential})
     });
     const result = await finishRes.json();
     if (!finishRes.ok) { throw new Error(result.error_description || 'Passkey sign-in failed'); }
@@ -5935,10 +6018,20 @@ async def webauthn_credential_delete(request: Request) -> Response:
 
 
 async def webauthn_login_begin(request: Request) -> Response:
+    allowed, retry_after = _check_ip_rate_limit(
+        "passkey_login", _client_ip(request),
+    )
+    if not allowed:
+        return _rate_limited_json_response(retry_after)
     try:
         payload = await _payload_params(request)
     except OAuthServerError as exc:
         return _webauthn_error_response(exc.error, exc.description, exc.status_code)
+    captcha_response = await _enforce_captcha(
+        request, "login", payload, json_mode=True,
+    )
+    if captcha_response is not None:
+        return captcha_response
     raw_username = payload.get("username")
     username = (
         str(raw_username).strip() if raw_username is not None else ""
@@ -5959,15 +6052,16 @@ async def webauthn_login_begin(request: Request) -> Response:
 
 
 async def webauthn_login_finish(request: Request) -> Response:
+    allowed, retry_after = _check_ip_rate_limit(
+        "passkey_login", _client_ip(request),
+    )
+    if not allowed:
+        return _rate_limited_json_response(retry_after)
     try:
         payload = await _payload_params(request)
     except OAuthServerError as exc:
         return _webauthn_error_response(exc.error, exc.description, exc.status_code)
-    captcha_response = await _enforce_captcha(
-        request, "login", payload, json_mode=True,
-    )
-    if captcha_response is not None:
-        return captcha_response
+    # CAPTCHA is enforced at login/begin, the only way to issue a challenge.
     try:
         result = finish_passkey_authentication(
             payload.get("credential"), origin=_webauthn_origin(request),
@@ -6299,6 +6393,7 @@ def auth_server_status() -> dict[str, Any]:
         "webauthn_attestation": webauthn_attestation,
         "webauthn_mds": _webauthn_mds_status(),
         "captcha": _captcha_status(),
+        "edge_headers": _edge_auth_status(),
         "jwks_kids": [str(k.get("kid")) for k in jwks_keys],
         "users": users,
         "user_count": len(users),
