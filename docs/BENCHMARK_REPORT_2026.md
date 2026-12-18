@@ -2246,8 +2246,20 @@ remains blocked by provider HTTP 402 insufficient balance.
   docs/code_health_baseline.json` reports no regressions (new module has
   docstrings on public classes/methods; debug-prints 40, long functions 15,
   long files 4, duplicate definitions 0, silent excepts 0).
-- Remote GitHub Actions CI evidence for this commit is recorded below after
-  the temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `23d6df4`, temporary draft PR
+  [#11](https://github.com/pmaero-byte/jambubrowser/pull/11), closed after
+  recording evidence):
+  - `test` workflow run
+    [50268526893](https://github.com/pmaero-byte/jambubrowser/actions/runs/50268526893)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 3.05 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `155044629142`: egress **9 passed, 1 skipped** in 1.99 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/key-provider/email-abuse
+    **60 passed** in 35.45 s (including all four new Redis rate-limit tests).
+  - `Jambubrowser Audit` run
+    [50268526891](https://github.com/pmaero-byte/jambubrowser/actions/runs/50268526891)
+    — **success**.
 
 **Remaining limits.** Redis compatibility is implemented against an in-process
 RESP2 fake server and protocol unit tests, not a live Redis/Valkey cluster;

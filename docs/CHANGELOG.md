@@ -50,8 +50,14 @@ All notable changes to Jambubrowser.
     and invalid Redis URL both fall back to SQLite and report status errors.
   All OAuth suites (`tests/test_mcp_oauth_*.py`) **71 passed** in 16.10 s; full
   backend suite **3234 passed, 15 skipped, 0 failed** in 107.73 s; ruff clean on
-  changed files; code-health baseline gate passes unchanged. Docs updated in
-  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  changed files; code-health baseline gate passes unchanged. Remote GitHub
+  Actions on commit `23d6df4`
+  ([test run 50268526893](https://github.com/pmaero-byte/jambubrowser/actions/runs/50268526893))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 3.05 s, kernel job egress 9 passed/1 skipped in 1.99 s + OAuth
+  suites 60 passed in 35.45 s);
+  [Audit run 50268526891](https://github.com/pmaero-byte/jambubrowser/actions/runs/50268526891)
+  passed. Docs updated in `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
   `docs/BENCHMARK_REPORT_2026.md` §34.
 
 ### Added — AWS KMS vendor key/secret provider (18 December 2026)
