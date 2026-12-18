@@ -4,6 +4,45 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — MDS3 metadataStatement attestationRootCertificates trust integration (18 December 2026)
+
+- **Metadata attestation roots (`backend/core/fido_mds.py`).**
+  `_parse_statement` now decodes/validates
+  `metadataStatement.attestationRootCertificates`: must be a list of non-empty
+  base64 DER certificates; invalid base64, non-list values or malformed DER
+  reject the metadata statement with `MdsError`. Verified records expose both
+  `attestation_root_certificates` (count) and
+  `attestation_root_certificates_der` (decoded DER bytes).
+- **Pre-verification AAGUID extraction + merged trust roots
+  (`backend/mcp_webauthn.py`, `backend/mcp_oauth_server.py`).** New
+  `extract_registration_aaguid(credential, rp_id=...)` parses
+  `attestationObject.authData` for MDS lookup before full registration
+  verification (full WebAuthn verification still required before storage).
+  `finish_passkey_registration` resolves MDS3 policy/metadata first, passes
+  decoded metadata roots via `_webauthn_attestation_settings(extra_roots=...,
+  allow_empty_roots=...)` (deduplicated union with configured
+  `..._ATTESTATION_ROOTS_FILE` roots), verifies the attestation chain/revocation
+  against that set, and rechecks verified AAGUID equality with the MDS record.
+  When MDS policy is non-`off`, attestation policy `required` and revocation
+  checking can succeed with metadata-provided roots alone (no static
+  attestation roots file); begin registration and status allow empty static
+  roots in this MDS-enabled mode, while status `webauthn_attestation.roots_configured`
+  still reports statically configured roots. Metadata with no roots and no
+  configured roots fails x5c verification closed.
+- **Tests + local evidence.** `tests/test_mcp_oauth_mds.py` grows from 4 to
+  **5 tests**: existing fixtures now include a real synthetic attestation root
+  certificate; new assertions cover invalid base64/DER/non-list
+  `attestationRootCertificates` rejection and
+  `test_registration_attestation_trust_uses_mds_metadata_roots` (attestation
+  policy `required` + MDS `required`, no configured attestation roots file,
+  packed x5c chain verified against metadata roots, untrusted chain rejected,
+  empty metadata roots fail closed, credential counts/status checks). All OAuth
+  suites (`tests/test_mcp_oauth_*.py`) **76 passed** in 15.69 s; full backend
+  suite **3240 passed, 15 skipped, 0 failed** in 122.85 s; ruff clean on changed
+  files; code-health baseline gate passes unchanged. Docs updated in
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §36.
+
 ### Added — FIDO MDS3 metadata lookup, caching and allowed-authenticator policy (18 December 2026)
 
 - **MDS3 verifier/client (`backend/core/fido_mds.py`).** New standard-library +

@@ -2370,3 +2370,55 @@ policy. Cache is a single local JSON file (not distributed across OAuth
 workers), and if-present treats transport/config errors as fail-closed. Real
 credentials/browser_task pass@1 remains blocked by provider HTTP 402
 insufficient balance.
+
+## 36. MDS3 metadataStatement.attestationRootCertificates trust integration (18 December 2026)
+
+**What was added (`backend/core/fido_mds.py`, `backend/mcp_webauthn.py`, `backend/mcp_oauth_server.py`).**
+
+- **Decoded metadata attestation roots.** `Mds3Client._parse_statement` now
+  requires `attestationRootCertificates` to be absent/null (empty roots) or a
+  list of non-empty base64 DER certificates, decodes/parses each with
+  cryptography X.509 and fails closed with `MdsError` for non-list values,
+  invalid base64 or malformed DER. Verified records expose
+  `attestation_root_certificates` count and
+  `attestation_root_certificates_der` bytes list.
+- **Pre-verification AAGUID lookup.** New `mcp_webauthn.extract_registration_aaguid`
+  parses CBOR `attestationObject` + `authData` rpIdHash/AT flag/AAGUID for
+  pre-verification MDS resolution only; full `verify_registration` still runs
+  before any storage.
+- **Merged trust roots in OAuth registration.**
+  `_webauthn_attestation_settings` accepts `extra_roots` (deduplicated union
+  with configured `..._ATTESTATION_ROOTS_FILE` PEM bundles) and
+  `allow_empty_roots`; `finish_passkey_registration` now resolves MDS3
+  policy/metadata first, extracts metadata roots from verified statement
+  records, verifies attestation with the merged root set, and rechecks verified
+  AAGUID equality against the MDS record. With MDS policy non-`off`,
+  attestation policy `required`/revocation checks can be satisfied by metadata
+  roots alone; begin-registration/status allow no static attestation roots file
+  in this mode (status `webauthn_attestation.roots_configured` continues to
+  count only static configured roots). Empty metadata roots plus no configured
+  roots fail x5c verification with "no trusted attestation roots configured".
+- **Tests + local evidence.** `tests/test_mcp_oauth_mds.py` — **5 passed** (up
+  from 4): statement fixture metadata now embeds a real synthetic attestation
+  root certificate; invalid base64 statement roots, invalid DER roots and
+  non-list `attestationRootCertificates` are rejected; new
+  `test_registration_attestation_trust_uses_mds_metadata_roots` verifies a
+  packed x5c attestation chain against MDS metadata roots with no configured
+  attestation roots file, rejects a chain signed by an unrelated root, rejects
+  metadata with empty roots, and confirms credential counts/status.
+- All OAuth suites (`tests/test_mcp_oauth_*.py`): **76 passed** in 15.69 s.
+- Full backend suite (excluding live e2e / real-LLM / search / socks):
+  **3240 passed, 15 skipped, 0 failed** in 122.85 s.
+- Ruff clean on changed files; `tools/code_health.py --baseline
+  docs/code_health_baseline.json` reports no regressions (debug-prints 40,
+  long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
+- Remote GitHub Actions CI evidence for this commit is recorded below after
+  the temporary draft PR validation run.
+
+**Remaining limits.** MDS metadata roots are merged only per registration from
+the cached/in-memory verified statement and are not persisted into a global
+attestation trust store or reused outside MDS lookup; metadata roots are
+trusted solely via the MDS signer chain and are not independently pinned or
+checked for CRL/OCSP revocation, and MDS3 network fetch tests remain mocked or
+offline-fixture based. Real-model `browser_task` pass@1 remains blocked by
+provider HTTP 402 insufficient balance.

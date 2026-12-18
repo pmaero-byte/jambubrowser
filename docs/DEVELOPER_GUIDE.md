@@ -235,6 +235,8 @@ JAMBU_OAUTH_WEBAUTHN_MDS_TOC_FILE=  # offline signed BLOB JWT (optional)
 JAMBU_OAUTH_WEBAUTHN_MDS_STATEMENTS_DIR=  # offline <aaguid>.jwt directory
 JAMBU_OAUTH_WEBAUTHN_MDS_CACHE_FILE=  # defaults to <oauth-db>.mds-cache.json
 JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_ATTESTATION_TYPES=basic_full,basic_surrogate
+# Note: metadataStatement.attestationRootCertificates are merged into
+# WebAuthn attestation roots per registration when MDS policy is enabled.
 
 # Sandbox (/exec): force SubprocessSandbox instead of Docker
 JAMBU_SANDBOX_DISABLE_DOCKER=1

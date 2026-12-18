@@ -74,6 +74,9 @@ def _mds_material():
     signer_key, _signer_cert, signer_der, _ = _make_cert(
         "MDS Signer", issuer_key=root_key, issuer_name=root_cert.subject,
     )
+    auth_root_key, auth_root_cert, auth_root_der, auth_root_pem = _make_cert(
+        "Auth Attestation Root CA", is_ca=True,
+    )
     x5c = [base64.b64encode(signer_der).decode("ascii")]
     return {
         "root_pem": root_pem,
@@ -81,6 +84,10 @@ def _mds_material():
         "root_cert": root_cert,
         "signer_key": signer_key,
         "x5c": x5c,
+        "attestation_root_key": auth_root_key,
+        "attestation_root_cert": auth_root_cert,
+        "attestation_root_der": auth_root_der,
+        "attestation_root_pem": auth_root_pem,
     }
 
 
@@ -96,14 +103,25 @@ def _make_statement(
     material, *, aaguid: str = AAGUID_UUID,
     description: str = "Test Authenticator",
     attestation_types=(15879, 15880), signer_key=None,
+    attestation_roots_der=None, attestation_root_certificates=None,
 ) -> str:
+    if attestation_root_certificates is not None:
+        roots_payload = list(attestation_root_certificates)
+    else:
+        roots = (
+            [material["attestation_root_der"]]
+            if attestation_roots_der is None else list(attestation_roots_der)
+        )
+        roots_payload = [
+            base64.b64encode(raw).decode("ascii") for raw in roots
+        ]
     payload = {
         "aaguid": aaguid,
         "description": description,
         "attestationTypes": list(attestation_types),
         "schemaVersion": 3,
         "protocolFamily": "fido2",
-        "attestationRootCertificates": ["ZmFrZQ=="],
+        "attestationRootCertificates": roots_payload,
         "attestationCertificateKeyIdentifiers": ["key-id"],
     }
     return _sign_jwt(
@@ -188,6 +206,9 @@ class TestMds3Client:
             "protocol_family": "fido2",
             "schema_version": 3,
             "attestation_root_certificates": 1,
+            "attestation_root_certificates_der": [
+                material["attestation_root_der"],
+            ],
             "attestation_certificate_key_identifiers": ["key-id"],
         }
         cache = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -428,6 +449,46 @@ class TestMds3Client:
                 [material["root_pem"]], toc_url="http://mds.example/blob",
             )
 
+        bad_root_statement = _make_statement(
+            material, attestation_root_certificates=["not-base64!"],
+        )
+        bad_root_toc = _make_toc(material, bad_root_statement)
+        toc_file.write_text(bad_root_toc, encoding="utf-8")
+        (statements_dir / f"{AAGUID_HEX}.jwt").write_text(
+            bad_root_statement, encoding="utf-8",
+        )
+        with pytest.raises(mds.MdsError, match="attestationRootCertificates"):
+            make_client().lookup(AAGUID_UUID)
+        invalid_der_statement = _make_statement(
+            material,
+            attestation_root_certificates=[
+                base64.b64encode(b"not-a-certificate").decode("ascii"),
+            ],
+        )
+        invalid_der_toc = _make_toc(material, invalid_der_statement)
+        toc_file.write_text(invalid_der_toc, encoding="utf-8")
+        (statements_dir / f"{AAGUID_HEX}.jwt").write_text(
+            invalid_der_statement, encoding="utf-8",
+        )
+        with pytest.raises(mds.MdsError, match="invalid attestation root"):
+            make_client().lookup(AAGUID_UUID)
+        non_list_statement = _sign_jwt(
+            {"alg": "ES256", "typ": "JWT", "x5c": material["x5c"]},
+            {
+                "aaguid": AAGUID_UUID, "description": "Bad roots",
+                "attestationTypes": [15879],
+                "attestationRootCertificates": "not-a-list",
+            },
+            material["signer_key"],
+        )
+        non_list_toc = _make_toc(material, non_list_statement)
+        toc_file.write_text(non_list_toc, encoding="utf-8")
+        (statements_dir / f"{AAGUID_HEX}.jwt").write_text(
+            non_list_statement, encoding="utf-8",
+        )
+        with pytest.raises(mds.MdsError, match="must be a list"):
+            make_client().lookup(AAGUID_UUID)
+
         # Restore a valid TOC for cache/rollback behavior.
         toc_file.write_text(toc_jwt, encoding="utf-8")
         (statements_dir / f"{AAGUID_HEX}.jwt").write_text(
@@ -591,3 +652,105 @@ class TestMdsOAuthPolicy:
         with pytest.raises(ValueError, match="ROOTS_FILE"):
             _register_passkey()
         assert passkey_credential_count("alice") == 3
+
+    def test_registration_attestation_trust_uses_mds_metadata_roots(
+        self, tmp_path, monkeypatch,
+    ):
+        from backend.mcp_oauth_server import (
+            auth_server_status,
+            begin_passkey_registration,
+            create_user,
+            finish_passkey_registration,
+            passkey_credential_count,
+        )
+
+        material = _mds_material()
+        statement_jwt = _make_statement(material)
+        toc_jwt = _make_toc(material, statement_jwt)
+        roots_file, toc_file, statements_dir, cache_file = _write_files(
+            tmp_path, material, toc_jwt, statement_jwt,
+        )
+        create_user("alice", "alice-password-1")
+        monkeypatch.setenv("JAMBU_OAUTH_WEBAUTHN_MDS_POLICY", "required")
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_ROOTS_FILE", str(roots_file),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_TOC_FILE", str(toc_file),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_STATEMENTS_DIR",
+            str(statements_dir),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_MDS_CACHE_FILE", str(cache_file),
+        )
+        monkeypatch.setenv(
+            "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY", "required",
+        )
+        status = auth_server_status()
+        assert "error" not in status["webauthn_attestation"]
+        assert status["webauthn_attestation"]["roots_configured"] == 0
+
+        leaf_key, _leaf_cert, leaf_der, _ = _make_cert(
+            "Auth Leaf", issuer_key=material["attestation_root_key"],
+            issuer_name=material["attestation_root_cert"].subject,
+        )
+        auth = SoftwareAuthenticator(aaguid=bytes.fromhex(AAGUID_HEX))
+        begin = begin_passkey_registration("alice", rp_id="testserver")
+        credential = auth.registration_credential(
+            begin["challenge"], fmt="packed", x5c_chain=[leaf_der],
+            attestation_key=leaf_key,
+        )
+        result = finish_passkey_registration(
+            "alice", credential, origin="http://testserver",
+            rp_id="testserver",
+        )
+        assert result["attestation_format"] == "packed"
+        assert result["attestation_chain_trusted"] is True
+        assert result["attestation_policy"] == "required"
+        assert result["aaguid"] == AAGUID_HEX
+        assert passkey_credential_count("alice") == 1
+
+        other_root_key, other_root_cert, _, _ = _make_cert(
+            "Other Auth Root CA", is_ca=True,
+        )
+        bad_leaf_key, _, bad_leaf_der, _ = _make_cert(
+            "Bad Auth Leaf", issuer_key=other_root_key,
+            issuer_name=other_root_cert.subject,
+        )
+        bad_auth = SoftwareAuthenticator(aaguid=bytes.fromhex(AAGUID_HEX))
+        begin_bad = begin_passkey_registration("alice", rp_id="testserver")
+        bad_credential = bad_auth.registration_credential(
+            begin_bad["challenge"], fmt="packed",
+            x5c_chain=[bad_leaf_der], attestation_key=bad_leaf_key,
+        )
+        with pytest.raises(ValueError, match="not trusted"):
+            finish_passkey_registration(
+                "alice", bad_credential, origin="http://testserver",
+                rp_id="testserver",
+            )
+        assert passkey_credential_count("alice") == 1
+
+        no_roots_statement = _make_statement(
+            material, attestation_roots_der=[],
+        )
+        no_roots_toc = _make_toc(material, no_roots_statement, no=2)
+        toc_file.write_text(no_roots_toc, encoding="utf-8")
+        (statements_dir / f"{AAGUID_HEX}.jwt").write_text(
+            no_roots_statement, encoding="utf-8",
+        )
+        no_roots_auth = SoftwareAuthenticator(
+            aaguid=bytes.fromhex(AAGUID_HEX),
+        )
+        begin_nr = begin_passkey_registration("alice", rp_id="testserver")
+        nr_credential = no_roots_auth.registration_credential(
+            begin_nr["challenge"], fmt="packed", x5c_chain=[leaf_der],
+            attestation_key=leaf_key,
+        )
+        with pytest.raises(ValueError, match="no trusted attestation roots"):
+            finish_passkey_registration(
+                "alice", nr_credential, origin="http://testserver",
+                rp_id="testserver",
+            )
+        assert passkey_credential_count("alice") == 1

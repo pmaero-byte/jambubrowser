@@ -55,7 +55,7 @@ import threading
 import time
 from contextlib import contextmanager
 from email.message import EmailMessage
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from starlette.requests import Request
@@ -91,6 +91,7 @@ from backend.mcp_webauthn import (
     WebAuthnError,
     b64url_encode,
     client_data_challenge,
+    extract_registration_aaguid,
     parse_pem_certificates,
 )
 from backend.mcp_webauthn import (
@@ -3030,7 +3031,10 @@ def _webauthn_require_uv() -> bool:
     return raw not in ("0", "false", "no", "off")
 
 
-def _webauthn_attestation_settings() -> dict[str, Any]:
+def _webauthn_attestation_settings(
+    *, extra_roots: Optional[Sequence[Any]] = None,
+    allow_empty_roots: bool = False,
+) -> dict[str, Any]:
     policy = (
         os.environ.get("JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY") or "none"
     ).strip().lower()
@@ -3057,7 +3061,11 @@ def _webauthn_attestation_settings() -> dict[str, Any]:
             raise ValueError(str(exc)) from exc
         if not roots:
             raise ValueError("attestation roots file contains no certificates")
-    if policy == "required" and not roots:
+    for extra in extra_roots or []:
+        raw_root = extra.encode("utf-8") if isinstance(extra, str) else bytes(extra)
+        if raw_root not in roots:
+            roots.append(raw_root)
+    if policy == "required" and not roots and not allow_empty_roots:
         raise ValueError(
             "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_POLICY=required requires "
             "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE"
@@ -3133,7 +3141,7 @@ def _webauthn_attestation_settings() -> dict[str, Any]:
                 "attestation revocation policy required requires "
                 "attestation policy required"
             )
-        if not roots:
+        if not roots and not allow_empty_roots:
             raise ValueError(
                 "attestation revocation checking requires "
                 "JAMBU_OAUTH_WEBAUTHN_ATTESTATION_ROOTS_FILE"
@@ -3275,26 +3283,28 @@ def _webauthn_mds_status() -> dict[str, Any]:
     return status
 
 
-def _enforce_webauthn_mds(aaguid: str) -> Optional[dict[str, Any]]:
+def _enforce_webauthn_mds(
+    aaguid: str, *, settings: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
     """Resolve MDS3 metadata and enforce allowed-authenticator policy."""
-    settings = _webauthn_mds_settings()
-    if settings["policy"] == "off":
+    config = settings if settings is not None else _webauthn_mds_settings()
+    if config["policy"] == "off":
         return None
     try:
         client = Mds3Client(
-            settings["roots"],
-            toc_url=settings["toc_url"],
-            toc_file=settings["toc_file"],
-            statements_dir=settings["statements_dir"],
-            cache_path=settings["cache_path"],
-            timeout=settings["timeout"],
+            config["roots"],
+            toc_url=config["toc_url"],
+            toc_file=config["toc_file"],
+            statements_dir=config["statements_dir"],
+            cache_path=config["cache_path"],
+            timeout=config["timeout"],
         )
         return enforce_mds_policy(
             aaguid,
-            policy=settings["policy"],
+            policy=config["policy"],
             client=client,
-            allowed_aaguids=settings["allowed_aaguids"],
-            allowed_attestation_types=settings["allowed_attestation_types"],
+            allowed_aaguids=config["allowed_aaguids"],
+            allowed_attestation_types=config["allowed_attestation_types"],
         )
     except MdsError as exc:
         raise ValueError(str(exc)) from exc
@@ -3432,8 +3442,13 @@ def begin_passkey_registration(
             "SELECT * FROM oauth_webauthn_credentials WHERE username = ?",
             (username,),
         ).fetchall()
+    mds_policy_raw = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_POLICY") or "off"
+    ).strip().lower() or "off"
     try:
-        settings = _webauthn_attestation_settings()
+        settings = _webauthn_attestation_settings(
+            allow_empty_roots=(mds_policy_raw != "off"),
+        )
     except ValueError as exc:
         raise ValueError(str(exc)) from exc
     policy = settings["attestation_policy"]
@@ -3506,17 +3521,35 @@ def finish_passkey_registration(
         if user["oidc_subject"]:
             raise ValueError("federated users authenticate via their OIDC provider")
     try:
-        settings = _webauthn_attestation_settings()
+        mds_settings = _webauthn_mds_settings()
+        mds_record = None
+        if mds_settings["policy"] != "off":
+            lookup_aaguid = extract_registration_aaguid(
+                credential, rp_id=rp_id,
+            )
+            mds_record = _enforce_webauthn_mds(
+                lookup_aaguid, settings=mds_settings,
+            )
+        mds_roots = list(
+            (mds_record or {}).get("attestation_root_certificates_der") or []
+        )
+        settings = _webauthn_attestation_settings(
+            extra_roots=mds_roots,
+            allow_empty_roots=(mds_settings["policy"] != "off"),
+        )
         result = verify_webauthn_registration(
             credential, expected_challenge=challenge, expected_origin=origin,
             rp_id=rp_id, require_user_verification=_webauthn_require_uv(),
             require_user_presence=True, **settings,
         )
-    except (WebAuthnError, ValueError) as exc:
+        if mds_record is not None and normalize_aaguid(
+            str(result.get("aaguid") or "")
+        ) != mds_record["aaguid"]:
+            raise ValueError("attestation AAGUID mismatch after MDS lookup")
+    except (WebAuthnError, ValueError, MdsError) as exc:
         raise ValueError(str(exc)) from exc
     if result["credential_id"] != cid:
         raise ValueError("credential id mismatch")
-    _enforce_webauthn_mds(str(result.get("aaguid") or ""))
     response = credential.get("response") if isinstance(credential, dict) else None
     transports = None
     if isinstance(response, dict):
@@ -5836,8 +5869,13 @@ def auth_server_status() -> dict[str, Any]:
         provider_status = get_key_provider().status()
     except KeyProviderError as exc:
         provider_status = {"error": str(exc)}
+    mds_policy_raw = (
+        os.environ.get("JAMBU_OAUTH_WEBAUTHN_MDS_POLICY") or "off"
+    ).strip().lower() or "off"
     try:
-        att = _webauthn_attestation_settings()
+        att = _webauthn_attestation_settings(
+            allow_empty_roots=(mds_policy_raw != "off"),
+        )
         webauthn_attestation: dict[str, Any] = {
             "policy": att["attestation_policy"],
             "roots_configured": len(att["attestation_roots"]),

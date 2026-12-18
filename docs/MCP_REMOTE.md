@@ -532,7 +532,21 @@ optional upstream OIDC federation):
   and missing offline TOC files fall back to valid cached BLOBs/statements,
   corrupt caches are ignored with a warning, and verified records expose
   description, `attestationTypes`, protocol family, schema version,
-  root-certificate count and certificate key identifiers.
+  root-certificate count, decoded DER attestation roots and certificate key
+  identifiers. Metadata statement `attestationRootCertificates` are base64 DER
+  certificates decoded and validated at lookup; registration extracts the
+  claimed AAGUID from `attestationObject.authData`
+  (`extract_registration_aaguid`) before full verification, resolves MDS3
+  metadata/allowed-authenticator policy, merges those metadata roots with any
+  configured WebAuthn attestation roots (deduplicated) for
+  `verify_registration`/x5c chain/revocation checks, and rechecks AAGUID
+  equality after verification. When MDS policy is enabled and metadata supplies
+  attestation roots, attestation policy `required`/revocation checking no
+  longer requires a separately configured `..._ATTESTATION_ROOTS_FILE`
+  (`status.webauthn_attestation.roots_configured` still reports only statically
+  configured roots); metadata with no roots and no configured roots fails
+  x5c verification closed. Invalid base64/non-list/invalid DER entries in
+  `attestationRootCertificates` reject the metadata statement.
   Allowed-authenticator policy: optional
   `JAMBU_OAUTH_WEBAUTHN_MDS_ALLOWED_AAGUIDS` (comma list, dashes/case
   normalized) rejects other AAGUIDs, and
@@ -678,9 +692,10 @@ optional upstream OIDC federation):
   PEM root file, plus offline CRL and OCSP response validation via configured
   bundles (`off`/`if-present`/`required`) and verified FIDO MDS3 metadata
   lookups/allowed-authenticator policy with atomic JSON cache (offline
-  fixtures or online HTTPS), but there is no live-network MDS3 fetch test
-  against fidoalliance.org, no automatic use of metadata
-  `attestationRootCertificates` as WebAuthn attestation roots, no periodic
+  fixtures or online HTTPS) and per-registration merging of metadata
+  `attestationRootCertificates` into WebAuthn attestation trust roots, but
+  there is no live-network MDS3 fetch test against fidoalliance.org, no
+  persistence of metadata roots into a global attestation trust store or
   background MDS refresh/alternate URL fallback, and no live network
   OCSP/CRL fetching or OCSP stapling, CRL distribution-point/indirect/delta-CRL
   handling, or format-specific
@@ -974,14 +989,18 @@ the tool names.
   counts, delegated OCSP registration success/metadata, revoked response
   rejection without storage, missing coverage, malformed bundle and missing
   revocation source fail-closed behavior.
-  `tests/test_mcp_oauth_mds.py` (4 tests) covers MDS3 offline lookup metadata
+  `tests/test_mcp_oauth_mds.py` (5 tests) covers MDS3 offline lookup metadata
   fields/cache persistence, cached statement/TOC fallback after files vanish,
   online mocked fetch + cache fallback, allowlist/attestation-type/policy
   enforcement, verification failures (tampered signatures, missing x5c,
   `alg=none`, untrusted roots, expired `nextUpdate`, bad hash lengths/mismatch,
   statement AAGUID mismatch, tampered statement, non-HTTPS URL, rollback,
-  corrupt cache, missing TOC/statement), and end-to-end OAuth registration
-  policy/allowlist/status/config-error behavior with cache creation.
+  corrupt cache, missing TOC/statement, invalid base64/DER/non-list
+  attestationRootCertificates), end-to-end OAuth registration
+  policy/allowlist/status/config-error behavior with cache creation, and
+  metadata-root attestation trust (packed x5c chain verified against
+  MDS metadata roots with no configured roots file, untrusted chain rejection,
+  and no-roots fail-closed behavior).
   `tests/test_mcp_oauth_key_provider.py` (8 tests) covers local
   AES-256-GCM encrypt/decrypt + context/wrong-key/validation failures, local
   RSA key create/sign/verify, master-key at-rest encryption of signing keys/

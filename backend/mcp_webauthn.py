@@ -1015,6 +1015,34 @@ def _attestation_verify_options(
     return policy, revocation, roots_input, crls_input, ocsp_input, options
 
 
+def extract_registration_aaguid(
+    credential: Mapping[str, Any], *, rp_id: str,
+) -> str:
+    """Extract the attested credential AAGUID for pre-verification MDS lookup.
+
+    Only parses ``attestationObject.authData``; full WebAuthn verification must
+    still succeed before the credential is trusted or stored.
+    """
+    if not isinstance(credential, Mapping):
+        raise WebAuthnError("credential must be an object")
+    response = credential.get("response")
+    if not isinstance(response, Mapping):
+        raise WebAuthnError("credential response object is missing")
+    att_encoded = response.get("attestationObject")
+    if not isinstance(att_encoded, str):
+        raise WebAuthnError("attestationObject is missing")
+    attestation = cbor_decode(b64url_decode(att_encoded))
+    if not isinstance(attestation, dict):
+        raise WebAuthnError("attestationObject must decode to a CBOR map")
+    auth_data = attestation.get("authData")
+    if not isinstance(auth_data, (bytes, bytearray)):
+        raise WebAuthnError("attestationObject missing authData")
+    parsed = parse_auth_data(bytes(auth_data), rp_id=rp_id)
+    if not parsed["at"] or parsed["aaguid"] is None:
+        raise WebAuthnError("attested credential data missing")
+    return str(parsed["aaguid"])
+
+
 def verify_registration(
     credential: Mapping[str, Any], *, expected_challenge: str,
     expected_origin: str, rp_id: str, require_user_verification: bool = True,

@@ -473,15 +473,45 @@ class Mds3Client:
                 elif isinstance(item, str) and item.isdigit():
                     attestation_types.append(int(item))
         roots = metadata.get("attestationRootCertificates")
+        if roots is None:
+            raw_certificates = []
+        elif isinstance(roots, list):
+            raw_certificates = roots
+        else:
+            raise MdsError(
+                "MDS3 metadata statement attestationRootCertificates "
+                "must be a list"
+            )
+        attestation_roots_der: list[bytes] = []
+        for item in raw_certificates:
+            if not isinstance(item, str) or not item.strip():
+                raise MdsError(
+                    "MDS3 metadata statement has invalid "
+                    "attestationRootCertificates entry"
+                )
+            try:
+                der = _b64_std_decode(item)
+            except MdsError as exc:
+                raise MdsError(
+                    "MDS3 metadata statement has invalid "
+                    "attestationRootCertificates entry"
+                ) from exc
+            try:
+                x509.load_der_x509_certificate(der)
+            except Exception as exc:  # noqa: BLE001 - malformed root cert
+                raise MdsError(
+                    "MDS3 metadata statement has invalid attestation root "
+                    "certificate"
+                ) from exc
+            attestation_roots_der.append(der)
         return {
             "aaguid": statement_aaguid,
             "description": str(metadata.get("description") or ""),
             "attestation_types": sorted(set(attestation_types)),
             "protocol_family": metadata.get("protocolFamily"),
             "schema_version": metadata.get("schemaVersion"),
-            "attestation_root_certificates": (
-                len(roots) if isinstance(roots, list) else 0
-            ),
+            "attestation_root_certificates": len(attestation_roots_der),
+            "attestation_root_certificates_der": attestation_roots_der,
             "attestation_certificate_key_identifiers": (
                 list(metadata.get("attestationCertificateKeyIdentifiers") or [])
                 if isinstance(
