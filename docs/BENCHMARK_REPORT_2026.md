@@ -2152,8 +2152,20 @@ balance.
 - Ruff clean on changed files; `tools/code_health.py --baseline
   docs/code_health_baseline.json` reports no regressions (debug-prints 40,
   long functions 15, long files 4, duplicate definitions 0, silent excepts 0).
-- Remote GitHub Actions CI evidence for this commit is recorded below after
-  the temporary draft PR validation run.
+- Remote GitHub Actions CI (commit `ed8de4d`, temporary draft PR
+  [#10](https://github.com/pmaero-byte/jambubrowser/pull/10), closed after
+  recording evidence):
+  - `test` workflow run
+    [50265902356](https://github.com/pmaero-byte/jambubrowser/actions/runs/50265902356)
+    — **all 7 jobs success**: Lint + format check, Frontend build + lint,
+    Backend tests on Python 3.10 / 3.11 / 3.12, Backend integration **27
+    passed** in 2.62 s, and Linux netns egress isolation + OAuth/TOTP (live)
+    job `155035728328`: egress **9 passed, 1 skipped** in 1.56 s and
+    OAuth/OIDC/TOTP/recovery/signup-reset/WebAuthn/key-provider/email-abuse
+    **56 passed** in 32.71 s (including both new AWS KMS tests).
+  - `Jambubrowser Audit` run
+    [50265902407](https://github.com/pmaero-byte/jambubrowser/actions/runs/50265902407)
+    — **success**.
 
 **Remaining limits.** AWS KMS is verified with an injected in-memory fake KMS
 client and mocked optional `boto3` module, not against live AWS KMS

@@ -42,8 +42,15 @@ All notable changes to Jambubrowser.
   rotation + JWKS grace, and CLI `status`. All OAuth suites
   (`tests/test_mcp_oauth_*.py`) **67 passed** in 13.74 s; full backend suite
   **3229 passed, 15 skipped, 0 failed** in 111.08 s; ruff clean on changed
-  files; code-health baseline gate passes unchanged. Docs updated in
-  `docs/MCP_REMOTE.md` and `docs/BENCHMARK_REPORT_2026.md` §33.
+  files; code-health baseline gate passes unchanged. Remote GitHub Actions on
+  commit `ed8de4d`
+  ([test run 50265902356](https://github.com/pmaero-byte/jambubrowser/actions/runs/50265902356))
+  passed **all 7 jobs** (Python 3.10/3.11/3.12, lint, frontend, integration
+  27 passed in 2.62 s, kernel job egress 9 passed/1 skipped in 1.56 s + OAuth
+  suites 56 passed in 32.71 s);
+  [Audit run 50265902407](https://github.com/pmaero-byte/jambubrowser/actions/runs/50265902407)
+  passed. Docs updated in `docs/MCP_REMOTE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §33.
 
 ### Added — OCSP response validation for attestation revocation (2026-12-17)
 
