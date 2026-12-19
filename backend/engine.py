@@ -110,6 +110,21 @@ async def start_subsystems() -> dict:
 
     tasks.append(safe_task(memory_audit(), "memory_audit"))
 
+    # Receipts webhook retry worker: drains durable archive webhook jobs.
+    # Inert unless jobs exist (and can be disabled with
+    # JAMBU_RECEIPTS_WEBHOOK_WORKER=0); a worker failure stays non-fatal.
+    try:
+        from backend.core.receipts_webhook import (
+            run_webhook_retry_loop,
+            webhook_retry_policy,
+        )
+        if webhook_retry_policy().get("worker_enabled"):
+            tasks.append(safe_task(
+                run_webhook_retry_loop(), "receipts_webhook_retry_worker",
+            ))
+    except Exception:
+        log.warning("receipts webhook retry worker failed to start", exc_info=True)
+
     # Audit monitor scheduler: runs due recurring audits with regression
     # alerting. Starts after a short delay so engine startup isn't racy.
     from backend.modules.audit_monitor import get_monitor_scheduler
@@ -425,6 +440,10 @@ from backend.routes.fingerprint import router as fingerprint_router
 from backend.routes.media import router as media_router
 from backend.routes.audit import router as audit_router
 from backend.routes.audit_monitors import router as audit_monitors_router
+from backend.routes.browser_control import (
+    mandates_router as browser_mandates_router,
+    webhook_router as browser_receipts_webhook_router,
+)
 from backend.routes.browser_sessions import (
     profiles_router as browser_profiles_router,
     receipts_router as browser_receipts_router,
@@ -492,6 +511,8 @@ app.include_router(audit_monitors_router)
 app.include_router(browser_sessions_router)
 app.include_router(browser_profiles_router)
 app.include_router(browser_receipts_router)
+app.include_router(browser_receipts_webhook_router)
+app.include_router(browser_mandates_router)
 app.include_router(browser_desktop_router)
 app.include_router(yaadhum_router)
 app.include_router(swarm_router)

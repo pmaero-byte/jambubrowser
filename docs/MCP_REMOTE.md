@@ -162,8 +162,12 @@ through the existing session rails:
   last blocked action (the Agent Browser pane renders it as an approval card),
   `browser_task` keeps the session open on approval refusal and can resume with
   `resume_session_id` + `approval_token`, and `browser_session_webmcp` accepts
-  `approval_token` (kind=`webmcp`). `JAMBU_MCP_PROFILE=core` exposes the
-  12-tool external-agent contract.
+  `approval_token` (kind=`webmcp`). `browser_session_open` accepts optional
+  `mandate_id` to bind the session to a capability-scoped team mandate.
+  `JAMBU_MCP_PROFILE=core` exposes the 12-tool external-agent contract.
+  Receipts archive pushes use a durable retry/dead-letter queue swept by the
+  engine worker; webhook/retry/archive/mandate management routes are
+  documented in `docs/BROWSER_SESSIONS.md`.
 
 Tests: `tests/test_browser_webmcp.py` covers normalization/bounds, approval
 and unknown-tool refusals, adapter fallback, MCP wrapper rendering, engine

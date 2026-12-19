@@ -4,6 +4,66 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Durable webhook retry/DLQ, team mandates and global archive dashboard (19 December 2026)
+
+- **Durable receipt-webhook retry queue + dead-letter (`backend/core/receipts_webhook.py`,
+  `backend/core/browser_schema.py`, `backend/routes/browser_control.py`,
+  `backend/engine.py`).** New SQLite table
+  `browser_receipt_webhook_jobs` (+ due index) stores one open job per
+  archive after a failed push: `attempts`, `max_attempts`,
+  `next_attempt_at` with exponential backoff
+  (`JAMBU_RECEIPTS_WEBHOOK_MAX_ATTEMPTS` default 6,
+  `JAMBU_RECEIPTS_WEBHOOK_RETRY_BASE_SECONDS` default 30,
+  `JAMBU_RECEIPTS_WEBHOOK_RETRY_MAX_SECONDS` default 3600), `last_error`,
+  `last_http_status`, `last_signature`, `delivered_at`. Exhausted jobs move to
+  `dead_letter`; success (manual or worker) marks them `delivered`.
+  `POST /browser/receipts/webhook/jobs/{id}/retry` resets attempts and retries
+  immediately; `GET /browser/receipts/webhook/status` (config state without
+  secrets, policy, queue counts), `GET /browser/receipts/webhook/jobs`
+  (filter status/archive/limit, 422 on bad filters), `DELETE .../jobs/{id}`
+  and `POST /browser/receipts/webhook/process` expose the queue. The engine
+  lifespan starts a sweep worker (`JAMBU_RECEIPTS_WEBHOOK_WORKER=0` disables;
+  `JAMBU_RECEIPTS_WEBHOOK_RETRY_INTERVAL` default 30 s) that drains due jobs.
+  Archive prune/delete remove orphan/expired jobs. Tests cover backoff,
+  due processing, dead-letter, requeue, archive deletion cleanup, worker
+  disable, and forbidden webhook config.
+- **Capability-scoped team mandates (`backend/core/browser_mandates.py`,
+  `backend/core/browser_schema.py`, `backend/routes/browser_control.py`,
+  `backend/modules/browser_agent.py`, `browser_agent_service.py`,
+  `backend/mcp_tools/browser_sessions.py`).** New SQLite table
+  `browser_mandates` (name, optional team_id, origins, capabilities,
+  max/used actions, require_approval, expiry, active/revoked timestamps).
+  Origins are normalized host/domain suffixes (wildcards rejected);
+  capabilities are `navigate/click/type/upload/download/evaluate/api/webmcp`.
+  `POST /browser/mandates` (admin-key protected; validates inputs/team/expiry)
+  creates, `GET /browser/mandates` / `GET /{id}` read with live status
+  (`active/expired/exhausted/revoked` + remaining actions) and
+  `POST /{id}/revoke` revokes immediately. `POST /browser/sessions` accepts
+  `mandate_id` (MCP `browser_session_open` too): requested allow_domains must
+  fit the mandate origins, `require_approval` is inherited, session info
+  exposes live mandate state, and every mutating action/flow step/act batch/
+  webmcp call checks and atomically consumes the budget once (refusal reasons
+  `mandate_not_found|revoked|expired|capability|origin|limit`, recorded as
+  blocked receipts). Tests cover CRUD/validation, enforcement, revocation,
+  expiry, budget, flow single-consumption and HTTP admin gating.
+- **Global archive dashboard + mandates UI (`ReceiptsArchivePanel.tsx`,
+  `MandatePanel.tsx`, `AgentBrowserPane.tsx`).** Agent Browser adds **Archive**
+  (lists all archives across sessions, queue/policy status, per-archive
+  NDJSON/CEF/JSON export, push/delete, prune, process-due, retry/dead-letter
+  jobs) and **Mandates** (shared admin key, create/revoke/use mandatory binding
+  for next session) tabs. Vitest covers both panels plus wiring; frontend
+  **520 passed** in 53 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build
+  success.
+- **Local evidence.** Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3304 passed, 18 skipped, 0 failed** in 132.13 s. Docs generator
+  wrote `docs/MCP_TOOLS.md` (60 tools in full; core default 12); code-health
+  baseline no regressions; Ruff clean on changed/new files. Docs updated in
+  `README.md`, `SECURITY.md`, `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`,
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
+  `docs/BENCHMARK_REPORT_2026.md` §46.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — Receipt archive retention/rotation and signed SIEM webhook push (19 December 2026)
 
 - **Retention/rotation policy (`backend/core/receipts_archive.py`,

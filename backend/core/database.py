@@ -919,6 +919,9 @@ def _schema_evidence(cursor: sqlite3.Cursor) -> None:
         "CREATE INDEX IF NOT EXISTS idx_browser_receipt_archives "
         "ON browser_receipt_archives(created_at DESC)"
     )
+    from backend.core.browser_schema import ensure_browser_control_tables
+
+    ensure_browser_control_tables(cursor)
 
 
 def _schema_decentralized(cursor: sqlite3.Cursor) -> None:

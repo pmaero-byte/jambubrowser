@@ -31,7 +31,15 @@ GET  /browser/receipts/archives/{id}                   # snapshot metadata + rec
 POST /browser/receipts/archives/prune                 # apply retention days + max-row rotation
 POST /browser/receipts/archives/{id}/push?force=…     # push archive to signed SIEM webhook / retry
 GET  /browser/receipts/archives/{id}/export?format=…   # export archived snapshot (NDJSON/CEF/JSON)
-DELETE /browser/receipts/archives/{id}                 # delete one archive snapshot
+DELETE /browser/receipts/archives/{id}                 # delete one archive snapshot (+ its webhook jobs)
+GET  /browser/receipts/webhook/status                  # webhook config state (no secrets), policy + queue counts
+GET  /browser/receipts/webhook/jobs?status=&archive_id= # durable retry/dead-letter jobs
+POST /browser/receipts/webhook/jobs/{id}/retry         # reset attempts + attempt delivery now
+DELETE /browser/receipts/webhook/jobs/{id}             # delete one retry/dead-letter job
+POST /browser/receipts/webhook/process?limit=20        # deliver currently-due jobs now (worker also runs in engine)
+GET/POST /browser/mandates                             # list / create capability-scoped team mandates (POST admin key)
+GET  /browser/mandates/{id}                            # mandate + live status/remaining actions
+POST /browser/mandates/{id}/revoke                     # revoke immediately (admin key)
 POST /browser/sessions/{id}/webmcp/call               # optional approval_token (kind=webmcp)
 DELETE /browser/sessions/{id}
 ```
@@ -159,7 +167,19 @@ For inbound webhook push, set `JAMBU_RECEIPTS_WEBHOOK_URL` (HTTPS required unles
 - Retention/rotation: archive creation applies `JAMBU_RECEIPTS_ARCHIVE_RETENTION_DAYS`
   (default 90, 0 disables age expiry) and `JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS`
   (default 10000, 0 disables count rotation); `POST /browser/receipts/archives/prune`
-  returns the removed-row counts.
+  returns the removed-row counts and deletes orphaned/expired webhook jobs.
+- Durable retry queue / DLQ: failed pushes create/update one job per archive
+  in `browser_receipt_webhook_jobs` (`retrying` with exponential backoff, or
+  `dead_letter` after `JAMBU_RECEIPTS_WEBHOOK_MAX_ATTEMPTS` default 6; backoff
+  `JAMBU_RECEIPTS_WEBHOOK_RETRY_BASE_SECONDS` default 30 × 2^(attempt-1) capped
+  at `JAMBU_RECEIPTS_WEBHOOK_RETRY_MAX_SECONDS` default 3600). Successful manual
+  or worker delivery marks the job `delivered`; operator retry via
+  `POST /browser/receipts/webhook/jobs/{id}/retry` resets attempts and retries
+  immediately. The engine lifespan starts a sweep worker
+  (`JAMBU_RECEIPTS_WEBHOOK_WORKER=0` disables, interval
+  `JAMBU_RECEIPTS_WEBHOOK_RETRY_INTERVAL` default 30 s) that drains due jobs;
+  `GET /browser/receipts/webhook/status` and `/webhook/jobs` expose config
+  state (no secrets), queue counts and job errors.
 
 The pane also has a **Receipts** tab (`SessionReceiptsPanel.tsx`): it shows
 the full chain status/genesis/head/Merkle root and recent steps, signs an
@@ -167,7 +187,18 @@ Ed25519 evidence bundle (`POST /evidence`), anchors the payload hash
 (`POST /evidence/anchor`), archives an immutable snapshot
 (`POST /receipts/archive`), pushes that archive to the signed SIEM webhook
 (`POST /browser/receipts/archives/{id}/push`) and offers NDJSON/CEF/JSON SIEM
-export links.
+export links. A global **Archive** tab (`ReceiptsArchivePanel.tsx`) lists
+every archived snapshot across sessions, exposes per-archive export links,
+prune/process-due controls, push/delete actions and the retry/dead-letter job
+queue with per-job Retry. A **Mandates** tab (`MandatePanel.tsx`) lists/
+creates/revokes team mandates and selects one for the next Agent Browser
+session; sessions opened with `mandate_id` inherit `require_approval` when the
+mandate requires it, and every mutating action (navigate/click/type/upload/
+download/evaluate/api/webmcp, including flow steps and batches) checks and
+atomically consumes the mandate budget. Refusal reasons:
+`mandate_not_found`, `mandate_revoked`, `mandate_expired`,
+`mandate_capability`, `mandate_origin`, `mandate_limit` (all recorded as
+blocked receipts).
 Anchors on the default MeshPay mock transport are labelled "offline mock (no
 external chain transaction)"; configuring `JAMBU_MESHPAY_CLUSTER` +
 `JAMBU_MESHPAY_KEYPAIR` uses the Solana memo program and shows the explorer

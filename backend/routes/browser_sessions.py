@@ -99,6 +99,9 @@ class OpenRequest(ViewportOptions):
     storage_state: Optional[dict] = None
     profile: Optional[str] = None
     context_options: Optional[dict] = None
+    # Optional capability-scoped team mandate; requested allow_domains must
+    # fit inside the mandate's origins and every mutating action consumes it.
+    mandate_id: Optional[int] = None
 
     @validator("allow_domains")
     def validate_domains(cls, v):
@@ -368,6 +371,7 @@ async def open_session(req: OpenRequest):
             profile=req.profile,
             context_options=context_options,
             sync_to_greenwich_memory=req.sync_to_greenwich_memory,
+            mandate_id=req.mandate_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"reason": "invalid_viewport",

@@ -3145,3 +3145,77 @@ webhook secrets live in env/file. External anchoring remains mock by default;
 live Solana needs cluster + keypair + `solders`. Real-model `browser_task`
 pass@1 remains blocked by provider HTTP 402 insufficient balance and
 live-service tests skip without repository secrets.
+
+## 46. Durable webhook retry/DLQ, team mandates and global archive dashboard (19 December 2026)
+
+**What was added.**
+
+- **Durable receipt-webhook retry queue + DLQ.** New SQLite table
+  `browser_receipt_webhook_jobs` (+ `idx_browser_receipt_webhook_jobs_due`)
+  created via `backend/core/browser_schema.py`. Failed signed pushes enqueue
+  one open job per archive with exponential backoff
+  (`JAMBU_RECEIPTS_WEBHOOK_MAX_ATTEMPTS` default 6,
+  `JAMBU_RECEIPTS_WEBHOOK_RETRY_BASE_SECONDS` default 30,
+  `JAMBU_RECEIPTS_WEBHOOK_RETRY_MAX_SECONDS` default 3600); exhausted jobs
+  become `dead_letter`, successful delivery marks them `delivered` with
+  signature/timestamp. `POST /browser/receipts/webhook/jobs/{id}/retry` resets
+  attempts and delivers immediately; `GET /browser/receipts/webhook/status`
+  returns config state (no secrets), policy and queue counts;
+  `GET /browser/receipts/webhook/jobs` filters status/archive/limit (422 on
+  bad filters); `DELETE /browser/receipts/webhook/jobs/{id}` removes a job;
+  `POST /browser/receipts/webhook/process` drains due jobs now. The engine
+  lifespan starts a sweep worker (`JAMBU_RECEIPTS_WEBHOOK_WORKER=0` disables;
+  interval `JAMBU_RECEIPTS_WEBHOOK_RETRY_INTERVAL` default 30 s). Retention
+  prune and archive delete remove orphan/expired jobs. `push_archive_webhook`
+  still records every attempt on the archive row; failures never claim
+  delivery.
+- **Capability-scoped team mandates.** New SQLite table `browser_mandates` and
+  `backend/core/browser_mandates.py`: normalized origin allowlist (wildcards
+  rejected), capability subset (`navigate/click/type/upload/download/evaluate/
+  api/webmcp`), atomic per-action budget, optional expiry, approval
+  requirement, revocation and optional team linkage. Admin-key-protected
+  `POST /browser/mandates` and `POST /browser/mandates/{id}/revoke` live in
+  `backend/routes/browser_control.py` (also webhook queue routes) so
+  `browser_sessions.py` stays under the code-health long-file threshold.
+  `POST /browser/sessions` and MCP `browser_session_open` accept `mandate_id`:
+  requested allow_domains must fit mandate origins, approval requirement is
+  inherited, `info()` exposes live mandate state, and every mutating action,
+  flow step, act batch item, upload/download/evaluate/api and WebMCP call
+  checks and consumes the mandate exactly once. Refusals
+  (`mandate_not_found`, `mandate_revoked`, `mandate_expired`,
+  `mandate_capability`, `mandate_origin`, `mandate_limit`) are blocked
+  receipts and machine-readable 403 reasons.
+- **Global archive dashboard + mandate management UI.** New
+  `ReceiptsArchivePanel.tsx` (Archive tab) lists archives across sessions,
+  webhook status/policy/queue stats, per-archive NDJSON/CEF/JSON exports,
+  push/delete, prune, process-due and retry/dead-letter jobs with per-job
+  retry. New `MandatePanel.tsx` (Mandates tab) shares the in-memory admin key,
+  lists statuses/budget/origins/capabilities, creates with TTL/team/note,
+  revokes, and binds the next session to a mandate; `AgentBrowserPane` adds
+  both tabs and sends `mandate_id` on session open. Vitest covers both panels.
+- **Tests + local evidence.** New `tests/test_browser_mandates.py` (8 tests:
+  CRUD/validation, session scope validation, enforcement/budget/revocation/
+  expiry/flow single-consumption, HTTP admin gating/CRUD/open rejection);
+  `tests/test_receipts_archive.py` grows with backoff/DLQ/requeue/processor/
+  worker-disable coverage; HTTP test covers webhook status/jobs/process/retry/
+  delete routes; schema test pins the new table/index; engine lifespan test
+  still passes with the new worker task. Full backend suite (excl. live e2e /
+  real-LLM / search / socks): **3304 passed, 18 skipped, 0 failed** in
+  132.13 s. Frontend **520 passed** in 53 files, `tsc --noEmit` clean, ESLint
+  0 errors, Vite build success. Docs generator wrote `docs/MCP_TOOLS.md` (60
+  tools in full profile; shipped default core = 12). Code-health baseline no
+  regressions (database/routes split kept both under 1500 LOC); Ruff clean on
+  changed/new Python files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Queue/retry state is local SQLite with a single
+in-process sweep loop (no distributed claim/lease or WORM/object-lock storage,
+no per-attempt history table beyond archive row + job last error); webhook
+retries resend the full snapshot. Mandates are enforced single-node in SQLite,
+`team_id` is a validated link only (no per-member RBAC/authz layer yet), and
+the action budget counts mutating attempts before dispatch. External anchoring
+still defaults to the labelled mock; live Solana needs
+`JAMBU_MESHPAY_CLUSTER` + funded keypair + `solders`. Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance and live-service tests skip without repository secrets.

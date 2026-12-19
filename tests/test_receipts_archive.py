@@ -258,3 +258,97 @@ def test_signed_webhook_push_delivery_retry_and_failures(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_webhook_retry_queue_backoff_dead_letter_and_delivery(tmp_path, monkeypatch):
+    import asyncio
+
+    from backend.core import database
+    from backend.core import receipts_webhook as rw
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "archive-queue.db"))
+    server, url = _start_webhook_server()
+    _Hook.requests = []
+    _Hook.status = 503
+    try:
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_URL", url)
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_SECRET", "hook-secret")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_ALLOW_HTTP", "1")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_RETRY_BASE_SECONDS", "10")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_RETRY_MAX_SECONDS", "25")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_MAX_ATTEMPTS", "3")
+        policy = rw.webhook_retry_policy()
+        assert policy["max_attempts"] == 3
+        assert policy["base_delay_seconds"] == 10.0
+        assert policy["max_delay_seconds"] == 25.0
+
+        meta = archive.archive_receipts("bs-queue", _receipts())
+        aid = meta["id"]
+        t0 = 1_700_000_000.0
+        monkeypatch.setattr(rw.time, "time", lambda: t0)
+        failed = asyncio.run(rw.push_archive_webhook(aid))
+        assert failed["delivered"] is False and failed["http_status"] == 503
+        job = failed["job"]
+        assert job["status"] == "retrying" and job["attempts"] == 1
+        assert job["next_attempt_at"] == t0 + 10
+        assert job["last_http_status"] == 503
+        assert "HTTP 503" in job["last_error"]
+        stats = rw.webhook_queue_stats()
+        assert stats["retrying"] == 1 and stats["open"] == 1
+
+        # Not due yet: processor does nothing.
+        early = asyncio.run(rw.process_due_webhook_jobs(now=t0 + 9))
+        assert early["processed"] == 0 and early["configured"] is True
+
+        # Due and receiver recovered: delivers, marks archive + job delivered.
+        _Hook.status = 200
+        due = asyncio.run(rw.process_due_webhook_jobs(now=t0 + 10))
+        assert due["processed"] == 1 and due["delivered"] == 1
+        assert archive.get_receipt_archive(aid)["webhook_status"] == "delivered"
+        stored_job = rw.get_webhook_job(job["id"])
+        assert stored_job["status"] == "delivered"
+        assert stored_job["delivered_at"] is not None
+        assert stored_job["last_signature"]
+
+        # Failures back off exponentially and then dead-letter at max_attempts.
+        meta2 = archive.archive_receipts("bs-queue-2", _receipts())
+        aid2 = meta2["id"]
+        _Hook.status = 500
+        first = asyncio.run(rw.push_archive_webhook(aid2))
+        assert first["job"]["next_attempt_at"] == t0 + 10
+        second = asyncio.run(rw.push_archive_webhook(aid2, force=True))
+        assert second["job"]["attempts"] == 2
+        assert second["job"]["next_attempt_at"] == t0 + 20  # capped backoff 20
+        third = asyncio.run(rw.push_archive_webhook(aid2, force=True))
+        assert third["job"]["status"] == "dead_letter"
+        assert third["job"]["attempts"] == 3
+        stats = rw.webhook_queue_stats()
+        assert stats["dead_letter"] == 1 and stats["delivered"] == 1
+        assert rw.list_webhook_jobs(status="dead_letter")[0]["id"] == third["job"]["id"]
+        assert rw.list_webhook_jobs(status="bogus") == []
+
+        # Dead-letter jobs are not picked up by the automatic sweep.
+        skipped = asyncio.run(rw.process_due_webhook_jobs(now=t0 + 10_000))
+        assert skipped["processed"] == 0
+
+        # Operator requeue resets attempts then delivers.
+        reset = rw.reset_webhook_job(third["job"]["id"], now=t0 + 100)
+        assert reset["status"] == "retrying" and reset["attempts"] == 0
+        _Hook.status = 200
+        requeued = asyncio.run(rw.process_due_webhook_jobs(now=t0 + 100))
+        assert requeued["processed"] == 1 and requeued["delivered"] == 1
+        assert rw.get_webhook_job(third["job"]["id"])["status"] == "delivered"
+
+        # Deleting an archive removes its jobs; unknown jobs return None/False.
+        archive.delete_receipt_archive(aid2)
+        assert rw.get_webhook_job(third["job"]["id"]) is None
+        assert rw.reset_webhook_job(999_999) is None
+        assert rw.delete_webhook_job(999_999) is False
+
+        # Worker disabled returns immediately (no polling leak in tests).
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_WORKER", "0")
+        assert rw.webhook_retry_policy()["worker_enabled"] is False
+        asyncio.run(asyncio.wait_for(rw.run_webhook_retry_loop(), timeout=1.0))
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -291,7 +291,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '', profile: str = '')
+browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '', profile: str = '', mandate_id: int = 0)
 ```
 
 **Description**
@@ -309,6 +309,9 @@ Args:
         outbound network.
     profile: Optional named encrypted profile to seed storage_state
         (cookies/localStorage) at context creation.
+    mandate_id: Optional capability-scoped team mandate id (0 = none).
+        When set, allow_domains must fit the mandate origins and every
+        mutating action consumes its action budget / checks capability.
 
 ### `browser_session_profile`
 

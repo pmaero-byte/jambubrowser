@@ -103,6 +103,8 @@ def prune_receipt_archives(now: Optional[float] = None) -> dict[str, Any]:
     cutoff = (time.time() if now is None else float(now)) - days * 86400
     removed_expired = 0
     removed_over = 0
+    removed_orphan_jobs = 0
+    removed_expired_jobs = 0
     with get_db() as conn:
         if days > 0:
             cur = conn.execute(
@@ -118,11 +120,25 @@ def prune_receipt_archives(now: Optional[float] = None) -> dict[str, Any]:
                 (max_rows,),
             )
             removed_over = max(0, cur.rowcount)
+        cur = conn.execute(
+            "DELETE FROM browser_receipt_webhook_jobs WHERE archive_id NOT IN ("
+            " SELECT id FROM browser_receipt_archives)"
+        )
+        removed_orphan_jobs = max(0, cur.rowcount)
+        if days > 0:
+            cur = conn.execute(
+                "DELETE FROM browser_receipt_webhook_jobs WHERE status IN"
+                " ('delivered', 'dead_letter') AND updated_at < ?",
+                (cutoff,),
+            )
+            removed_expired_jobs = max(0, cur.rowcount)
         conn.commit()
     return {
         "removed_expired": removed_expired,
         "removed_over_limit": removed_over,
         "removed": removed_expired + removed_over,
+        "removed_orphan_jobs": removed_orphan_jobs,
+        "removed_expired_jobs": removed_expired_jobs,
         "retention_days": days,
         "max_rows": max_rows,
     }
@@ -199,12 +215,16 @@ def list_receipt_archives(
 
 
 def delete_receipt_archive(archive_id: int) -> bool:
-    """Delete one archive row; returns False when it did not exist."""
+    """Delete one archive row and its webhook jobs; False when absent."""
     from backend.core.database import get_db
 
     with get_db() as conn:
         cur = conn.execute(
             "DELETE FROM browser_receipt_archives WHERE id = ?",
+            (int(archive_id),),
+        )
+        conn.execute(
+            "DELETE FROM browser_receipt_webhook_jobs WHERE archive_id = ?",
             (int(archive_id),),
         )
         conn.commit()

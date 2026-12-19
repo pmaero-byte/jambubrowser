@@ -14,7 +14,8 @@ from backend.mcp_tools import _shared
 
 
 async def browser_session_open(allow_domains: str, require_approval: bool = True,
-                               network_mode: str = "", profile: str = "") -> str:
+                               network_mode: str = "", profile: str = "",
+                               mandate_id: int = 0) -> str:
     """
     Open an isolated browser session for agent-driven work, restricted to a
     domain allowlist. Navigations outside it are refused; irreversible-looking
@@ -29,6 +30,9 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
             outbound network.
         profile: Optional named encrypted profile to seed storage_state
             (cookies/localStorage) at context creation.
+        mandate_id: Optional capability-scoped team mandate id (0 = none).
+            When set, allow_domains must fit the mandate origins and every
+            mutating action consumes its action budget / checks capability.
     """
     domains = [d.strip() for d in (allow_domains or "").split(",") if d.strip()]
     if not domains:
@@ -40,13 +44,23 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
         payload["network_mode"] = network_mode.strip().lower()
     if profile:
         payload["profile"] = profile.strip()
+    if mandate_id:
+        payload["mandate_id"] = int(mandate_id)
     result = await _shared.call_engine("POST", "/browser/sessions", payload, timeout=60.0)
     if "error" in result:
         return f"Session open failed: {result['error']}"
+    mandate = result.get("mandate")
+    mandate_line = ""
+    if isinstance(mandate, dict):
+        mandate_line = (
+            f"\n- mandate: #{mandate.get('id')} {mandate.get('name')} "
+            f"({mandate.get('status')}, {mandate.get('remaining_actions')} actions left)"
+        )
     return (
         f"Session {result['session_id']} open\n"
         f"- allowlisted: {', '.join(result['allow_domains'])}\n"
-        f"- approval required: {result['require_approval']}\n"
+        f"- approval required: {result['require_approval']}"
+        f"{mandate_line}\n"
         f"- snapshot next: browser_session_snapshot"
     )
 

@@ -248,6 +248,17 @@ JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS=10000     # 0 disables count rotation
 # JAMBU_RECEIPTS_WEBHOOK_SECRET=  # or JAMBU_RECEIPTS_WEBHOOK_SECRET_FILE
 # JAMBU_RECEIPTS_WEBHOOK_TIMEOUT=10.0
 # JAMBU_RECEIPTS_WEBHOOK_ALLOW_HTTP=0  # 1 only for a local HTTP receiver
+# Durable webhook retry queue / DLQ + engine sweep worker
+# JAMBU_RECEIPTS_WEBHOOK_MAX_ATTEMPTS=6
+# JAMBU_RECEIPTS_WEBHOOK_RETRY_BASE_SECONDS=30
+# JAMBU_RECEIPTS_WEBHOOK_RETRY_MAX_SECONDS=3600
+# JAMBU_RECEIPTS_WEBHOOK_RETRY_INTERVAL=30
+# JAMBU_RECEIPTS_WEBHOOK_WORKER=1  # 0 disables the background sweep worker
+
+# Team mandates (capability-scoped origins/caps/action budget/expiry/revocation)
+# Managed in the Agent Browser Mandates tab or /browser/mandates (POST/revoke
+# need X-Admin-Api-Key = JAMBU_ADMIN_API_KEY); pass mandate_id when opening a
+# session. Every denied action is a mandate_* refusal with a blocked receipt.
 
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis

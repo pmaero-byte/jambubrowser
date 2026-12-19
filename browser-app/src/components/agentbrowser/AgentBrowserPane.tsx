@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { Button } from "../ui/button";
 import {
   Activity,
+  Archive,
   CircleAlert,
   Globe,
   Loader2,
@@ -14,9 +15,12 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  Users,
 } from "lucide-react";
 import { createWebSocket, localFetch, localFetchStream } from "../../utils/api";
 import { SessionReceiptsPanel } from "./SessionReceiptsPanel";
+import { ReceiptsArchivePanel } from "./ReceiptsArchivePanel";
+import { MandatePanel } from "./MandatePanel";
 import {
   type AxNode,
   type PendingApproval,
@@ -86,7 +90,10 @@ export function AgentBrowserPane() {
   >(null);
   const [adminKey, setAdminKey] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
-  const [rightTab, setRightTab] = useState<"ax" | "receipts">("ax");
+  const [selectedMandateId, setSelectedMandateId] = useState<number | null>(null);
+  const [rightTab, setRightTab] = useState<
+    "ax" | "receipts" | "archives" | "mandates"
+  >("ax");
 
   const wsRef = useRef<WebSocket | null>(null);
   const sseAbortRef = useRef<AbortController | null>(null);
@@ -320,6 +327,7 @@ export function AgentBrowserPane() {
         allow_private: true, // localhost dev servers + local daemons
         scrub_pii: true, // page text is untrusted input to the model
         network_mode: networkMode,
+        ...(selectedMandateId !== null ? { mandate_id: selectedMandateId } : {}),
       }),
     });
     if (!res.ok) {
@@ -330,7 +338,7 @@ export function AgentBrowserPane() {
     setSessionId(body.session_id);
     sessionRef.current = body.session_id;
     return body.session_id;
-  }, [networkMode]);
+  }, [networkMode, selectedMandateId]);
 
   const navigate = useCallback(
     async (raw: string) => {
@@ -582,6 +590,14 @@ export function AgentBrowserPane() {
               {pageTitle}
             </span>
           )}
+          {selectedMandateId !== null && (
+            <span
+              className="rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] text-primary"
+              title="Team mandate applied to the next session"
+            >
+              mandate #{selectedMandateId}
+            </span>
+          )}
           {sessionId && (
             <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
               {sessionId}
@@ -814,25 +830,25 @@ export function AgentBrowserPane() {
 
         {/* agent view */}
         <div className="flex w-[340px] shrink-0 flex-col border-l border-border">
-          <div className="flex items-center gap-1.5 border-b border-border bg-card/30 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-1 border-b border-border bg-card/30 px-3 py-2">
             <button
               type="button"
               aria-pressed={rightTab === "ax"}
               onClick={() => setRightTab("ax")}
-              className={`rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
                 rightTab === "ax"
                   ? "bg-muted text-foreground"
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
               <ScanSearch size={12} className="mr-1 inline" />
-              AX tree
+              AX
             </button>
             <button
               type="button"
               aria-pressed={rightTab === "receipts"}
               onClick={() => setRightTab("receipts")}
-              className={`rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
                 rightTab === "receipts"
                   ? "bg-muted text-foreground"
                   : "text-muted-foreground hover:text-foreground"
@@ -841,8 +857,40 @@ export function AgentBrowserPane() {
               <ShieldCheck size={12} className="mr-1 inline" />
               Receipts
             </button>
+            <button
+              type="button"
+              aria-pressed={rightTab === "archives"}
+              onClick={() => setRightTab("archives")}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                rightTab === "archives"
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Archive size={12} className="mr-1 inline" />
+              Archive
+            </button>
+            <button
+              type="button"
+              aria-pressed={rightTab === "mandates"}
+              onClick={() => setRightTab("mandates")}
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+                rightTab === "mandates"
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Users size={12} className="mr-1 inline" />
+              Mandates
+            </button>
             <span className="ml-auto text-[10px] text-muted-foreground">
-              {rightTab === "ax" ? `${axNodes.length} refs` : "evidence"}
+              {rightTab === "ax"
+                ? `${axNodes.length} refs`
+                : rightTab === "receipts"
+                  ? "evidence"
+                  : rightTab === "archives"
+                    ? "global"
+                    : "policy"}
             </span>
           </div>
 
@@ -971,6 +1019,23 @@ export function AgentBrowserPane() {
           {rightTab === "receipts" && (
             <div className="min-h-0 flex-1 overflow-auto">
               <SessionReceiptsPanel sessionId={sessionId} />
+            </div>
+          )}
+
+          {rightTab === "archives" && (
+            <div className="min-h-0 flex-1 overflow-auto">
+              <ReceiptsArchivePanel />
+            </div>
+          )}
+
+          {rightTab === "mandates" && (
+            <div className="min-h-0 flex-1 overflow-auto">
+              <MandatePanel
+                adminKey={adminKey}
+                onAdminKeyChange={setAdminKey}
+                selectedMandateId={selectedMandateId}
+                onSelectMandate={setSelectedMandateId}
+              />
             </div>
           )}
         </div>

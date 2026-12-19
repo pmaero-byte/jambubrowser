@@ -607,17 +607,73 @@ class TestRoutes:
         assert no_hook.status_code == 409
         assert no_hook.json()["detail"]["reason"] == "webhook_not_configured"
 
+        hook_status = client.get("/browser/receipts/webhook/status")
+        assert hook_status.status_code == 200
+        assert hook_status.json()["configured"] is False
+        assert hook_status.json()["queue"]["total"] == 0
+        assert hook_status.json()["policy"]["max_attempts"] == 6
+        empty_jobs = client.get("/browser/receipts/webhook/jobs")
+        assert empty_jobs.status_code == 200 and empty_jobs.json()["count"] == 0
+        assert client.get(
+            "/browser/receipts/webhook/jobs", params={"status": "bogus"},
+        ).status_code == 422
+        assert client.get(
+            "/browser/receipts/webhook/jobs", params={"limit": 0},
+        ).status_code == 422
+        sweep = client.post("/browser/receipts/webhook/process")
+        assert sweep.status_code == 200 and sweep.json()["configured"] is False
+
+        from backend.core.receipts_webhook import schedule_webhook_retry
+
+        queued_job = schedule_webhook_retry(aid, error="temporary outage")
+        listed_jobs = client.get("/browser/receipts/webhook/jobs")
+        assert listed_jobs.status_code == 200
+        assert listed_jobs.json()["count"] == 1
+        assert listed_jobs.json()["queue"]["open"] == 1
+        assert listed_jobs.json()["jobs"][0]["status"] == "retrying"
+
+        # Unconfigured retry fails closed with 409; unknown job is 404.
+        no_retry = client.post(
+            f"/browser/receipts/webhook/jobs/{queued_job['id']}/retry",
+        )
+        assert no_retry.status_code == 409
+        assert no_retry.json()["detail"]["reason"] == "webhook_not_configured"
+        assert client.post("/browser/receipts/webhook/jobs/999999/retry").status_code == 404
+
         async def fake_push(archive_id, force=False):
+            from backend.core.receipts_webhook import mark_webhook_job_delivered
+
+            mark_webhook_job_delivered(archive_id, signature="sig123")
             return {"archive_id": archive_id, "delivered": True,
                     "status": "delivered", "signature": "sig123"}
 
         monkeypatch.setattr(
             "backend.core.receipts_webhook.push_archive_webhook", fake_push,
         )
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_URL", "https://siem.example/hook")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_SECRET", "hook-secret")
+        configured_status = client.get("/browser/receipts/webhook/status")
+        assert configured_status.status_code == 200
+        assert configured_status.json()["configured"] is True
+        retried = client.post(
+            f"/browser/receipts/webhook/jobs/{queued_job['id']}/retry",
+        )
+        assert retried.status_code == 200
+        assert retried.json()["delivered"] is True
+        assert retried.json()["job"]["status"] == "delivered"
+        assert retried.json()["job"]["last_signature"] == "sig123"
+
         pushed = client.post(f"/browser/receipts/archives/{aid}/push")
         assert pushed.status_code == 200
         assert pushed.json()["delivered"] is True
         assert pushed.json()["signature"] == "sig123"
+
+        doomed_job = schedule_webhook_retry(aid, error="dlq sample")
+        deleted_job = client.delete(f"/browser/receipts/webhook/jobs/{doomed_job['id']}")
+        assert deleted_job.status_code == 200 and deleted_job.json()["deleted"] is True
+        assert client.delete(
+            f"/browser/receipts/webhook/jobs/{doomed_job['id']}",
+        ).status_code == 404
 
         explicit = client.post(f"/browser/sessions/{sid}/receipts/archive")
         assert explicit.status_code == 200

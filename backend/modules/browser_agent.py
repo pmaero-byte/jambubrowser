@@ -50,6 +50,7 @@ from backend.core.approval import (
     verify_approval_token,
     webmcp_operation,
 )
+from backend.core.browser_mandates import MandateError, capability_for_action
 from backend.core.receipt_chain import compute_step_hash, verify_receipt_chain
 from backend.core.security import is_safe_url
 from backend.modules.browser_debug import (
@@ -117,6 +118,8 @@ _FLOW_BLOCKED_REASONS = frozenset({
     "blocked_domain", "blocked_protocol", "unsafe_url",
     "unknown_ref", "invalid_target", "human_takeover", "upload_path_denied",
     "invalid_step", "target_required", "invalid_action", "egress_policy",
+    "mandate_not_found", "mandate_revoked", "mandate_expired",
+    "mandate_capability", "mandate_origin", "mandate_limit",
 })
 
 
@@ -124,6 +127,11 @@ _FLOW_BLOCKED_REASONS = frozenset({
 # pre-approve a concurrent request running against the same session.
 _PREAPPROVED_STEP: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "jambu_preapproved_step", default=False,
+)
+# Set while a flow step has already been mandate-checked so nested navigate/act
+# calls do not consume the same action twice.
+_MANDATE_STEP_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "jambu_mandate_step_active", default=False,
 )
 _PENDING_APPROVAL_REASONS = frozenset({
     "approval_required", "approval_invalid", "approval_expired",
@@ -479,6 +487,7 @@ class BrowserAgentSession:
         allow_private: bool = False,
         created_at: Optional[float] = None,
         artifacts_dir: Optional[str] = None,
+        mandate: Optional[dict] = None,
     ):
         if not allow_domains:
             raise ValueError("allow_domains must be non-empty (fail closed)")
@@ -487,6 +496,14 @@ class BrowserAgentSession:
         self.network_policy = getattr(page, "network_policy", None)
         self.allow_domains = [d.strip() for d in allow_domains if d.strip()]
         self.require_approval = require_approval
+        # Capability-scoped team mandate attached at open; every mutating
+        # action checks/consumes it through ``_enforce_mandate``.
+        self.mandate_id: Optional[int] = (
+            mandate.get("id") if isinstance(mandate, dict) else None
+        )
+        self.mandate_name: str = (
+            str(mandate.get("name") or "") if isinstance(mandate, dict) else ""
+        )
         self.scrub_pii = scrub_pii
         # Local dev testing: permit loopback/private hosts, but only for hosts
         # that also appear in the explicit allowlist (both gates must agree).
@@ -679,6 +696,60 @@ class BrowserAgentSession:
         self.pending_approval = None
         self._pending_operation = None
 
+    def mandate_info(self) -> Optional[dict[str, Any]]:
+        """Live mandate state for session info/UI (None when unbound)."""
+        if not self.mandate_id:
+            return None
+        try:
+            from backend.core.browser_mandates import get_mandate
+
+            mandate = get_mandate(self.mandate_id)
+        except Exception:
+            log.debug("mandate lookup failed", exc_info=True)
+            return {
+                "id": self.mandate_id, "name": self.mandate_name,
+                "status": "unavailable",
+            }
+        if mandate is None:
+            return {
+                "id": self.mandate_id, "name": self.mandate_name,
+                "status": "missing",
+            }
+        return mandate
+
+    def _enforce_mandate(
+        self, action: str, *, capability: Optional[str] = None,
+        url: str = "", ref: str = "",
+    ) -> None:
+        """Check and consume one action against the session mandate, if bound.
+
+        Raised ``SessionRefused`` reasons are ``mandate_*``; callers record the
+        blocked receipt. Read-only actions (no capability mapping) are free.
+        Nested calls made while a flow step is already checked are skipped via
+        ``_MANDATE_STEP_ACTIVE`` so each action consumes exactly once.
+        """
+        if not self.mandate_id or _MANDATE_STEP_ACTIVE.get():
+            return
+        cap = capability if capability is not None else capability_for_action(action)
+        if not cap:
+            return
+        target_url = (url or "").strip()
+        if not target_url and ref:
+            element = self.catalog.get(ref)
+            href = str((element or {}).get("href") or "").strip()
+            if href.startswith(("http://", "https://")):
+                target_url = href
+        if not target_url:
+            target_url = self.last_url or ""
+        try:
+            from backend.core.browser_mandates import consume_mandate_action
+
+            consume_mandate_action(
+                int(self.mandate_id), cap, target_url=target_url,
+            )
+        except MandateError as exc:
+            raise SessionRefused(exc.reason, exc.message) from exc
+
     def _resolve_operation_approval(
         self, action: str, approve: bool, approval_token: str,
         operation: dict, *, ref: Optional[str] = None,
@@ -857,12 +928,14 @@ class BrowserAgentSession:
             "steps": len(self.steps),
             "url": self.last_url,
             "closed": self.closed,
+            "mandate": self.mandate_info(),
         }
 
     async def navigate(self, url: str) -> dict:
         self.touch()
         self._require_agent_control("navigate")
         try:
+            self._enforce_mandate("navigate", capability="navigate", url=url)
             self._check_navigation(url)
         except SessionRefused as refusal:
             self._record("navigate", "blocked", url=url, detail=refusal.detail)
@@ -929,6 +1002,14 @@ class BrowserAgentSession:
         self.touch()
         self._require_agent_control("new_tab")
         target = (url or "").strip()
+        try:
+            self._enforce_mandate("new_tab", capability="navigate", url=target)
+        except SessionRefused as refusal:
+            self._record(
+                "new_tab", "blocked", url=target,
+                detail=(refusal.detail or refusal.reason)[:200],
+            )
+            raise
         if target:
             self._check_navigation(target)
         try:
@@ -1318,6 +1399,14 @@ class BrowserAgentSession:
             self._record("webmcp_call", "blocked", ref=name, detail=message)
             raise SessionRefused("invalid_arguments", message)
         args = dict(raw_args)
+        try:
+            self._enforce_mandate("webmcp_call", capability="webmcp")
+        except SessionRefused as refusal:
+            self._record(
+                "webmcp_call", "blocked", ref=name,
+                detail=(refusal.detail or refusal.reason)[:160],
+            )
+            raise
         listed = await self._webmcp_list(timeout=timeout)
         tool = next(
             (t for t in listed["tools"] if t.get("name") == name), None,
@@ -1444,6 +1533,7 @@ class BrowserAgentSession:
         if action not in _ACT_ACTIONS:
             raise SessionRefused("unknown_action", f"unsupported action: {action}")
         self._require_agent_control(action)
+        self._enforce_mandate(action, url=url, ref=ref or selector)
         approve = self._resolve_approval(
             action, approve, approval_token, ref=ref, selector=selector,
             text=text, value=value, key=key, files=files, dialog=dialog,
@@ -1850,6 +1940,8 @@ class BrowserAgentSession:
             raise SessionRefused("unknown_action", f"unsupported action: {action}")
         self._require_agent_control(action)
         if not _approval_resolved:
+            self._enforce_mandate(action, ref=selector or "")
+        if not _approval_resolved:
             approve = self._resolve_approval(
                 action, approve, approval_token, selector=selector,
                 text=text, value=value, key=key, extra=extra,
@@ -2018,6 +2110,10 @@ class BrowserAgentSession:
         inside the configured upload roots.
         """
         self._require_agent_control("upload")
+        if not _approval_resolved:
+            self._enforce_mandate(
+                "upload", capability="upload", ref=ref or selector or "",
+            )
         if not _approval_resolved:
             approve = self._resolve_approval(
                 "upload", approve, approval_token, ref=ref,
@@ -2735,6 +2831,28 @@ class BrowserAgentSession:
         return data
 
     async def _run_step(self, step: dict, *, approve: bool, observe: bool):
+        """Enforce the session mandate once, then dispatch the step."""
+        action = str((step or {}).get("action") or "").strip().lower()
+        capability = capability_for_action(action)
+        token = None
+        if capability and not _MANDATE_STEP_ACTIVE.get():
+            target_url = ""
+            if action in ("navigate", "api", "http", "request"):
+                target_url = str(step.get("url") or step.get("value") or "")
+            self._enforce_mandate(
+                action, capability=capability, url=target_url,
+                ref=str(step.get("ref") or ""),
+            )
+            token = _MANDATE_STEP_ACTIVE.set(True)
+        try:
+            return await self._run_step_inner(
+                step, approve=approve, observe=observe,
+            )
+        finally:
+            if token is not None:
+                _MANDATE_STEP_ACTIVE.reset(token)
+
+    async def _run_step_inner(self, step: dict, *, approve: bool, observe: bool):
         action = (step.get("action") or "").strip().lower()
         if not action:
             raise SessionRefused("invalid_step", "step is missing 'action'")
@@ -3078,6 +3196,24 @@ class BrowserAgentSession:
         """Coordinate-based input passthrough (SwiftUI live viewport)."""
         self.touch()
         kind_l = (kind or "").lower()
+        input_cap = None
+        if kind_l in ("type", "keydown", "keypress", "press"):
+            input_cap = "type"
+        elif kind_l == "click":
+            input_cap = "click"
+        if input_cap:
+            try:
+                self._enforce_mandate(
+                    f"input:{kind_l}", capability=input_cap, url=self.last_url,
+                )
+            except SessionRefused as refusal:
+                self._record(
+                    "input", "blocked",
+                    detail=(
+                        f"{kind_l}: {refusal.detail or refusal.reason}"
+                    )[:200],
+                )
+                raise
         if (
             signed_approvals_required()
             and not self.human_takeover

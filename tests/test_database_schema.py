@@ -23,6 +23,7 @@ from backend.core.database import init_db
 EXPECTED_OBJECTS = [
         ("index", "idx_a2a_tasks"),
         ("index", "idx_browser_receipt_archives"),
+        ("index", "idx_browser_receipt_webhook_jobs_due"),
         ("index", "idx_crawl_jobs_created"),
         ("index", "idx_crawl_jobs_status"),
         ("index", "idx_dismissed_url"),
@@ -46,7 +47,9 @@ EXPECTED_OBJECTS = [
         ("table", "audit_monitor_runs"),
         ("table", "audit_monitors"),
         ("table", "audit_usage"),
+        ("table", "browser_mandates"),
         ("table", "browser_receipt_archives"),
+        ("table", "browser_receipt_webhook_jobs"),
         ("table", "browser_sessions"),
         ("table", "crawl_jobs"),
         ("table", "credential_vault"),
