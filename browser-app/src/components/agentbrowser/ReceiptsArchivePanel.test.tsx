@@ -45,6 +45,7 @@ const statusBody = {
     retrying: 1,
     dead_letter: 1,
     delivered: 2,
+    leased: 1,
     open: 1,
     total: 4,
   },
@@ -60,6 +61,23 @@ const jobRow = {
   last_error: "HTTP 500: receiver down",
   last_http_status: 500,
   updated_at: 1_700_000_100,
+  lease_owner: "worker-a:abc123",
+  lease_expires_at: 1_700_000_120,
+};
+
+const attemptRow = {
+  id: 4,
+  job_id: 9,
+  archive_id: 1,
+  attempt_no: 2,
+  status: "failed",
+  http_status: 500,
+  error: "HTTP 500: receiver down",
+  signature: null,
+  duration_ms: 45,
+  worker_id: "worker-a:abc123",
+  started_at: 1_700_000_099,
+  finished_at: 1_700_000_100,
 };
 
 describe("ReceiptsArchivePanel", () => {
@@ -80,6 +98,12 @@ describe("ReceiptsArchivePanel", () => {
       }
       if (p.startsWith("/browser/receipts/webhook/jobs?")) {
         return jsonResponse({ jobs: [jobRow], count: 1 });
+      }
+      if (p.startsWith("/browser/receipts/webhook/attempts?")) {
+        return jsonResponse({
+          attempts: [attemptRow], count: 1,
+          stats: { delivered: 0, failed: 1, total: 1 },
+        });
       }
       if (p === "/browser/receipts/archives/prune" && method === "POST") {
         return jsonResponse({
@@ -121,9 +145,14 @@ describe("ReceiptsArchivePanel", () => {
     expect(screen.getByText("Webhook configured")).toBeInTheDocument();
     expect(screen.getByText(/webhook: failed \(2 attempt\(s\)\)/)).toBeInTheDocument();
     expect(screen.getAllByText(/HTTP 500: receiver down/).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/job #9/)).toBeInTheDocument();
+    expect(screen.getAllByText(/job #9/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/attempts 3\/3/)).toBeInTheDocument();
     expect(screen.getByText(/dead-letter: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/leased: 1/)).toBeInTheDocument();
+    expect(screen.getByText(/leased by worker-a:abc123/)).toBeInTheDocument();
+    expect(screen.getByText("attempt #2")).toBeInTheDocument();
+    expect(screen.getByText(/worker worker-a:abc123/)).toBeInTheDocument();
+    expect(screen.getByText("45ms")).toBeInTheDocument();
 
     const exportLink = screen.getByLabelText("Export archive 1 as NDJSON");
     expect(exportLink.getAttribute("href")).toBe(

@@ -31,6 +31,7 @@ interface QueueStats {
   retrying: number;
   dead_letter: number;
   delivered: number;
+  leased?: number;
   open: number;
   total: number;
 }
@@ -46,6 +47,23 @@ interface WebhookJob {
   last_http_status?: number | null;
   updated_at?: number | null;
   delivered_at?: number | null;
+  lease_owner?: string | null;
+  lease_expires_at?: number | null;
+}
+
+interface WebhookAttempt {
+  id: number;
+  job_id?: number | null;
+  archive_id: number;
+  attempt_no: number;
+  status: string;
+  http_status?: number | null;
+  error?: string | null;
+  signature?: string | null;
+  duration_ms?: number | null;
+  worker_id?: string | null;
+  started_at?: number | null;
+  finished_at?: number | null;
 }
 
 interface WebhookStatus {
@@ -66,6 +84,7 @@ const EMPTY_QUEUE: QueueStats = {
   retrying: 0,
   dead_letter: 0,
   delivered: 0,
+  leased: 0,
   open: 0,
   total: 0,
 };
@@ -100,6 +119,7 @@ async function apiError(res: Response): Promise<string> {
 export function ReceiptsArchivePanel() {
   const [archives, setArchives] = useState<ArchiveRow[]>([]);
   const [jobs, setJobs] = useState<WebhookJob[]>([]);
+  const [attempts, setAttempts] = useState<WebhookAttempt[]>([]);
   const [status, setStatus] = useState<WebhookStatus | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -109,10 +129,11 @@ export function ReceiptsArchivePanel() {
     if (!quiet) setBusy("loading");
     setError("");
     try {
-      const [archivesRes, statusRes, jobsRes] = await Promise.all([
+      const [archivesRes, statusRes, jobsRes, attemptsRes] = await Promise.all([
         localFetch("/browser/receipts/archives?limit=100"),
         localFetch("/browser/receipts/webhook/status"),
         localFetch("/browser/receipts/webhook/jobs?limit=50"),
+        localFetch("/browser/receipts/webhook/attempts?limit=20"),
       ]);
       if (!archivesRes.ok) throw new Error(await apiError(archivesRes));
       const archiveBody = (await archivesRes.json()) as {
@@ -129,6 +150,14 @@ export function ReceiptsArchivePanel() {
         setJobs(jobBody.jobs ?? []);
       } else {
         setJobs([]);
+      }
+      if (attemptsRes.ok) {
+        const attemptBody = (await attemptsRes.json()) as {
+          attempts?: WebhookAttempt[];
+        };
+        setAttempts(attemptBody.attempts ?? []);
+      } else {
+        setAttempts([]);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -331,6 +360,8 @@ export function ReceiptsArchivePanel() {
         <span>retrying: {queue.retrying}</span>
         <span>dead-letter: {queue.dead_letter}</span>
         <span>delivered: {queue.delivered}</span>
+        <span>leased: {queue.leased ?? 0}</span>
+        <span>jobs: {queue.total}</span>
         <span className="col-span-2">
           policy: max {status?.policy?.max_attempts ?? 6} attempts · backoff{" "}
           {status?.policy?.base_delay_seconds ?? 30}s →{" "}
@@ -499,9 +530,61 @@ export function ReceiptsArchivePanel() {
                 {formatTime(job.updated_at)}
                 {job.last_http_status ? ` · HTTP ${job.last_http_status}` : ""}
               </div>
+              {job.lease_owner && (
+                <div className="mt-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                  leased by {job.lease_owner} until {formatTime(job.lease_expires_at)}
+                </div>
+              )}
               {job.last_error && (
                 <p className="mt-0.5 break-words text-destructive" title={job.last_error}>
                   {job.last_error}
+                </p>
+              )}
+            </div>
+          ))
+        )}
+      </div>
+
+      <div>
+        <p className="mb-1 font-semibold uppercase tracking-wider text-[10px] text-muted-foreground">
+          Webhook delivery attempts ({attempts.length})
+        </p>
+        {attempts.length === 0 ? (
+          <p className="text-muted-foreground">No delivery attempts recorded yet.</p>
+        ) : (
+          attempts.map((att) => (
+            <div
+              key={att.id}
+              className="mb-1 rounded border border-border bg-card/30 p-1.5 font-mono text-[10px]"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold">attempt #{att.attempt_no}</span>
+                <span className="text-muted-foreground">archive #{att.archive_id}</span>
+                {att.job_id != null && (
+                  <span className="text-muted-foreground">job #{att.job_id}</span>
+                )}
+                <span
+                  className={`rounded px-1 font-semibold ${
+                    att.status === "delivered"
+                      ? "bg-emerald-500/10 text-emerald-500"
+                      : "bg-destructive/10 text-destructive"
+                  }`}
+                >
+                  {att.status}
+                </span>
+                {att.http_status != null && <span>HTTP {att.http_status}</span>}
+                <span className="ml-auto text-muted-foreground">
+                  {formatTime(att.finished_at)}
+                </span>
+              </div>
+              <div className="mt-0.5 flex flex-wrap gap-2 text-muted-foreground">
+                {att.duration_ms != null && <span>{att.duration_ms}ms</span>}
+                {att.worker_id && <span>worker {att.worker_id}</span>}
+                {att.signature && <span>sig {att.signature.slice(0, 12)}…</span>}
+              </div>
+              {att.error && (
+                <p className="mt-0.5 break-words text-destructive" title={att.error}>
+                  {att.error}
                 </p>
               )}
             </div>

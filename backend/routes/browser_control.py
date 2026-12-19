@@ -17,13 +17,27 @@ webhook_router = APIRouter(
 mandates_router = APIRouter(prefix="/browser/mandates", tags=["browser-mandates"])
 
 
-def _require_admin_key(request: Request) -> None:
-    """Fail-closed operator auth for mandate create/revoke."""
+def _is_admin_request(request: Request) -> bool:
+    """True only when JAMBU_ADMIN_API_KEY is set and the header matches."""
     import hmac
     import os
 
     admin_key = (os.environ.get("JAMBU_ADMIN_API_KEY") or "").strip()
     presented = request.headers.get("x-admin-api-key", "")
+    return bool(admin_key) and bool(presented) and hmac.compare_digest(
+        presented, admin_key,
+    )
+
+
+def _request_actor(request: Request) -> str:
+    return (request.headers.get("x-jambu-actor") or "").strip().lower()
+
+
+def _require_admin_key(request: Request) -> None:
+    """Fail-closed operator auth for mandate creation."""
+    import os
+
+    admin_key = (os.environ.get("JAMBU_ADMIN_API_KEY") or "").strip()
     if not admin_key:
         raise HTTPException(
             status_code=403,
@@ -32,8 +46,33 @@ def _require_admin_key(request: Request) -> None:
                 "and send it in the X-Admin-Api-Key header"
             ),
         )
-    if not presented or not hmac.compare_digest(presented, admin_key):
+    if not _is_admin_request(request):
         raise HTTPException(status_code=403, detail="invalid admin key")
+
+
+def _authorize_mandate_action(request: Request, mandate_id: int, permission: str) -> str:
+    """Admin key break-glass or per-member mandate role with *permission*."""
+    actor = _request_actor(request)
+    if _is_admin_request(request):
+        return actor or "admin"
+    if not actor:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "reason": "mandate_rbac_required",
+                "message": "send X-Admin-Api-Key or X-Jambu-Actor for this action",
+            },
+        )
+    from backend.core.browser_mandates import MandateError, check_mandate_permission
+
+    try:
+        check_mandate_permission(mandate_id, actor, permission)
+    except MandateError as exc:
+        raise HTTPException(
+            status_code=404 if exc.reason == "mandate_not_found" else 403,
+            detail={"reason": exc.reason, "message": exc.message},
+        )
+    return actor
 
 
 @webhook_router.get("/status")
@@ -41,6 +80,7 @@ async def receipts_webhook_status():
     """Webhook configuration state (no secrets), retry policy and queue counts."""
     from backend.core.receipts_webhook import (
         WebhookConfigError,
+        webhook_attempt_stats,
         webhook_config,
         webhook_queue_stats,
         webhook_retry_policy,
@@ -57,6 +97,7 @@ async def receipts_webhook_status():
         "error": error,
         "policy": webhook_retry_policy(),
         "queue": webhook_queue_stats(),
+        "attempts": webhook_attempt_stats(),
     }
 
 
@@ -147,17 +188,61 @@ async def delete_receipt_webhook_job(job_id: int):
     return {"deleted": True, "job_id": job_id}
 
 
+@webhook_router.get("/attempts")
+async def list_receipt_webhook_attempts(
+    archive_id: Optional[int] = None, job_id: Optional[int] = None,
+    status: str = "", limit: int = 100,
+):
+    """List per-attempt webhook delivery audit rows newest-first."""
+    from backend.core.receipts_webhook import (
+        ATTEMPT_STATUSES,
+        list_webhook_attempts,
+        webhook_attempt_stats,
+    )
+
+    if limit < 1 or limit > 200:
+        raise HTTPException(status_code=422, detail="limit must be 1..200")
+    status_l = (status or "").strip().lower()
+    if status_l and status_l not in ATTEMPT_STATUSES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"status must be one of {', '.join(ATTEMPT_STATUSES)}",
+        )
+    rows = list_webhook_attempts(
+        archive_id=archive_id, job_id=job_id, status=status_l, limit=limit,
+    )
+    return {
+        "attempts": rows,
+        "count": len(rows),
+        "stats": webhook_attempt_stats(),
+    }
+
+
 @webhook_router.post("/process")
-async def process_receipt_webhook_jobs(limit: int = 20):
+async def process_receipt_webhook_jobs(
+    limit: int = 20, worker_id: str = "", lease_seconds: Optional[float] = None,
+):
     """Drain currently-due webhook retry jobs immediately (ops/test hook)."""
     from backend.core.receipts_webhook import process_due_webhook_jobs
 
     if limit < 1 or limit > 200:
         raise HTTPException(status_code=422, detail="limit must be 1..200")
-    summary = await process_due_webhook_jobs(limit=limit)
+    if lease_seconds is not None and (lease_seconds < 1 or lease_seconds > 3600):
+        raise HTTPException(status_code=422, detail="lease_seconds must be 1..3600")
+    summary = await process_due_webhook_jobs(
+        limit=limit, worker_id=(worker_id.strip() or None),
+        lease_seconds=lease_seconds,
+    )
     if summary.get("config_error"):
         raise HTTPException(status_code=503, detail=summary["config_error"])
     return summary
+
+
+class MandateMemberInput(BaseModel):
+    """One member role to seed/manage on a mandate."""
+
+    email: str
+    role: str = "operator"
 
 
 class MandateCreateRequest(BaseModel):
@@ -173,6 +258,7 @@ class MandateCreateRequest(BaseModel):
     ttl_seconds: Optional[int] = None
     note: str = ""
     created_by: str = "operator"
+    members: list[MandateMemberInput] = []
 
 
 @mandates_router.get("")
@@ -188,6 +274,8 @@ async def list_browser_mandates(
     rows = bm.list_mandates(
         team_id=team_id, include_revoked=include_revoked, limit=limit,
     )
+    for row in rows:
+        row["member_count"] = len(bm.list_mandate_members(row["id"]))
     return {"mandates": rows, "count": len(rows)}
 
 
@@ -212,6 +300,7 @@ async def create_browser_mandate(req: MandateCreateRequest, request: Request):
             max_actions=req.max_actions,
             require_approval=req.require_approval,
             expires_at=expires_at, note=req.note,
+            members=req.members,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -225,16 +314,81 @@ async def get_browser_mandate(mandate_id: int):
     mandate = bm.get_mandate(mandate_id)
     if mandate is None:
         raise HTTPException(status_code=404, detail="browser mandate not found")
+    mandate["members"] = bm.list_mandate_members(mandate_id)
     return mandate
 
 
 @mandates_router.post("/{mandate_id}/revoke")
 async def revoke_browser_mandate(mandate_id: int, request: Request):
-    """Revoke a mandate immediately (admin-key protected)."""
+    """Revoke a mandate (admin key or member role with ``revoke``)."""
     from backend.core import browser_mandates as bm
 
-    _require_admin_key(request)
+    if bm.get_mandate(mandate_id) is None:
+        raise HTTPException(status_code=404, detail="browser mandate not found")
+    _authorize_mandate_action(request, mandate_id, "revoke")
     mandate = bm.revoke_mandate(mandate_id)
     if mandate is None:
         raise HTTPException(status_code=404, detail="browser mandate not found")
     return mandate
+
+
+@mandates_router.get("/{mandate_id}/members")
+async def list_browser_mandate_members(mandate_id: int):
+    """List per-member RBAC roles for one mandate."""
+    from backend.core import browser_mandates as bm
+
+    if bm.get_mandate(mandate_id) is None:
+        raise HTTPException(status_code=404, detail="browser mandate not found")
+    members = bm.list_mandate_members(mandate_id)
+    return {
+        "mandate_id": mandate_id,
+        "members": members,
+        "count": len(members),
+        "legacy_open": len(members) == 0,
+        "roles": {
+            role: sorted(bm.ROLE_PERMISSIONS[role])
+            for role in bm.MANDATE_ROLES
+        },
+    }
+
+
+@mandates_router.post("/{mandate_id}/members")
+async def add_browser_mandate_member(
+    mandate_id: int, req: MandateMemberInput, request: Request,
+):
+    """Add/update a mandate member (admin key or ``manage`` role)."""
+    from backend.core import browser_mandates as bm
+
+    if bm.get_mandate(mandate_id) is None:
+        raise HTTPException(status_code=404, detail="browser mandate not found")
+    actor = _authorize_mandate_action(request, mandate_id, "manage")
+    try:
+        member = bm.add_mandate_member(
+            mandate_id, req.email, req.role, added_by=actor,
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="browser mandate not found")
+    except ValueError as exc:
+        status = 409 if str(exc).startswith("mandate must keep") else 422
+        raise HTTPException(status_code=status, detail=str(exc))
+    return {"mandate_id": mandate_id, "member": member}
+
+
+@mandates_router.delete("/{mandate_id}/members/{email}")
+async def remove_browser_mandate_member(
+    mandate_id: int, email: str, request: Request,
+):
+    """Remove one mandate member (admin key or ``manage`` role)."""
+    from backend.core import browser_mandates as bm
+
+    if bm.get_mandate(mandate_id) is None:
+        raise HTTPException(status_code=404, detail="browser mandate not found")
+    _authorize_mandate_action(request, mandate_id, "manage")
+    try:
+        removed = bm.remove_mandate_member(mandate_id, email)
+    except ValueError as exc:
+        status = 409 if str(exc).startswith("cannot remove the last owner") else 422
+        raise HTTPException(status_code=status, detail=str(exc))
+    if not removed:
+        raise HTTPException(status_code=404, detail="mandate member not found")
+    return {"removed": True, "mandate_id": mandate_id, "email": email.lower()}

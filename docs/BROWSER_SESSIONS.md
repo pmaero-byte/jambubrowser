@@ -32,14 +32,17 @@ POST /browser/receipts/archives/prune                 # apply retention days + m
 POST /browser/receipts/archives/{id}/push?force=…     # push archive to signed SIEM webhook / retry
 GET  /browser/receipts/archives/{id}/export?format=…   # export archived snapshot (NDJSON/CEF/JSON)
 DELETE /browser/receipts/archives/{id}                 # delete one archive snapshot (+ its webhook jobs)
-GET  /browser/receipts/webhook/status                  # webhook config state (no secrets), policy + queue counts
-GET  /browser/receipts/webhook/jobs?status=&archive_id= # durable retry/dead-letter jobs
+GET  /browser/receipts/webhook/status                  # webhook config state (no secrets), policy + queue/attempt stats
+GET  /browser/receipts/webhook/jobs?status=&archive_id= # durable retry/dead-letter jobs + lease fields
+GET  /browser/receipts/webhook/attempts?archive_id=&job_id=&status= # per-attempt delivery audit history
 POST /browser/receipts/webhook/jobs/{id}/retry         # reset attempts + attempt delivery now
 DELETE /browser/receipts/webhook/jobs/{id}             # delete one retry/dead-letter job
-POST /browser/receipts/webhook/process?limit=20        # deliver currently-due jobs now (worker also runs in engine)
+POST /browser/receipts/webhook/process?limit=20&worker_id= # deliver due jobs now with leased claims (worker also runs in engine)
 GET/POST /browser/mandates                             # list / create capability-scoped team mandates (POST admin key)
-GET  /browser/mandates/{id}                            # mandate + live status/remaining actions
-POST /browser/mandates/{id}/revoke                     # revoke immediately (admin key)
+GET  /browser/mandates/{id}                            # mandate + live status/remaining actions + members
+POST /browser/mandates/{id}/revoke                     # revoke immediately (admin key or member role with revoke)
+GET/POST /browser/mandates/{id}/members                # list / add-update member roles (POST admin key or manager role)
+DELETE /browser/mandates/{id}/members/{email}          # remove member (admin key or manager role; last owner protected)
 POST /browser/sessions/{id}/webmcp/call               # optional approval_token (kind=webmcp)
 DELETE /browser/sessions/{id}
 ```
@@ -180,6 +183,20 @@ For inbound webhook push, set `JAMBU_RECEIPTS_WEBHOOK_URL` (HTTPS required unles
   `JAMBU_RECEIPTS_WEBHOOK_RETRY_INTERVAL` default 30 s) that drains due jobs;
   `GET /browser/receipts/webhook/status` and `/webhook/jobs` expose config
   state (no secrets), queue counts and job errors.
+- Per-attempt audit history: every real delivery attempt (manual push,
+  per-job retry or worker sweep) appends a row in
+  `browser_receipt_webhook_attempts` with archive/job ids, attempt number,
+  status (`delivered`/`failed`), HTTP status, error, signature, duration,
+  worker id and start/finish timestamps. `GET /browser/receipts/webhook/attempts`
+  filters by `archive_id`/`job_id`/`status` (limit 1..200) and returns
+  `stats`; archive prune/delete removes orphaned/related attempts.
+- Leased queue claims: each worker sweep atomically leases due rows with a
+  `<worker>:<random>` token and `lease_expires_at`
+  (`JAMBU_RECEIPTS_WEBHOOK_LEASE_SECONDS` default 120, clamp 1–3600; worker id
+  from `JAMBU_RECEIPTS_WEBHOOK_WORKER_ID`). Unexpired leases are skipped by
+  other workers; expired leases (crashed worker) can be reclaimed; completion
+  clears the lease. Jobs expose `lease_owner`/`lease_expires_at` and stats
+  include `leased`.
 
 The pane also has a **Receipts** tab (`SessionReceiptsPanel.tsx`): it shows
 the full chain status/genesis/head/Merkle root and recent steps, signs an
@@ -198,7 +215,23 @@ download/evaluate/api/webmcp, including flow steps and batches) checks and
 atomically consumes the mandate budget. Refusal reasons:
 `mandate_not_found`, `mandate_revoked`, `mandate_expired`,
 `mandate_capability`, `mandate_origin`, `mandate_limit` (all recorded as
-blocked receipts).
+blocked receipts). Mandates also carry per-member RBAC in
+`browser_mandate_members`: roles are `owner`, `manager`, `operator`, `viewer`
+with permissions `view/use/manage/revoke` (`owner`/`manager` manage+revoke,
+`operator` view+use, `viewer` view only). The creator is seeded as `owner`;
+the last owner cannot be removed/demoted. Manage members via
+`GET/POST /browser/mandates/{id}/members` and
+`DELETE /browser/mandates/{id}/members/{email}` using `JAMBU_ADMIN_API_KEY`
+break-glass or a member actor with `manage`; revoke accepts admin key or a
+member with `revoke`. Session open accepts `actor` (body field, MCP
+`browser_session_open(actor=…)`) or `X-Jambu-Actor`; member roles are
+re-checked on every action so removal/downgrade takes effect immediately.
+RBAC refusals are `mandate_rbac_required` / `mandate_rbac_forbidden`
+(blocked receipts). `X-Jambu-Actor` is an asserted local identity header, not
+cryptographic user auth; deploy behind trusted authentication for multi-user
+use. Legacy mandates with zero member rows remain open for compatibility.
+The Mandates tab lets operators set the actor email, add/remove members and
+choose roles.
 Anchors on the default MeshPay mock transport are labelled "offline mock (no
 external chain transaction)"; configuring `JAMBU_MESHPAY_CLUSTER` +
 `JAMBU_MESHPAY_KEYPAIR` uses the Solana memo program and shows the explorer

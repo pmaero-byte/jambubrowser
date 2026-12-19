@@ -22,6 +22,8 @@ export const MANDATE_CAPABILITIES = [
   "webmcp",
 ] as const;
 
+const MANDATE_ROLES = ["owner", "manager", "operator", "viewer"] as const;
+
 interface Mandate {
   id: number;
   name: string;
@@ -41,9 +43,20 @@ interface Mandate {
   status: string;
 }
 
+interface MandateMember {
+  mandate_id: number;
+  email: string;
+  role: string;
+  added_by?: string | null;
+  added_at?: number | null;
+  updated_at?: number | null;
+}
+
 export interface MandatePanelProps {
   adminKey: string;
   onAdminKeyChange: (key: string) => void;
+  actor: string;
+  onActorChange: (actor: string) => void;
   selectedMandateId: number | null;
   onSelectMandate: (id: number | null) => void;
 }
@@ -67,20 +80,28 @@ function splitList(raw: string): string[] {
 }
 
 /**
- * Team mandates / browser policy management.
+ * Team mandates / browser policy management + per-member RBAC.
  *
  * Mandates are operator-created capability-scoped grants: origin allowlist,
- * capability list, action budget, expiry and approval requirement. Selecting
- * one applies it when the next Agent Browser session is opened; revoking it
- * immediately refuses further actions in bound sessions.
+ * capability list, action budget, expiry, approval requirement and per-member
+ * roles (owner/manager/operator/viewer). Selecting one applies it when the
+ * next Agent Browser session is opened; revoking or removing an actor takes
+ * effect on bound sessions' next action.
  */
 export function MandatePanel({
   adminKey,
   onAdminKeyChange,
+  actor,
+  onActorChange,
   selectedMandateId,
   onSelectMandate,
 }: MandatePanelProps) {
   const [mandates, setMandates] = useState<Mandate[]>([]);
+  const [membersByMandate, setMembersByMandate] = useState<
+    Record<number, MandateMember[]>
+  >({});
+  const [memberEmail, setMemberEmail] = useState<Record<number, string>>({});
+  const [memberRole, setMemberRole] = useState<Record<number, string>>({});
   const [name, setName] = useState("");
   const [origins, setOrigins] = useState("");
   const [capabilities, setCapabilities] = useState<string[]>([
@@ -97,13 +118,34 @@ export function MandatePanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  const authHeaders = useCallback((): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    if (adminKey.trim()) headers["X-Admin-Api-Key"] = adminKey.trim();
+    if (actor.trim()) headers["X-Jambu-Actor"] = actor.trim();
+    return headers;
+  }, [adminKey, actor]);
+
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setBusy("loading");
     try {
       const res = await localFetch("/browser/mandates?include_revoked=true&limit=100");
       if (!res.ok) throw new Error(await apiError(res));
       const body = (await res.json()) as { mandates?: Mandate[] };
-      setMandates(body.mandates ?? []);
+      const list = body.mandates ?? [];
+      setMandates(list);
+      const entries = await Promise.all(
+        list.map(async (m) => {
+          try {
+            const mr = await localFetch(`/browser/mandates/${m.id}/members`);
+            if (!mr.ok) return [m.id, []] as const;
+            const mb = (await mr.json()) as { members?: MandateMember[] };
+            return [m.id, mb.members ?? []] as const;
+          } catch {
+            return [m.id, []] as const;
+          }
+        }),
+      );
+      setMembersByMandate(Object.fromEntries(entries));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -142,12 +184,13 @@ export function MandatePanel({
         max_actions: Number(maxActions),
         require_approval: requireApproval,
         note: note.trim(),
+        created_by: actor.trim() || "operator",
       };
       if (ttlSeconds.trim()) payload.ttl_seconds = Number(ttlSeconds);
       if (teamId.trim()) payload.team_id = Number(teamId);
       const res = await localFetch("/browser/mandates", {
         method: "POST",
-        headers: { "X-Admin-Api-Key": adminKey.trim() },
+        headers: authHeaders(),
         body: JSON.stringify(payload),
       });
       if (!res.ok) throw new Error(await apiError(res));
@@ -167,22 +210,22 @@ export function MandatePanel({
       setBusy("");
     }
   }, [
-    adminKey, capabilities, load, maxActions, name, note, onSelectMandate,
-    origins, requireApproval, teamId, ttlSeconds,
+    actor, adminKey, authHeaders, capabilities, load, maxActions, name, note,
+    onSelectMandate, origins, requireApproval, teamId, ttlSeconds,
   ]);
 
   const revokeMandate = useCallback(async (id: number) => {
     setError("");
     setNotice("");
-    if (!adminKey.trim()) {
-      setError("Enter the operator admin key to revoke a mandate.");
+    if (!adminKey.trim() && !actor.trim()) {
+      setError("Enter the operator admin key or actor email to revoke a mandate.");
       return;
     }
     setBusy(`revoke-${id}`);
     try {
       const res = await localFetch(`/browser/mandates/${id}/revoke`, {
         method: "POST",
-        headers: { "X-Admin-Api-Key": adminKey.trim() },
+        headers: authHeaders(),
       });
       if (!res.ok) throw new Error(await apiError(res));
       setNotice(`Revoked mandate #${id}; bound sessions will refuse further actions.`);
@@ -193,7 +236,61 @@ export function MandatePanel({
     } finally {
       setBusy("");
     }
-  }, [adminKey, load, onSelectMandate, selectedMandateId]);
+  }, [actor, adminKey, authHeaders, load, onSelectMandate, selectedMandateId]);
+
+  const addMember = useCallback(async (mandateId: number) => {
+    setError("");
+    setNotice("");
+    if (!adminKey.trim() && !actor.trim()) {
+      setError("Enter the operator admin key or actor email to manage members.");
+      return;
+    }
+    const email = (memberEmail[mandateId] || "").trim();
+    if (!email) {
+      setError("Enter a member email to add.");
+      return;
+    }
+    const role = memberRole[mandateId] || "operator";
+    setBusy(`member-add-${mandateId}`);
+    try {
+      const res = await localFetch(`/browser/mandates/${mandateId}/members`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ email, role }),
+      });
+      if (!res.ok) throw new Error(await apiError(res));
+      setNotice(`Added ${email} to mandate #${mandateId} as ${role}.`);
+      setMemberEmail((prev) => ({ ...prev, [mandateId]: "" }));
+      await load(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }, [actor, adminKey, authHeaders, load, memberEmail, memberRole]);
+
+  const removeMember = useCallback(async (mandateId: number, email: string) => {
+    setError("");
+    setNotice("");
+    if (!adminKey.trim() && !actor.trim()) {
+      setError("Enter the operator admin key or actor email to manage members.");
+      return;
+    }
+    setBusy(`member-remove-${mandateId}`);
+    try {
+      const res = await localFetch(
+        `/browser/mandates/${mandateId}/members/${encodeURIComponent(email)}`,
+        { method: "DELETE", headers: authHeaders() },
+      );
+      if (!res.ok) throw new Error(await apiError(res));
+      setNotice(`Removed ${email} from mandate #${mandateId}.`);
+      await load(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }, [actor, adminKey, authHeaders, load]);
 
   const activeCount = mandates.filter((m) => m.status === "active").length;
 
@@ -230,10 +327,21 @@ export function MandatePanel({
           type="password"
           value={adminKey}
           onChange={(e) => onAdminKeyChange(e.target.value)}
-          placeholder="X-Admin-Api-Key (create / revoke)"
+          placeholder="X-Admin-Api-Key (create / break-glass)"
           autoComplete="off"
           spellCheck={false}
           className="rounded border border-border bg-background px-1.5 py-1 text-[11px] text-foreground outline-none"
+        />
+      </label>
+      <label className="flex flex-col gap-0.5 text-[10px] text-muted-foreground">
+        Actor email (X-Jambu-Actor)
+        <input
+          value={actor}
+          onChange={(e) => onActorChange(e.target.value)}
+          placeholder="operator@example.com"
+          autoComplete="off"
+          spellCheck={false}
+          className="rounded border border-border bg-background px-1.5 py-1 font-mono text-[11px] text-foreground outline-none"
         />
       </label>
 
@@ -387,6 +495,7 @@ export function MandatePanel({
           mandates.map((m) => {
             const selected = selectedMandateId === m.id;
             const active = m.status === "active";
+            const members = membersByMandate[m.id] ?? [];
             return (
               <div
                 key={m.id}
@@ -434,6 +543,66 @@ export function MandatePanel({
                     {m.note}
                   </p>
                 )}
+                <div className="mt-1 rounded border border-border/60 bg-background/40 p-1">
+                  <div className="font-mono text-[10px] text-muted-foreground">
+                    <span>members: </span>
+                    {members.length === 0 ? (
+                      <span>legacy open (no member roles)</span>
+                    ) : (
+                      members.map((mem) => (
+                        <span
+                          key={mem.email}
+                          className="mr-1 mb-0.5 inline-flex items-center gap-1 rounded bg-muted px-1 py-0.5"
+                        >
+                          {mem.email} ({mem.role})
+                          <button
+                            type="button"
+                            aria-label={`Remove member ${mem.email} from mandate ${m.id}`}
+                            onClick={() => void removeMember(m.id, mem.email)}
+                            disabled={busy !== ""}
+                            className="text-muted-foreground hover:text-destructive"
+                            title="Remove member"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))
+                    )}
+                  </div>
+                  <div className="mt-1 flex items-center gap-1">
+                    <input
+                      value={memberEmail[m.id] ?? ""}
+                      onChange={(e) =>
+                        setMemberEmail((prev) => ({ ...prev, [m.id]: e.target.value }))
+                      }
+                      placeholder="member@example.com"
+                      aria-label={`New member email for mandate ${m.id}`}
+                      className="min-w-0 flex-1 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] text-foreground outline-none"
+                    />
+                    <select
+                      value={memberRole[m.id] ?? "operator"}
+                      onChange={(e) =>
+                        setMemberRole((prev) => ({ ...prev, [m.id]: e.target.value }))
+                      }
+                      aria-label={`New member role for mandate ${m.id}`}
+                      className="rounded border border-border bg-background px-1 py-0.5 text-[10px] text-foreground outline-none"
+                    >
+                      {MANDATE_ROLES.map((role) => (
+                        <option key={role} value={role}>{role}</option>
+                      ))}
+                    </select>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-1.5 text-[10px]"
+                      disabled={busy !== ""}
+                      onClick={() => void addMember(m.id)}
+                      aria-label={`Add member to mandate ${m.id}`}
+                    >
+                      Add member
+                    </Button>
+                  </div>
+                </div>
                 <div className="mt-1 flex flex-wrap gap-1.5">
                   <Button
                     size="sm"

@@ -124,6 +124,7 @@ class BrowserAgentService:
         network_mode: Optional[str] = None,
         profile: Optional[str] = None,
         mandate_id: Optional[int] = None,
+        mandate_actor: Optional[str] = None,
     ) -> BrowserAgentSession:
         self._prune()
         if len(self._sessions) >= self.max_sessions:
@@ -145,6 +146,7 @@ class BrowserAgentService:
                 midpoint = int(mandate_id)
                 mandate, require_approval = validate_mandate_for_session(
                     midpoint, allow_domains, require_approval,
+                    actor=mandate_actor,
                 )
             except MandateError as exc:
                 raise SessionRefused(exc.reason, exc.message) from exc
@@ -303,7 +305,7 @@ class BrowserAgentService:
             session_id, adapter, allow_domains=allow_domains,
             require_approval=require_approval, scrub_pii=effective_scrub,
             allow_private=network_allow_private, artifacts_dir=artifacts_dir,
-            mandate=mandate,
+            mandate=mandate, mandate_actor=mandate_actor,
         )
         agent.sync_to_greenwich_memory = bool(sync_to_greenwich_memory)
         self._sessions[session_id] = agent

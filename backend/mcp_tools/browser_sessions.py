@@ -15,7 +15,7 @@ from backend.mcp_tools import _shared
 
 async def browser_session_open(allow_domains: str, require_approval: bool = True,
                                network_mode: str = "", profile: str = "",
-                               mandate_id: int = 0) -> str:
+                               mandate_id: int = 0, actor: str = "") -> str:
     """
     Open an isolated browser session for agent-driven work, restricted to a
     domain allowlist. Navigations outside it are refused; irreversible-looking
@@ -33,6 +33,8 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
         mandate_id: Optional capability-scoped team mandate id (0 = none).
             When set, allow_domains must fit the mandate origins and every
             mutating action consumes its action budget / checks capability.
+        actor: Optional member email for mandate RBAC (X-Jambu-Actor); required
+            when the mandate has per-member roles.
     """
     domains = [d.strip() for d in (allow_domains or "").split(",") if d.strip()]
     if not domains:
@@ -46,6 +48,8 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
         payload["profile"] = profile.strip()
     if mandate_id:
         payload["mandate_id"] = int(mandate_id)
+    if actor.strip():
+        payload["actor"] = actor.strip()
     result = await _shared.call_engine("POST", "/browser/sessions", payload, timeout=60.0)
     if "error" in result:
         return f"Session open failed: {result['error']}"

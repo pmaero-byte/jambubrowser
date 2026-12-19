@@ -254,11 +254,17 @@ JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS=10000     # 0 disables count rotation
 # JAMBU_RECEIPTS_WEBHOOK_RETRY_MAX_SECONDS=3600
 # JAMBU_RECEIPTS_WEBHOOK_RETRY_INTERVAL=30
 # JAMBU_RECEIPTS_WEBHOOK_WORKER=1  # 0 disables the background sweep worker
+# JAMBU_RECEIPTS_WEBHOOK_WORKER_ID=worker-1
+# JAMBU_RECEIPTS_WEBHOOK_LEASE_SECONDS=120  # leased claim expires after this
+# Every real delivery attempt is appended to browser_receipt_webhook_attempts
+# (GET /browser/receipts/webhook/attempts?archive_id=&job_id=&status=).
 
-# Team mandates (capability-scoped origins/caps/action budget/expiry/revocation)
-# Managed in the Agent Browser Mandates tab or /browser/mandates (POST/revoke
-# need X-Admin-Api-Key = JAMBU_ADMIN_API_KEY); pass mandate_id when opening a
-# session. Every denied action is a mandate_* refusal with a blocked receipt.
+# Team mandates with per-member RBAC (origins/caps/action budget/expiry/revocation)
+# Managed in the Agent Browser Mandates tab or /browser/mandates. Create needs
+# X-Admin-Api-Key = JAMBU_ADMIN_API_KEY; member roles owner/manager/operator/viewer
+# manage use/manage/revoke via X-Jambu-Actor (asserted identity; put behind real
+# auth in multi-user deployments). Pass mandate_id + actor (or X-Jambu-Actor) when
+# opening a session. Denials are mandate_* refusals with a blocked receipt.
 
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis

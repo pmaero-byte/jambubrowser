@@ -102,6 +102,7 @@ class OpenRequest(ViewportOptions):
     # Optional capability-scoped team mandate; requested allow_domains must
     # fit inside the mandate's origins and every mutating action consumes it.
     mandate_id: Optional[int] = None
+    actor: Optional[str] = None  # member identity for mandate RBAC (or X-Jambu-Actor)
 
     @validator("allow_domains")
     def validate_domains(cls, v):
@@ -351,13 +352,16 @@ class ImportRequest(BaseModel):
 
 
 @router.post("")
-async def open_session(req: OpenRequest):
+async def open_session(req: OpenRequest, request: Request):
     """Open an isolated browser session for an agent.
 
     ``scrub_pii`` left unset is resolved by policy (off for local targets), and
     viewport/device options may be set here so a persistent session renders at
     a known size instead of whatever the fingerprint picked.
     """
+    actor = (
+        (req.actor or request.headers.get("x-jambu-actor") or "").strip() or None
+    )
     try:
         context_options = req.resolved_context_options(req.context_options)
         session = await get_browser_agent_service().open(
@@ -372,6 +376,7 @@ async def open_session(req: OpenRequest):
             context_options=context_options,
             sync_to_greenwich_memory=req.sync_to_greenwich_memory,
             mandate_id=req.mandate_id,
+            mandate_actor=actor,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"reason": "invalid_viewport",

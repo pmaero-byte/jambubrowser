@@ -352,3 +352,106 @@ def test_webhook_retry_queue_backoff_dead_letter_and_delivery(tmp_path, monkeypa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_webhook_attempt_history_and_leased_queue_claim(tmp_path, monkeypatch):
+    import asyncio
+
+    from backend.core import database
+    from backend.core import receipts_webhook as rw
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "archive-attempts.db"))
+    server, url = _start_webhook_server()
+    _Hook.requests = []
+    _Hook.status = 500
+    try:
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_URL", url)
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_SECRET", "hook-secret")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_ALLOW_HTTP", "1")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_RETRY_BASE_SECONDS", "10")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_RETRY_MAX_SECONDS", "25")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_MAX_ATTEMPTS", "3")
+        monkeypatch.setenv("JAMBU_RECEIPTS_WEBHOOK_LEASE_SECONDS", "30")
+        policy = rw.webhook_retry_policy()
+        assert policy["lease_seconds"] == 30.0
+        assert policy["worker_id"].startswith("worker-")
+
+        meta = archive.archive_receipts("bs-attempts", _receipts())
+        aid = meta["id"]
+        t0 = 1_700_000_000.0
+        monkeypatch.setattr(rw.time, "time", lambda: t0 + 0.25)
+
+        failed = asyncio.run(rw.push_archive_webhook(aid))
+        job = failed["job"]
+        attempt = failed["attempt"]
+        assert attempt["attempt_no"] == 1
+        assert attempt["status"] == "failed"
+        assert attempt["http_status"] == 500
+        assert "HTTP 500" in attempt["error"]
+        assert attempt["job_id"] == job["id"]
+        assert attempt["duration_ms"] >= 0
+        assert job["next_attempt_at"] == t0 + 0.25 + 10
+        assert job["lease_owner"] is None
+
+        history = rw.list_webhook_attempts(archive_id=aid)
+        assert len(history) == 1 and history[0]["id"] == attempt["id"]
+        assert rw.list_webhook_attempts(archive_id=aid, job_id=job["id"])[0]["id"] == attempt["id"]
+        assert rw.list_webhook_attempts(archive_id=aid, status="failed")[0]["id"] == attempt["id"]
+        assert rw.list_webhook_attempts(archive_id=aid, status="bogus") == []
+        assert rw.webhook_attempt_stats() == {"delivered": 0, "failed": 1, "total": 1}
+
+        # Not due yet -> no claim.
+        assert rw.claim_due_webhook_jobs(owner="worker-a", now=t0, limit=5) == []
+        due_at = job["next_attempt_at"]
+        claimed = rw.claim_due_webhook_jobs(owner="worker-a", now=due_at, limit=5)
+        assert len(claimed) == 1
+        assert claimed[0]["id"] == job["id"]
+        assert claimed[0]["lease_owner"].startswith("worker-a:")
+        assert claimed[0]["lease_expires_at"] == due_at + 30
+        assert rw.webhook_queue_stats()["leased"] == 1
+        # Another worker cannot claim while the lease is active.
+        assert rw.claim_due_webhook_jobs(owner="worker-b", now=due_at + 5, limit=5) == []
+        # After expiry another worker can reclaim; release clears the lease.
+        reclaimed = rw.claim_due_webhook_jobs(
+            owner="worker-b", now=due_at + 31, limit=5,
+        )
+        assert len(reclaimed) == 1
+        assert reclaimed[0]["lease_owner"].startswith("worker-b:")
+        rw.release_webhook_job_lease(job["id"], now=due_at + 32)
+        released = rw.get_webhook_job(job["id"])
+        assert released["lease_owner"] is None
+        assert released["lease_expires_at"] is None
+
+        # Worker sweep delivers, records attempt with worker_id, clears lease.
+        _Hook.status = 200
+        sweep_at = due_at + 33
+        summary = asyncio.run(rw.process_due_webhook_jobs(
+            now=sweep_at, worker_id="worker-c", lease_seconds=30,
+        ))
+        assert summary["claimed"] == 1
+        assert summary["processed"] == 1
+        assert summary["delivered"] == 1
+        assert summary["worker"] == "worker-c"
+        assert summary["attempts"]["delivered"] == 1
+        assert summary["attempts"]["failed"] == 1
+
+        latest = rw.list_webhook_attempts(archive_id=aid)
+        assert len(latest) == 2
+        assert latest[0]["attempt_no"] == 2
+        assert latest[0]["status"] == "delivered"
+        assert latest[0]["http_status"] == 200
+        assert latest[0]["worker_id"] == "worker-c"
+        assert latest[0]["job_id"] == job["id"]
+        assert latest[0]["signature"]
+        assert latest[1]["attempt_no"] == 1 and latest[1]["status"] == "failed"
+        done = rw.get_webhook_job(job["id"])
+        assert done["status"] == "delivered"
+        assert done["lease_owner"] is None and done["lease_expires_at"] is None
+
+        # Deleting the archive removes its delivery audit history too.
+        archive.delete_receipt_archive(aid)
+        assert rw.list_webhook_attempts(archive_id=aid) == []
+        assert rw.webhook_attempt_stats() == {"delivered": 0, "failed": 0, "total": 0}
+    finally:
+        server.shutdown()
+        server.server_close()

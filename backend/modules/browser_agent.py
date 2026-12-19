@@ -120,6 +120,7 @@ _FLOW_BLOCKED_REASONS = frozenset({
     "invalid_step", "target_required", "invalid_action", "egress_policy",
     "mandate_not_found", "mandate_revoked", "mandate_expired",
     "mandate_capability", "mandate_origin", "mandate_limit",
+    "mandate_rbac_required", "mandate_rbac_forbidden",
 })
 
 
@@ -488,6 +489,7 @@ class BrowserAgentSession:
         created_at: Optional[float] = None,
         artifacts_dir: Optional[str] = None,
         mandate: Optional[dict] = None,
+        mandate_actor: Optional[str] = None,
     ):
         if not allow_domains:
             raise ValueError("allow_domains must be non-empty (fail closed)")
@@ -503,6 +505,9 @@ class BrowserAgentSession:
         )
         self.mandate_name: str = (
             str(mandate.get("name") or "") if isinstance(mandate, dict) else ""
+        )
+        self.mandate_actor: Optional[str] = (
+            str(mandate_actor or "").strip().lower() or None
         )
         self.scrub_pii = scrub_pii
         # Local dev testing: permit loopback/private hosts, but only for hosts
@@ -746,6 +751,7 @@ class BrowserAgentSession:
 
             consume_mandate_action(
                 int(self.mandate_id), cap, target_url=target_url,
+                actor=self.mandate_actor,
             )
         except MandateError as exc:
             raise SessionRefused(exc.reason, exc.message) from exc
@@ -929,6 +935,7 @@ class BrowserAgentSession:
             "url": self.last_url,
             "closed": self.closed,
             "mandate": self.mandate_info(),
+            "mandate_actor": self.mandate_actor,
         }
 
     async def navigate(self, url: str) -> dict:

@@ -3233,3 +3233,66 @@ still defaults to the labelled mock; live Solana needs
 `JAMBU_MESHPAY_CLUSTER` + funded keypair + `solders`. Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance and live-service tests skip without repository secrets.
+
+## 47. Webhook attempt audit history, leased claims and per-member mandate RBAC (19 December 2026)
+
+**What was added.**
+
+- **Per-attempt webhook delivery audit history.** New append-only SQLite
+  table `browser_receipt_webhook_attempts` with indexes on
+  `(archive_id, id DESC)` and `(job_id, id DESC)`. Every real POST attempt
+  (manual push, per-job retry, worker sweep) appends archive/job ids, attempt
+  number, `delivered`/`failed` status, HTTP status, error, signature, duration,
+  worker id and start/finish timestamps. `GET /browser/receipts/webhook/attempts`
+  exposes filtering by archive/job/status + stats (422 on invalid filters);
+  `/webhook/status` includes attempt stats; archive delete/prune removes
+  orphaned/related attempt rows. Push results include the attempt row.
+- **Leased distributed-friendly queue claims.** `browser_receipt_webhook_jobs`
+  gained `lease_owner`/`lease_expires_at` (CREATE + ALTER migrations).
+  `claim_due_webhook_jobs()` atomically leases due rows under a random
+  `<worker>:<token>` for `JAMBU_RECEIPTS_WEBHOOK_LEASE_SECONDS` (default 120 s,
+  clamp 1–3600; `JAMBU_RECEIPTS_WEBHOOK_WORKER_ID` or `worker-<pid>`). Active
+  leases are skipped by other workers, expired leases (crashed worker) are
+  reclaimable, and success/failure/reset/delete clear the lease. Sweep
+  summaries include `worker`/`claimed`/`queue`/`attempts` stats; queue stats
+  expose `leased`; `POST /browser/receipts/webhook/process` accepts
+  `worker_id` and
+  `lease_seconds`. Archive tab shows leased jobs and delivery attempts.
+- **Per-member mandate RBAC.** New table `browser_mandate_members` and role
+  policy `owner`/`manager` (`view/use/manage/revoke`), `operator`
+  (`view/use`), `viewer` (`view`). Mandate creation seeds the creator as owner
+  and accepts initial `members`; validation protects the last owner. New
+  routes `GET/POST /browser/mandates/{id}/members` and
+  `DELETE /browser/mandates/{id}/members/{email}` authorize via admin-key
+  break-glass or an actor with `manage`; revoke accepts admin key or a member
+  with `revoke`. Session open accepts `actor` (body field or `X-Jambu-Actor`
+  header; MCP `browser_session_open(actor=…)`) and checks `use`; every mutating
+  action re-checks the actor's role, so removal/downgrade blocks the next
+  action with `mandate_rbac_required`/`mandate_rbac_forbidden` blocked
+  receipts. Legacy zero-member mandates remain open. Mandates UI adds actor
+  email, member list, add/remove member controls and sends matching headers.
+- **Tests + local evidence.** Added coverage for attempt history/stats/filters
+  and archive-deletion cleanup; leased claim, unexpired skip, expiry reclaim,
+  release and worker sweep; RBAC role matrix, last-owner protection, mid-
+  session removal, legacy mandate; HTTP member management with admin key or
+  actor and open-session RBAC rejections; Mandates UI member/actor flows.
+  Full backend suite (excl. live e2e / real-LLM / search / socks): **3307
+  passed, 18 skipped, 0 failed** in 118.64 s. Frontend **521 passed** in 53
+  files, `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs
+  generator wrote `docs/MCP_TOOLS.md` (60 tools full); code-health baseline no
+  regressions (new modules under limits); Ruff clean on changed/new logic
+  files (pre-existing unused imports in `browser_flow.py` and schema-test
+  import ordering left untouched).
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Leases coordinate workers sharing the SQLite database
+(cooperative multi-process on one file) but there is no external broker or
+WORM/object-lock storage; attempts/jobs are local SQLite rows subject to
+archive lifecycle retention. `X-Jambu-Actor` is an asserted identity header,
+not cryptographic user authentication — deploy behind trusted auth/proxy for
+multi-user deployments; legacy zero-member mandates stay open and admin key
+is break-glass. External anchoring still defaults to the mock transport; live
+Solana needs `JAMBU_MESHPAY_CLUSTER` + funded keypair + `solders`. Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance; live-service tests skip without repository secrets.

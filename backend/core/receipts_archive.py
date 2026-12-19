@@ -105,6 +105,7 @@ def prune_receipt_archives(now: Optional[float] = None) -> dict[str, Any]:
     removed_over = 0
     removed_orphan_jobs = 0
     removed_expired_jobs = 0
+    removed_orphan_attempts = 0
     with get_db() as conn:
         if days > 0:
             cur = conn.execute(
@@ -125,6 +126,11 @@ def prune_receipt_archives(now: Optional[float] = None) -> dict[str, Any]:
             " SELECT id FROM browser_receipt_archives)"
         )
         removed_orphan_jobs = max(0, cur.rowcount)
+        cur = conn.execute(
+            "DELETE FROM browser_receipt_webhook_attempts WHERE archive_id NOT IN ("
+            " SELECT id FROM browser_receipt_archives)"
+        )
+        removed_orphan_attempts = max(0, cur.rowcount)
         if days > 0:
             cur = conn.execute(
                 "DELETE FROM browser_receipt_webhook_jobs WHERE status IN"
@@ -139,6 +145,7 @@ def prune_receipt_archives(now: Optional[float] = None) -> dict[str, Any]:
         "removed": removed_expired + removed_over,
         "removed_orphan_jobs": removed_orphan_jobs,
         "removed_expired_jobs": removed_expired_jobs,
+        "removed_orphan_attempts": removed_orphan_attempts,
         "retention_days": days,
         "max_rows": max_rows,
     }
@@ -225,6 +232,10 @@ def delete_receipt_archive(archive_id: int) -> bool:
         )
         conn.execute(
             "DELETE FROM browser_receipt_webhook_jobs WHERE archive_id = ?",
+            (int(archive_id),),
+        )
+        conn.execute(
+            "DELETE FROM browser_receipt_webhook_attempts WHERE archive_id = ?",
             (int(archive_id),),
         )
         conn.commit()

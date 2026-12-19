@@ -611,7 +611,21 @@ class TestRoutes:
         assert hook_status.status_code == 200
         assert hook_status.json()["configured"] is False
         assert hook_status.json()["queue"]["total"] == 0
+        assert hook_status.json()["queue"]["leased"] == 0
+        assert hook_status.json()["attempts"] == {
+            "delivered": 0, "failed": 0, "total": 0,
+        }
         assert hook_status.json()["policy"]["max_attempts"] == 6
+        assert hook_status.json()["policy"]["lease_seconds"] == 120.0
+        empty_attempts = client.get("/browser/receipts/webhook/attempts")
+        assert empty_attempts.status_code == 200
+        assert empty_attempts.json()["count"] == 0
+        assert client.get(
+            "/browser/receipts/webhook/attempts", params={"status": "bogus"},
+        ).status_code == 422
+        assert client.get(
+            "/browser/receipts/webhook/attempts", params={"limit": 0},
+        ).status_code == 422
         empty_jobs = client.get("/browser/receipts/webhook/jobs")
         assert empty_jobs.status_code == 200 and empty_jobs.json()["count"] == 0
         assert client.get(
@@ -674,6 +688,24 @@ class TestRoutes:
         assert client.delete(
             f"/browser/receipts/webhook/jobs/{doomed_job['id']}",
         ).status_code == 404
+
+        from backend.core.receipts_webhook import record_webhook_attempt
+
+        recorded = record_webhook_attempt(
+            aid, status="failed", http_status=500, error="receiver down",
+            worker_id="route-test", duration_ms=12,
+        )
+        attempts = client.get(
+            "/browser/receipts/webhook/attempts",
+            params={"archive_id": aid, "status": "failed"},
+        )
+        assert attempts.status_code == 200
+        assert attempts.json()["count"] == 1
+        assert attempts.json()["attempts"][0]["id"] == recorded["id"]
+        assert attempts.json()["attempts"][0]["http_status"] == 500
+        assert attempts.json()["stats"]["failed"] >= 1
+        hook_status_after = client.get("/browser/receipts/webhook/status")
+        assert hook_status_after.json()["attempts"]["total"] >= 1
 
         explicit = client.post(f"/browser/sessions/{sid}/receipts/archive")
         assert explicit.status_code == 200

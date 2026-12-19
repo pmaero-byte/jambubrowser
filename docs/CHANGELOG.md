@@ -4,6 +4,67 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Webhook attempt audit history, leased claims and per-member mandate RBAC (19 December 2026)
+
+- **Per-attempt webhook delivery audit history (`backend/core/receipts_webhook.py`,
+  `backend/core/browser_schema.py`, `backend/core/receipts_archive.py`,
+  `backend/routes/browser_control.py`).** New append-only SQLite table
+  `browser_receipt_webhook_attempts` (+ archive/job indexes) records every real
+  delivery attempt (manual push, job retry, worker sweep) with job/archive ids,
+  attempt number, `delivered`/`failed` status, HTTP status, error, HMAC
+  signature, duration, worker id and start/finish timestamps. New
+  `GET /browser/receipts/webhook/attempts?archive_id=&job_id=&status=&limit=`
+  returns rows + stats (422 on bad filters); `/webhook/status` includes attempt
+  stats; archive prune/delete clean up orphaned/related attempts. Every
+  `push_archive_webhook` result includes its `attempt` row.
+- **Leased queue claims (`backend/core/receipts_webhook.py`,
+  `backend/core/browser_schema.py`, `backend/routes/browser_control.py`).**
+  Added `lease_owner`/`lease_expires_at` columns (with ALTER migrations for
+  existing DBs). `claim_due_webhook_jobs()` atomically leases due jobs using a
+  random `<worker>:<token>` for `JAMBU_RECEIPTS_WEBHOOK_LEASE_SECONDS` (default
+  120, clamp 1–3600; worker id `JAMBU_RECEIPTS_WEBHOOK_WORKER_ID` or
+  `worker-<pid>`). Unexpired leases are skipped by other claimants; expired
+  leases are reclaimable; success/failure/reset/delete clears the lease;
+  `process_due_webhook_jobs()` and `POST /webhook/process?worker_id=…` use it.
+  Queue stats expose `leased`; job rows expose lease fields; Archive tab shows
+  leased jobs + delivery attempts.
+- **Per-member mandate RBAC (`backend/core/browser_mandates.py`,
+  `backend/core/browser_schema.py`, `backend/routes/browser_control.py`,
+  `backend/modules/browser_agent.py`, `browser_agent_service.py`,
+  `backend/routes/browser_sessions.py`, `backend/mcp_tools/browser_sessions.py`).**
+  New `browser_mandate_members` table and role policy:
+  `owner`/`manager` (`view/use/manage/revoke`), `operator` (`view/use`),
+  `viewer` (`view`). `create_mandate` seeds the creator as owner and accepts
+  initial `members`; last owner cannot be removed/demoted. New routes
+  `GET/POST /browser/mandates/{id}/members` and
+  `DELETE /browser/mandates/{id}/members/{email}` authorize via admin-key
+  break-glass or an actor role with `manage`; revoke accepts admin key or a
+  member with `revoke`. `POST /browser/sessions` and MCP
+  `browser_session_open(actor=…)` accept `actor` (or `X-Jambu-Actor`); session
+  open checks `use` and every mutating action re-checks member role, raising
+  `mandate_rbac_required` / `mandate_rbac_forbidden` blocked receipts. Legacy
+  zero-member mandates remain open for compatibility.
+- **Mandates UI (`MandatePanel.tsx`, `AgentBrowserPane.tsx`).** Added shared
+  actor email input, member list with role + remove controls, per-mandate add
+  member email/role controls; admin/actor headers sent on create/revoke/member
+  routes and actor sent on session open. Vitest covers member add/remove,
+  actor-only revoke and error states.
+- **Tests.** New/extended coverage: attempt history + stats + archive delete
+  cleanup; leased claim/reclaim/release/worker sweep; RBAC roles, last-owner
+  protection, role removal mid-session, legacy open mandate, HTTP member
+  routes/admin-or-actor authorization, open RBAC rejections, UI member flows.
+- **Local evidence.** Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3307 passed, 18 skipped, 0 failed** in 118.64 s. Frontend
+  **521 passed** / 53 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build
+  success. Docs generator wrote `docs/MCP_TOOLS.md` (60 tools in full); code
+  health baseline no regressions; Ruff clean on new/changed logic files
+  (pre-existing unused imports in `browser_flow.py` and schema-test import
+  ordering untouched). Docs updated README, SECURITY, BROWSER_SESSIONS,
+  EVIDENCE, MCP_REMOTE, DEVELOPER_GUIDE, MCP_TOOLS and
+  `docs/BENCHMARK_REPORT_2026.md` §47.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — Durable webhook retry/DLQ, team mandates and global archive dashboard (19 December 2026)
 
 - **Durable receipt-webhook retry queue + dead-letter (`backend/core/receipts_webhook.py`,

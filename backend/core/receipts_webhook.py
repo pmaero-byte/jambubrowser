@@ -23,6 +23,7 @@ import hmac
 import logging
 import os
 import time
+import uuid
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -40,7 +41,9 @@ DEFAULT_MAX_ATTEMPTS = 6
 DEFAULT_RETRY_BASE_SECONDS = 30.0
 DEFAULT_RETRY_MAX_SECONDS = 3600.0
 DEFAULT_RETRY_INTERVAL_SECONDS = 30.0
+DEFAULT_LEASE_SECONDS = 120.0
 JOB_STATUSES = ("queued", "retrying", "dead_letter", "delivered")
+ATTEMPT_STATUSES = ("delivered", "failed")
 
 
 class WebhookConfigError(RuntimeError):
@@ -141,6 +144,14 @@ def webhook_retry_policy() -> dict[str, Any]:
         "worker_enabled": _truthy(
             os.environ.get("JAMBU_RECEIPTS_WEBHOOK_WORKER", "1")
         ),
+        "worker_id": (
+            (os.environ.get("JAMBU_RECEIPTS_WEBHOOK_WORKER_ID") or "").strip()
+            or f"worker-{os.getpid()}"
+        ),
+        "lease_seconds": _env_float(
+            "JAMBU_RECEIPTS_WEBHOOK_LEASE_SECONDS",
+            DEFAULT_LEASE_SECONDS, 1.0, 3600.0,
+        ),
     }
 
 
@@ -191,6 +202,8 @@ def _job_meta(row: Any) -> dict[str, Any]:
         "created_at": record.get("created_at"),
         "updated_at": record.get("updated_at"),
         "delivered_at": record.get("delivered_at"),
+        "lease_owner": record.get("lease_owner"),
+        "lease_expires_at": record.get("lease_expires_at"),
     }
 
 
@@ -252,12 +265,221 @@ def webhook_queue_stats() -> dict[str, Any]:
         status = str(row["status"] or "")
         if status in counts:
             counts[status] = int(row["n"] or 0)
+    with get_db() as conn:
+        leased_row = conn.execute(
+            "SELECT COUNT(*) AS n FROM browser_receipt_webhook_jobs "
+            "WHERE lease_owner IS NOT NULL AND lease_expires_at > ?",
+            (time.time(),),
+        ).fetchone()
+    leased = int(leased_row["n"] or 0) if leased_row is not None else 0
     open_jobs = counts["queued"] + counts["retrying"]
     return {
         **counts,
+        "leased": leased,
         "open": open_jobs,
         "total": sum(counts.values()),
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Per-attempt webhook delivery audit history
+# ---------------------------------------------------------------------------
+
+def _attempt_meta(row: Any) -> dict[str, Any]:
+    record = dict(row)
+    return {
+        "id": record.get("id"),
+        "job_id": record.get("job_id"),
+        "archive_id": record.get("archive_id"),
+        "attempt_no": int(record.get("attempt_no") or 0),
+        "status": record.get("status") or "failed",
+        "http_status": record.get("http_status"),
+        "error": record.get("error"),
+        "signature": record.get("signature"),
+        "duration_ms": record.get("duration_ms"),
+        "worker_id": record.get("worker_id"),
+        "started_at": record.get("started_at"),
+        "finished_at": record.get("finished_at"),
+        "created_at": record.get("created_at"),
+    }
+
+
+def record_webhook_attempt(
+    archive_id: int, *, job_id: Optional[int] = None, status: str,
+    http_status: Optional[int] = None, error: Optional[str] = None,
+    signature: Optional[str] = None, duration_ms: Optional[int] = None,
+    worker_id: Optional[str] = None, started_at: Optional[float] = None,
+    finished_at: Optional[float] = None,
+) -> dict[str, Any]:
+    """Append one delivery-attempt audit row for an archive snapshot."""
+    from backend.core.database import get_db
+
+    now = time.time()
+    started = float(started_at) if started_at is not None else now
+    finished = float(finished_at) if finished_at is not None else now
+    if duration_ms is None:
+        duration = max(0, int(round((finished - started) * 1000)))
+    else:
+        duration = max(0, int(duration_ms))
+    state = str(status or "failed")[:24]
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(attempt_no), 0) AS n "
+            "FROM browser_receipt_webhook_attempts WHERE archive_id = ?",
+            (int(archive_id),),
+        ).fetchone()
+        attempt_no = int(row["n"] or 0) + 1 if row is not None else 1
+        cur = conn.execute(
+            "INSERT INTO browser_receipt_webhook_attempts "
+            "(job_id, archive_id, attempt_no, status, http_status, error, "
+            " signature, duration_ms, worker_id, started_at, finished_at, "
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(job_id) if job_id is not None else None,
+                int(archive_id), attempt_no, state,
+                int(http_status) if http_status is not None else None,
+                (str(error)[:300] if error else None),
+                signature, duration,
+                (str(worker_id)[:120] if worker_id else None),
+                started, finished, now,
+            ),
+        )
+        conn.commit()
+        att_id = int(cur.lastrowid)
+        stored = conn.execute(
+            "SELECT * FROM browser_receipt_webhook_attempts WHERE id = ?",
+            (att_id,),
+        ).fetchone()
+    return _attempt_meta(stored) if stored is not None else {
+        "id": att_id, "archive_id": int(archive_id), "job_id": job_id,
+        "attempt_no": attempt_no, "status": state,
+    }
+
+
+def list_webhook_attempts(
+    archive_id: Optional[int] = None, job_id: Optional[int] = None,
+    status: str = "", limit: int = 100,
+) -> list[dict[str, Any]]:
+    """List webhook delivery attempts newest-first (bounded 1..200)."""
+    from backend.core.database import get_db
+
+    bounded = max(1, min(int(limit or 100), 200))
+    clauses: list[str] = []
+    args: list[Any] = []
+    if archive_id is not None:
+        clauses.append("archive_id = ?")
+        args.append(int(archive_id))
+    if job_id is not None:
+        clauses.append("job_id = ?")
+        args.append(int(job_id))
+    status_l = (status or "").strip().lower()
+    if status_l:
+        if status_l not in ATTEMPT_STATUSES:
+            return []
+        clauses.append("status = ?")
+        args.append(status_l)
+    query = "SELECT * FROM browser_receipt_webhook_attempts"
+    if clauses:
+        query += " WHERE " + " AND ".join(clauses)
+    query += " ORDER BY id DESC LIMIT ?"
+    args.append(bounded)
+    with get_db() as conn:
+        rows = conn.execute(query, args).fetchall()
+    return [_attempt_meta(row) for row in rows]
+
+
+def webhook_attempt_stats() -> dict[str, Any]:
+    """Count webhook delivery attempts by outcome."""
+    from backend.core.database import get_db
+
+    counts = {name: 0 for name in ATTEMPT_STATUSES}
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM browser_receipt_webhook_attempts "
+            "GROUP BY status"
+        ).fetchall()
+    for row in rows:
+        state = str(row["status"] or "")
+        if state in counts:
+            counts[state] = int(row["n"] or 0)
+    return {**counts, "total": sum(counts.values())}
+
+
+def _latest_job_id_for_archive(archive_id: int) -> Optional[int]:
+    from backend.core.database import get_db
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id FROM browser_receipt_webhook_jobs "
+            "WHERE archive_id = ? ORDER BY id DESC LIMIT 1",
+            (int(archive_id),),
+        ).fetchone()
+    return int(row["id"]) if row is not None else None
+
+
+def release_webhook_job_lease(job_id: int, *, now: Optional[float] = None) -> None:
+    """Release a claimed lease without changing status/attempt metadata."""
+    from backend.core.database import get_db
+
+    stamp = time.time() if now is None else float(now)
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE browser_receipt_webhook_jobs SET lease_owner = NULL,"
+            " lease_expires_at = NULL, updated_at = ? WHERE id = ?",
+            (stamp, int(job_id)),
+        )
+        conn.commit()
+
+
+def claim_due_webhook_jobs(
+    *, owner: str = "worker", now: Optional[float] = None, limit: int = 20,
+    lease_seconds: Optional[float] = None,
+) -> list[dict[str, Any]]:
+    """Atomically lease due retry jobs to *owner* for one sweep.
+
+    The lease token is ``<owner>:<random>``; rows with an unexpired lease are
+    skipped, so crashed workers become claimable again after
+    ``JAMBU_RECEIPTS_WEBHOOK_LEASE_SECONDS`` (default 120 s).
+    """
+    from backend.core.database import get_db
+
+    policy = webhook_retry_policy()
+    stamp = time.time() if now is None else float(now)
+    bounded = max(1, min(int(limit or 20), 200))
+    if lease_seconds is None:
+        lease = float(policy["lease_seconds"])
+    else:
+        lease = max(1.0, min(float(lease_seconds), 3600.0))
+    base_owner = str(owner or policy["worker_id"]).strip()[:120] or "worker"
+    token = f"{base_owner}:{uuid.uuid4().hex[:12]}"
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id FROM browser_receipt_webhook_jobs "
+            "WHERE status IN ('queued', 'retrying') AND next_attempt_at <= ? "
+            "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
+            "ORDER BY next_attempt_at ASC, id ASC LIMIT ?",
+            (stamp, stamp, bounded),
+        ).fetchall()
+        ids = [int(row["id"]) for row in rows]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(
+            f"UPDATE browser_receipt_webhook_jobs SET lease_owner = ?,"
+            f" lease_expires_at = ?, updated_at = ? WHERE id IN ({placeholders})"
+            " AND status IN ('queued', 'retrying')"
+            " AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+            (token, stamp + lease, stamp, *ids, stamp),
+        )
+        conn.commit()
+        claimed = conn.execute(
+            "SELECT * FROM browser_receipt_webhook_jobs "
+            "WHERE lease_owner = ? AND status IN ('queued', 'retrying') "
+            "ORDER BY next_attempt_at ASC, id ASC",
+            (token,),
+        ).fetchall()
+    return [_job_meta(row) for row in claimed]
 
 
 def schedule_webhook_retry(
@@ -313,7 +535,8 @@ def schedule_webhook_retry(
         conn.execute(
             "UPDATE browser_receipt_webhook_jobs SET status = ?, attempts = ?,"
             " max_attempts = ?, next_attempt_at = ?, last_http_status = ?,"
-            " last_error = ?, updated_at = ? WHERE id = ?",
+            " last_error = ?, updated_at = ?, lease_owner = NULL,"
+            " lease_expires_at = NULL WHERE id = ?",
             (
                 status, attempts, max_attempts, next_attempt_at,
                 int(http_status) if http_status is not None else None,
@@ -341,7 +564,8 @@ def mark_webhook_job_delivered(
         cur = conn.execute(
             "UPDATE browser_receipt_webhook_jobs SET status = 'delivered',"
             " delivered_at = ?, updated_at = ?, last_signature = ?,"
-            " last_error = NULL WHERE archive_id = ? AND status != 'delivered'",
+            " last_error = NULL, lease_owner = NULL, lease_expires_at = NULL"
+            " WHERE archive_id = ? AND status != 'delivered'",
             (stamp, stamp, signature, int(archive_id)),
         )
         conn.commit()
@@ -359,7 +583,8 @@ def reset_webhook_job(
         cur = conn.execute(
             "UPDATE browser_receipt_webhook_jobs SET status = 'retrying',"
             " attempts = 0, next_attempt_at = ?, last_error = NULL,"
-            " delivered_at = NULL, updated_at = ? WHERE id = ?",
+            " delivered_at = NULL, lease_owner = NULL, lease_expires_at = NULL,"
+            " updated_at = ? WHERE id = ?",
             (stamp, stamp, int(job_id)),
         )
         conn.commit()
@@ -387,7 +612,8 @@ def _dead_letter_job(job_id: int, error: str, now: float) -> None:
     with get_db() as conn:
         conn.execute(
             "UPDATE browser_receipt_webhook_jobs SET status = 'dead_letter',"
-            " last_error = ?, updated_at = ? WHERE id = ?",
+            " last_error = ?, updated_at = ?, lease_owner = NULL,"
+            " lease_expires_at = NULL WHERE id = ?",
             (str(error)[:300], now, int(job_id)),
         )
         conn.commit()
@@ -395,14 +621,15 @@ def _dead_letter_job(job_id: int, error: str, now: float) -> None:
 
 async def push_archive_webhook(
     archive_id: int, *, force: bool = False,
+    worker_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """POST one archive snapshot to the configured signed webhook.
 
-    Never raises for transport/HTTP failures: returns a result dict and
-    records ``delivered``/``failed`` status + attempt count on the archive
-    (plus a durable retry job on failure). Raises ``LookupError`` for an
-    unknown archive and ``WebhookConfigError`` for invalid/missing
-    configuration when a URL is set.
+    Never raises for transport/HTTP failures: returns a result dict, records
+    ``delivered``/``failed`` status + attempt count on the archive, appends a
+    per-attempt audit row and creates/updates the durable retry job on
+    failure. Raises ``LookupError`` for an unknown archive and
+    ``WebhookConfigError`` for invalid/missing configuration when URL set.
     """
     archive = get_receipt_archive(archive_id)
     if archive is None:
@@ -428,6 +655,7 @@ async def push_archive_webhook(
 
     from backend.decentralized.meshpay.jsjson import js_dumps
 
+    started_at = time.time()
     envelope = build_webhook_envelope(archive)
     body = js_dumps(envelope)
     if len(body.encode("utf-8")) > MAX_WEBHOOK_BODY_BYTES:
@@ -436,9 +664,13 @@ async def push_archive_webhook(
         job = schedule_webhook_retry(
             archive_id, error=error, dead_letter=True,
         )
+        attempt = record_webhook_attempt(
+            archive_id, job_id=job.get("id"), status="failed", error=error,
+            started_at=started_at, finished_at=time.time(), worker_id=worker_id,
+        )
         return {
             "archive_id": archive_id, "delivered": False, "status": "failed",
-            "error": error, "job": job,
+            "error": error, "job": job, "attempt": attempt,
         }
     timestamp = str(int(time.time()))
     signature = sign_webhook_body(config["secret"], timestamp, body)
@@ -462,12 +694,17 @@ async def push_archive_webhook(
         error = f"{type(exc).__name__}: {str(exc)[:220]}"
         record_webhook_delivery(archive_id, status="failed", error=error)
         job = schedule_webhook_retry(archive_id, error=error)
+        attempt = record_webhook_attempt(
+            archive_id, job_id=job.get("id"), status="failed", error=error,
+            started_at=started_at, finished_at=time.time(), worker_id=worker_id,
+        )
         return {
             "archive_id": archive_id, "delivered": False, "status": "failed",
-            "error": error, "job": job,
+            "error": error, "job": job, "attempt": attempt,
         }
     if 200 <= response.status_code < 300:
         delivered_at = time.time()
+        job_id = _latest_job_id_for_archive(archive_id)
         record_webhook_delivery(
             archive_id, status="delivered", signature=signature,
             delivered_at=delivered_at,
@@ -475,19 +712,31 @@ async def push_archive_webhook(
         mark_webhook_job_delivered(
             archive_id, signature=signature, now=delivered_at,
         )
+        attempt = record_webhook_attempt(
+            archive_id, job_id=job_id, status="delivered",
+            http_status=response.status_code, signature=signature,
+            started_at=started_at, finished_at=delivered_at,
+            worker_id=worker_id,
+        )
         return {
             "archive_id": archive_id, "delivered": True, "status": "delivered",
             "http_status": response.status_code, "signature": signature,
-            "delivered_at": delivered_at,
+            "delivered_at": delivered_at, "attempt": attempt,
         }
     error = f"HTTP {response.status_code}: {response.text[:180]}"
     record_webhook_delivery(archive_id, status="failed", error=error)
     job = schedule_webhook_retry(
         archive_id, error=error, http_status=response.status_code,
     )
+    attempt = record_webhook_attempt(
+        archive_id, job_id=job.get("id"), status="failed",
+        http_status=response.status_code, error=error,
+        started_at=started_at, finished_at=time.time(), worker_id=worker_id,
+    )
     return {
         "archive_id": archive_id, "delivered": False, "status": "failed",
         "http_status": response.status_code, "error": error, "job": job,
+        "attempt": attempt,
     }
 
 
@@ -511,15 +760,20 @@ async def maybe_push_archive(archive_meta: dict[str, Any]) -> Optional[dict[str,
 
 async def process_due_webhook_jobs(
     *, now: Optional[float] = None, limit: int = 20,
+    worker_id: Optional[str] = None, lease_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Deliver jobs whose ``next_attempt_at`` is due; return a sweep summary."""
-    from backend.core.database import get_db
-
+    """Lease and deliver due retry jobs; return a sweep summary."""
     policy = webhook_retry_policy()
     stamp = time.time() if now is None else float(now)
+    worker = (
+        (worker_id or "").strip()
+        or (os.environ.get("JAMBU_RECEIPTS_WEBHOOK_WORKER_ID") or "").strip()
+        or policy["worker_id"]
+    )
     summary: dict[str, Any] = {
         "processed": 0, "delivered": 0, "failed": 0, "dead_lettered": 0,
         "configured": False, "worker_enabled": policy["worker_enabled"],
+        "worker": worker, "claimed": 0,
     }
     try:
         config = webhook_config()
@@ -530,40 +784,52 @@ async def process_due_webhook_jobs(
         return summary
     summary["configured"] = True
     bounded = max(1, min(int(limit or 20), 200))
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM browser_receipt_webhook_jobs "
-            "WHERE status IN ('queued', 'retrying') AND next_attempt_at <= ? "
-            "ORDER BY next_attempt_at ASC, id ASC LIMIT ?",
-            (stamp, bounded),
-        ).fetchall()
-    for row in rows:
-        job = dict(row)
+    jobs = claim_due_webhook_jobs(
+        owner=worker, now=stamp, limit=bounded, lease_seconds=lease_seconds,
+    )
+    summary["claimed"] = len(jobs)
+    for job in jobs:
         job_id = int(job["id"])
         archive_id = int(job["archive_id"])
-        if get_receipt_archive(archive_id) is None:
-            _dead_letter_job(job_id, "receipt archive no longer exists", stamp)
-            summary["processed"] += 1
-            summary["failed"] += 1
-            summary["dead_lettered"] += 1
-            continue
         try:
-            result = await push_archive_webhook(archive_id, force=True)
-        except LookupError:
-            _dead_letter_job(job_id, "receipt archive no longer exists", stamp)
-            summary["processed"] += 1
-            summary["failed"] += 1
-            summary["dead_lettered"] += 1
-            continue
-        summary["processed"] += 1
-        if result.get("delivered"):
-            summary["delivered"] += 1
-        else:
-            summary["failed"] += 1
-            current = get_webhook_job(job_id)
-            if current is not None and current.get("status") == "dead_letter":
+            if get_receipt_archive(archive_id) is None:
+                _dead_letter_job(job_id, "receipt archive no longer exists", stamp)
+                summary["processed"] += 1
+                summary["failed"] += 1
                 summary["dead_lettered"] += 1
+                continue
+            try:
+                result = await push_archive_webhook(
+                    archive_id, force=True, worker_id=worker,
+                )
+            except LookupError:
+                _dead_letter_job(job_id, "receipt archive no longer exists", stamp)
+                summary["processed"] += 1
+                summary["failed"] += 1
+                summary["dead_lettered"] += 1
+                continue
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {str(exc)[:220]}"
+                updated = schedule_webhook_retry(
+                    archive_id, error=error, now=stamp,
+                )
+                summary["processed"] += 1
+                summary["failed"] += 1
+                if updated.get("status") == "dead_letter":
+                    summary["dead_lettered"] += 1
+                continue
+            summary["processed"] += 1
+            if result.get("delivered"):
+                summary["delivered"] += 1
+            else:
+                summary["failed"] += 1
+                current = get_webhook_job(job_id)
+                if current is not None and current.get("status") == "dead_letter":
+                    summary["dead_lettered"] += 1
+        finally:
+            release_webhook_job_lease(job_id, now=stamp)
     summary["queue"] = webhook_queue_stats()
+    summary["attempts"] = webhook_attempt_stats()
     return summary
 
 
@@ -578,7 +844,10 @@ async def run_webhook_retry_loop(interval: Optional[float] = None) -> None:
         try:
             summary = await process_due_webhook_jobs()
             if summary.get("processed"):
-                log.info("receipts webhook retry sweep: %s", summary)
+                log.info(
+                    "receipts webhook retry sweep by %s: %s",
+                    summary.get("worker"), summary,
+                )
         except asyncio.CancelledError:
             raise
         except Exception:

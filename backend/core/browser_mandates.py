@@ -20,6 +20,14 @@ MANDATE_CAPABILITIES = (
     "api", "webmcp",
 )
 
+MANDATE_ROLES = ("owner", "manager", "operator", "viewer")
+ROLE_PERMISSIONS = {
+    "owner": frozenset({"view", "use", "manage", "revoke"}),
+    "manager": frozenset({"view", "use", "manage", "revoke"}),
+    "operator": frozenset({"view", "use"}),
+    "viewer": frozenset({"view"}),
+}
+
 _ACTION_CAPABILITIES = {
     "navigate": "navigate",
     "reload": "navigate",
@@ -199,11 +207,233 @@ def _row_to_mandate(row: Any, now: Optional[float] = None) -> dict[str, Any]:
     }
 
 
+def _normalize_member_email(raw: Any) -> str:
+    text = str(raw or "").strip().lower()
+    if not text or len(text) > 120 or any(ch.isspace() for ch in text):
+        raise ValueError(f"invalid member email: {raw!r}")
+    return text
+
+
+def _normalize_role(raw: Any) -> str:
+    role = str(raw or "").strip().lower()
+    if role not in MANDATE_ROLES:
+        raise ValueError(
+            f"unknown mandate role {raw!r}; allowed: {', '.join(MANDATE_ROLES)}"
+        )
+    return role
+
+
+def _member_input(item: Any) -> tuple[str, str]:
+    if isinstance(item, dict):
+        email = item.get("email")
+        role = item.get("role", "operator")
+    else:
+        email = getattr(item, "email", None)
+        role = getattr(item, "role", "operator")
+    return _normalize_member_email(email), _normalize_role(role)
+
+
+def _member_meta(row: Any) -> dict[str, Any]:
+    record = dict(row)
+    return {
+        "mandate_id": record.get("mandate_id"),
+        "email": record.get("email"),
+        "role": record.get("role"),
+        "added_by": record.get("added_by"),
+        "added_at": record.get("added_at"),
+        "updated_at": record.get("updated_at"),
+    }
+
+
+def list_mandate_members(mandate_id: int) -> list[dict[str, Any]]:
+    """List the per-member RBAC rows for a mandate."""
+    from backend.core.database import get_db
+
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM browser_mandate_members WHERE mandate_id = ? "
+            "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'manager' THEN 1 "
+            "WHEN 'operator' THEN 2 ELSE 3 END, email",
+            (int(mandate_id),),
+        ).fetchall()
+    return [_member_meta(row) for row in rows]
+
+
+def get_mandate_member(mandate_id: int, email: str) -> Optional[dict[str, Any]]:
+    """Fetch one member row of a mandate (or None)."""
+    from backend.core.database import get_db
+
+    try:
+        clean = _normalize_member_email(email)
+    except ValueError:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM browser_mandate_members "
+            "WHERE mandate_id = ? AND email = ?",
+            (int(mandate_id), clean),
+        ).fetchone()
+    return _member_meta(row) if row is not None else None
+
+
+def add_mandate_member(
+    mandate_id: int, email: str, role: str = "operator",
+    *, added_by: Optional[str] = None,
+) -> dict[str, Any]:
+    """Add or update one member role; keeps at least one owner."""
+    from backend.core.database import get_db
+
+    clean_email = _normalize_member_email(email)
+    clean_role = _normalize_role(role)
+    now = time.time()
+    actor = str(added_by or "operator").strip().lower()[:120] or "operator"
+    with get_db() as conn:
+        mandate = conn.execute(
+            "SELECT id FROM browser_mandates WHERE id = ?", (int(mandate_id),),
+        ).fetchone()
+        if mandate is None:
+            raise LookupError(f"mandate {mandate_id} not found")
+        existing = conn.execute(
+            "SELECT * FROM browser_mandate_members "
+            "WHERE mandate_id = ? AND email = ?",
+            (int(mandate_id), clean_email),
+        ).fetchone()
+        if existing is not None and existing["role"] == "owner" and clean_role != "owner":
+            owners = conn.execute(
+                "SELECT COUNT(*) AS n FROM browser_mandate_members "
+                "WHERE mandate_id = ? AND role = 'owner'",
+                (int(mandate_id),),
+            ).fetchone()
+            if int(owners["n"] or 0) <= 1:
+                raise ValueError("mandate must keep at least one owner")
+        if existing is not None:
+            conn.execute(
+                "UPDATE browser_mandate_members SET role = ?, added_by = ?,"
+                " updated_at = ? WHERE mandate_id = ? AND email = ?",
+                (clean_role, actor, now, int(mandate_id), clean_email),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO browser_mandate_members "
+                "(mandate_id, email, role, added_by, added_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (int(mandate_id), clean_email, clean_role, actor, now, now),
+            )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM browser_mandate_members "
+            "WHERE mandate_id = ? AND email = ?",
+            (int(mandate_id), clean_email),
+        ).fetchone()
+    return _member_meta(row)
+
+
+def remove_mandate_member(mandate_id: int, email: str) -> bool:
+    """Remove one mandate member; refuses removing the last owner."""
+    from backend.core.database import get_db
+
+    clean_email = _normalize_member_email(email)
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT * FROM browser_mandate_members "
+            "WHERE mandate_id = ? AND email = ?",
+            (int(mandate_id), clean_email),
+        ).fetchone()
+        if existing is None:
+            return False
+        if existing["role"] == "owner":
+            owners = conn.execute(
+                "SELECT COUNT(*) AS n FROM browser_mandate_members "
+                "WHERE mandate_id = ? AND role = 'owner'",
+                (int(mandate_id),),
+            ).fetchone()
+            if int(owners["n"] or 0) <= 1:
+                raise ValueError("cannot remove the last owner from a mandate")
+        conn.execute(
+            "DELETE FROM browser_mandate_members "
+            "WHERE mandate_id = ? AND email = ?",
+            (int(mandate_id), clean_email),
+        )
+        conn.commit()
+        return True
+
+
+def check_mandate_permission(
+    mandate_id: int, actor: Optional[str], permission: str,
+) -> str:
+    """Return the actor's role if it grants *permission*; else raise.
+
+    Mandates with no member rows are legacy pre-RBAC rows and act as open
+    owner-scoped grants. New mandates always seed the creator as owner.
+    """
+    from backend.core.database import get_db
+
+    perm = str(permission or "").strip().lower()
+    now = time.time()
+    with get_db() as conn:
+        mandate = conn.execute(
+            "SELECT * FROM browser_mandates WHERE id = ?", (int(mandate_id),),
+        ).fetchone()
+        if mandate is None:
+            raise MandateError(
+                "mandate_not_found", f"no browser mandate with id {mandate_id}",
+            )
+        status_value = _row_to_mandate(mandate, now)["status"]
+        if status_value == "revoked":
+            raise MandateError(
+                "mandate_revoked", f"mandate {mandate_id} has been revoked",
+            )
+        if status_value == "expired":
+            raise MandateError(
+                "mandate_expired", f"mandate {mandate_id} has expired",
+            )
+        rows = conn.execute(
+            "SELECT email, role FROM browser_mandate_members WHERE mandate_id = ?",
+            (int(mandate_id),),
+        ).fetchall()
+    if not rows:
+        return "owner"
+    actor_clean = str(actor or "").strip().lower()
+    if not actor_clean:
+        raise MandateError(
+            "mandate_rbac_required",
+            f"actor email is required to perform {perm!r} on mandate {mandate_id}",
+        )
+    role = next(
+        (str(row["role"]) for row in rows if row["email"] == actor_clean),
+        None,
+    )
+    if role is None:
+        raise MandateError(
+            "mandate_rbac_forbidden",
+            f"actor {actor_clean!r} is not a member of mandate {mandate_id}",
+        )
+    allowed = ROLE_PERMISSIONS.get(role, frozenset())
+    if perm not in allowed:
+        raise MandateError(
+            "mandate_rbac_forbidden",
+            f"role {role!r} cannot {perm!r} mandate {mandate_id}",
+        )
+    return role
+
+
+def seed_mandate_members(
+    mandate_id: int, created_by: str,
+    members: Optional[list[tuple[str, str]]] = None,
+) -> list[dict[str, Any]]:
+    """Internal bootstrap: creator becomes owner, then add validated members."""
+    add_mandate_member(mandate_id, created_by, "owner", added_by=created_by)
+    for email, role in members or []:
+        add_mandate_member(mandate_id, email, role, added_by=created_by)
+    return list_mandate_members(mandate_id)
+
+
 def create_mandate(
     name: str, origins: Any, capabilities: Any, *,
     team_id: Optional[int] = None, created_by: str = "operator",
     max_actions: int = 25, require_approval: bool = True,
     expires_at: Optional[float] = None, note: str = "",
+    members: Optional[list[Any]] = None,
 ) -> dict[str, Any]:
     """Persist a new mandate; raises ``ValueError`` on invalid input."""
     from backend.core.database import get_db
@@ -240,6 +470,8 @@ def create_mandate(
             raise ValueError(f"team {team_id_int} does not exist")
         team_id = team_id_int
     created = str(created_by or "operator").strip()[:80] or "operator"
+    _normalize_member_email(created)
+    validated_members = [_member_input(item) for item in (members or [])]
     with get_db() as conn:
         cur = conn.execute(
             "INSERT INTO browser_mandates "
@@ -257,6 +489,7 @@ def create_mandate(
         )
         conn.commit()
         mandate_id = int(cur.lastrowid)
+    seed_mandate_members(mandate_id, created, validated_members)
     created_mandate = get_mandate(mandate_id)
     assert created_mandate is not None
     return created_mandate
@@ -322,8 +555,9 @@ def revoke_mandate(mandate_id: int) -> Optional[dict[str, Any]]:
 
 def validate_mandate_for_session(
     mandate_id: int, allow_domains: list[str], require_approval: bool,
+    *, actor: Optional[str] = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Verify a mandate is usable and covers the requested allowlist."""
+    """Verify a mandate is usable, covers allowlist and actor has ``use``."""
     mandate = get_mandate(mandate_id)
     if mandate is None:
         raise MandateError(
@@ -349,14 +583,16 @@ def validate_mandate_for_session(
                 f"requested allow_domain {raw!r} is outside mandate "
                 f"{mandate['name']!r} origins {mandate['origins']}",
             )
+    check_mandate_permission(mandate_id, actor, "use")
     effective_require = bool(require_approval or mandate["require_approval"])
     return mandate, effective_require
 
 
 def consume_mandate_action(
     mandate_id: int, capability: str, *, target_url: str = "",
+    actor: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Check scope/expiry and atomically consume one action on a mandate."""
+    """Check scope/RBAC/expiry and atomically consume one action on a mandate."""
     from backend.core.database import get_db
 
     now = time.time()
@@ -396,6 +632,7 @@ def consume_mandate_action(
                             f"{host} is outside mandate {mandate['name']!r} "
                             f"origins {mandate['origins']}",
                         )
+            check_mandate_permission(int(mandate_id), actor, "use")
         else:
             mandate = None
             raise MandateError(

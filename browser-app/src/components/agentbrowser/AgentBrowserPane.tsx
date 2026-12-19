@@ -91,6 +91,7 @@ export function AgentBrowserPane() {
   const [adminKey, setAdminKey] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [selectedMandateId, setSelectedMandateId] = useState<number | null>(null);
+  const [actor, setActor] = useState("operator");
   const [rightTab, setRightTab] = useState<
     "ax" | "receipts" | "archives" | "mandates"
   >("ax");
@@ -328,6 +329,7 @@ export function AgentBrowserPane() {
         scrub_pii: true, // page text is untrusted input to the model
         network_mode: networkMode,
         ...(selectedMandateId !== null ? { mandate_id: selectedMandateId } : {}),
+        ...(actor.trim() ? { actor: actor.trim() } : {}),
       }),
     });
     if (!res.ok) {
@@ -338,7 +340,7 @@ export function AgentBrowserPane() {
     setSessionId(body.session_id);
     sessionRef.current = body.session_id;
     return body.session_id;
-  }, [networkMode, selectedMandateId]);
+  }, [networkMode, selectedMandateId, actor]);
 
   const navigate = useCallback(
     async (raw: string) => {
@@ -1033,6 +1035,8 @@ export function AgentBrowserPane() {
               <MandatePanel
                 adminKey={adminKey}
                 onAdminKeyChange={setAdminKey}
+                actor={actor}
+                onActorChange={setActor}
                 selectedMandateId={selectedMandateId}
                 onSelectMandate={setSelectedMandateId}
               />

@@ -46,15 +46,49 @@ describe("MandatePanel", () => {
     mockFetch.mockReset();
   });
 
-  it("lists mandates, selects for next session, creates and revokes with admin key", async () => {
+  it("lists mandates + members, selects, creates, manages members and revokes", async () => {
     let mandates = [activeMandate, revokedMandate];
+    const membersByMandate: Record<number, Array<Record<string, string>>> = {
+      3: [
+        { mandate_id: "3", email: "alice@example.com", role: "owner" },
+        { mandate_id: "3", email: "bob@example.com", role: "operator" },
+      ],
+      4: [],
+      5: [{ mandate_id: "5", email: "alice@example.com", role: "owner" }],
+    };
     const onSelectMandate = vi.fn();
     const onAdminKeyChange = vi.fn();
+    const onActorChange = vi.fn();
     mockFetch.mockImplementation(async (path: string, options?: RequestInit) => {
       const p = String(path);
       const method = (options?.method || "GET").toUpperCase();
       if (p.startsWith("/browser/mandates?") && method === "GET") {
         return jsonResponse({ mandates, count: mandates.length });
+      }
+      const memberList = /^\/browser\/mandates\/(\d+)\/members$/.exec(p);
+      if (memberList && method === "GET") {
+        const id = Number(memberList[1]);
+        const members = membersByMandate[id] ?? [];
+        return jsonResponse({ mandate_id: id, members, count: members.length });
+      }
+      if (memberList && method === "POST") {
+        const id = Number(memberList[1]);
+        const body = JSON.parse(String(options?.body || "{}"));
+        const member = { mandate_id: String(id), email: body.email, role: body.role };
+        membersByMandate[id] = [
+          ...(membersByMandate[id] ?? []).filter((m) => m.email !== body.email),
+          member,
+        ];
+        return jsonResponse({ mandate_id: id, member });
+      }
+      const memberDelete = /^\/browser\/mandates\/(\d+)\/members\/(.+)$/.exec(p);
+      if (memberDelete && method === "DELETE") {
+        const id = Number(memberDelete[1]);
+        const email = decodeURIComponent(memberDelete[2]);
+        membersByMandate[id] = (membersByMandate[id] ?? []).filter(
+          (m) => m.email !== email,
+        );
+        return jsonResponse({ removed: true, mandate_id: id, email });
       }
       if (p === "/browser/mandates" && method === "POST") {
         const body = JSON.parse(String(options?.body || "{}"));
@@ -85,6 +119,8 @@ describe("MandatePanel", () => {
       <MandatePanel
         adminKey="admin-secret"
         onAdminKeyChange={onAdminKeyChange}
+        actor="alice@example.com"
+        onActorChange={onActorChange}
         selectedMandateId={null}
         onSelectMandate={onSelectMandate}
       />,
@@ -100,6 +136,11 @@ describe("MandatePanel", () => {
     expect(screen.getAllByText(/actions: 1\/5 \(4 left\)/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/team #7/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("revoked")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByText(/alice@example\.com \(owner\)/)).toBeInTheDocument(),
+    );
+    expect(screen.getByText(/bob@example\.com \(operator\)/)).toBeInTheDocument();
+    expect(screen.getByText(/legacy open \(no member roles\)/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText("Use mandate 3 for new session"));
     expect(onSelectMandate).toHaveBeenCalledWith(3);
@@ -134,6 +175,7 @@ describe("MandatePanel", () => {
     expect(createCall).toBeTruthy();
     expect(createCall?.[1]?.headers).toMatchObject({
       "X-Admin-Api-Key": "admin-secret",
+      "X-Jambu-Actor": "alice@example.com",
     });
     const body = JSON.parse(String(createCall?.[1]?.body));
     expect(body).toMatchObject({
@@ -144,11 +186,50 @@ describe("MandatePanel", () => {
       team_id: 12,
       require_approval: true,
       note: "weekly ops",
+      created_by: "alice@example.com",
     });
     expect(body.capabilities).toEqual(
       expect.arrayContaining(["navigate", "click", "type", "upload"]),
     );
     expect(onSelectMandate).toHaveBeenCalledWith(5);
+
+    // Add + remove a member with the shared actor/admin headers.
+    fireEvent.change(screen.getByLabelText("New member email for mandate 3"), {
+      target: { value: "carol@example.com" },
+    });
+    fireEvent.change(screen.getByLabelText("New member role for mandate 3"), {
+      target: { value: "viewer" },
+    });
+    fireEvent.click(screen.getByLabelText("Add member to mandate 3"));
+    await waitFor(() =>
+      expect(screen.getByText(/Added carol@example\.com to mandate #3 as viewer\./))
+        .toBeInTheDocument(),
+    );
+    const addMemberCall = mockFetch.mock.calls.find(
+      ([p, opts]) => String(p) === "/browser/mandates/3/members" && opts?.method === "POST",
+    );
+    expect(addMemberCall?.[1]?.headers).toMatchObject({
+      "X-Admin-Api-Key": "admin-secret",
+      "X-Jambu-Actor": "alice@example.com",
+    });
+    expect(JSON.parse(String(addMemberCall?.[1]?.body))).toEqual({
+      email: "carol@example.com", role: "viewer",
+    });
+
+    fireEvent.click(screen.getByLabelText("Remove member bob@example.com from mandate 3"));
+    await waitFor(() =>
+      expect(screen.getByText(/Removed bob@example\.com from mandate #3\./))
+        .toBeInTheDocument(),
+    );
+    const removeMemberCall = mockFetch.mock.calls.find(
+      ([p, opts]) =>
+        String(p) === "/browser/mandates/3/members/bob%40example.com" &&
+        opts?.method === "DELETE",
+    );
+    expect(removeMemberCall?.[1]?.headers).toMatchObject({
+      "X-Admin-Api-Key": "admin-secret",
+      "X-Jambu-Actor": "alice@example.com",
+    });
 
     fireEvent.click(screen.getByLabelText("Revoke mandate 3"));
     await waitFor(() =>
@@ -159,18 +240,24 @@ describe("MandatePanel", () => {
     );
     expect(revokeCall?.[1]?.headers).toMatchObject({
       "X-Admin-Api-Key": "admin-secret",
+      "X-Jambu-Actor": "alice@example.com",
     });
   });
 
-  it("requires an admin key for mutations and lets the operator clear selection", async () => {
+  it("requires an admin key or actor for mutations and lets the operator clear selection", async () => {
     const onSelectMandate = vi.fn();
-    mockFetch.mockResolvedValue(
-      jsonResponse({ mandates: [activeMandate], count: 1 }),
-    );
+    mockFetch.mockImplementation(async (path: string) => {
+      if (String(path).endsWith("/members")) {
+        return jsonResponse({ mandate_id: 3, members: [], count: 0 });
+      }
+      return jsonResponse({ mandates: [activeMandate], count: 1 });
+    });
     render(
       <MandatePanel
         adminKey=""
         onAdminKeyChange={vi.fn()}
+        actor=""
+        onActorChange={vi.fn()}
         selectedMandateId={3}
         onSelectMandate={onSelectMandate}
       />,
@@ -185,7 +272,7 @@ describe("MandatePanel", () => {
     ).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Revoke mandate 3"));
     expect(
-      screen.getByText("Enter the operator admin key to revoke a mandate."),
+      screen.getByText("Enter the operator admin key or actor email to revoke a mandate."),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Clear selected mandate"));
     expect(onSelectMandate).toHaveBeenCalledWith(null);
@@ -193,5 +280,46 @@ describe("MandatePanel", () => {
       ([, opts]) => opts?.method && opts.method !== "GET",
     );
     expect(mutationCalls).toHaveLength(0);
+  });
+
+  it("allows a per-member actor to revoke without an admin key", async () => {
+    mockFetch.mockImplementation(async (path: string, options?: RequestInit) => {
+      const p = String(path);
+      if (p.endsWith("/members")) {
+        return jsonResponse({
+          mandate_id: 3,
+          members: [{ mandate_id: 3, email: "alice@example.com", role: "owner" }],
+          count: 1,
+        });
+      }
+      if (p === "/browser/mandates/3/revoke" && options?.method === "POST") {
+        return jsonResponse({ ...activeMandate, active: false, status: "revoked" });
+      }
+      return jsonResponse({ mandates: [activeMandate], count: 1 });
+    });
+    render(
+      <MandatePanel
+        adminKey=""
+        onAdminKeyChange={vi.fn()}
+        actor="alice@example.com"
+        onActorChange={vi.fn()}
+        selectedMandateId={null}
+        onSelectMandate={vi.fn()}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByText("Checkout research")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByLabelText("Revoke mandate 3"));
+    await waitFor(() =>
+      expect(screen.getByText(/Revoked mandate #3/)).toBeInTheDocument(),
+    );
+    const revokeCall = mockFetch.mock.calls.find(
+      ([p, opts]) =>
+        String(p) === "/browser/mandates/3/revoke" && opts?.method === "POST",
+    );
+    expect(revokeCall?.[1]?.headers).toEqual({
+      "X-Jambu-Actor": "alice@example.com",
+    });
   });
 });

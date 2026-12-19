@@ -26,12 +26,49 @@ def ensure_browser_control_tables(cursor: sqlite3.Cursor) -> None:
             last_signature TEXT,
             created_at REAL DEFAULT (CAST(strftime('%s','now') AS REAL)),
             updated_at REAL DEFAULT (CAST(strftime('%s','now') AS REAL)),
-            delivered_at REAL
+            delivered_at REAL,
+            lease_owner TEXT,
+            lease_expires_at REAL
         )
     """)
+    for column, ddl in (
+        ("lease_owner", "ALTER TABLE browser_receipt_webhook_jobs ADD COLUMN lease_owner TEXT"),
+        ("lease_expires_at", "ALTER TABLE browser_receipt_webhook_jobs ADD COLUMN lease_expires_at REAL"),
+    ):
+        try:
+            cursor.execute(f"SELECT {column} FROM browser_receipt_webhook_jobs LIMIT 1")
+        except sqlite3.OperationalError:
+            cursor.execute(ddl)
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_browser_receipt_webhook_jobs_due "
         "ON browser_receipt_webhook_jobs(status, next_attempt_at)"
+    )
+    # Append-only per-attempt webhook delivery audit history (every real POST
+    # attempt: manual push, job retry or background worker sweep).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS browser_receipt_webhook_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER,
+            archive_id INTEGER NOT NULL,
+            attempt_no INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            http_status INTEGER,
+            error TEXT,
+            signature TEXT,
+            duration_ms INTEGER,
+            worker_id TEXT,
+            started_at REAL NOT NULL,
+            finished_at REAL NOT NULL,
+            created_at REAL NOT NULL
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_browser_receipt_webhook_attempts_archive "
+        "ON browser_receipt_webhook_attempts(archive_id, id DESC)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_browser_receipt_webhook_attempts_job "
+        "ON browser_receipt_webhook_attempts(job_id, id DESC)"
     )
     # Capability-scoped team mandates (origin allowlist, capabilities,
     # action budget, expiry, revocation) enforced on browser sessions.
@@ -54,3 +91,19 @@ def ensure_browser_control_tables(cursor: sqlite3.Cursor) -> None:
             revoked_at REAL
         )
     """)
+    # Per-member RBAC on browser mandates (owner/manager/operator/viewer).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS browser_mandate_members (
+            mandate_id INTEGER NOT NULL,
+            email TEXT NOT NULL,
+            role TEXT NOT NULL,
+            added_by TEXT,
+            added_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (mandate_id, email)
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_browser_mandate_members_email "
+        "ON browser_mandate_members(email)"
+    )

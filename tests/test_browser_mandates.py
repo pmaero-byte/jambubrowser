@@ -66,6 +66,7 @@ def _session(mandate, **overrides):
         allow_domains=["example.com", "other.com"],
         require_approval=False,
         mandate=mandate,
+        mandate_actor="operator",
     )
     kwargs.update(overrides)
     return BrowserAgentSession("bs-mandate", MandatePage(), **kwargs)
@@ -127,23 +128,39 @@ def test_mandate_rejects_bad_input(isolated_db):
 
 def test_validate_mandate_for_session_scope(isolated_db):
     mandate = _mandate(origins=["example.com"], capabilities=["navigate"])
-    ok, require = bm.validate_mandate_for_session(mandate["id"], ["example.com"], False)
+    ok, require = bm.validate_mandate_for_session(
+        mandate["id"], ["example.com"], False, actor="operator",
+    )
     assert ok["id"] == mandate["id"] and require is False
     # A mandate with require_approval forces approval on the session.
     strict = _mandate(name="Strict", require_approval=True)
     _, require_strict = bm.validate_mandate_for_session(
-        strict["id"], ["sub.example.com"], False,
+        strict["id"], ["sub.example.com"], False, actor="operator",
     )
     assert require_strict is True
     with pytest.raises(bm.MandateError) as exc:
-        bm.validate_mandate_for_session(mandate["id"], ["other.com"], False)
+        bm.validate_mandate_for_session(
+            mandate["id"], ["other.com"], False, actor="operator",
+        )
     assert exc.value.reason == "mandate_origin"
     with pytest.raises(bm.MandateError) as exc:
-        bm.validate_mandate_for_session(999999, ["example.com"], False)
+        bm.validate_mandate_for_session(
+            999999, ["example.com"], False, actor="operator",
+        )
     assert exc.value.reason == "mandate_not_found"
-    bm.revoke_mandate(mandate["id"])
     with pytest.raises(bm.MandateError) as exc:
         bm.validate_mandate_for_session(mandate["id"], ["example.com"], False)
+    assert exc.value.reason == "mandate_rbac_required"
+    with pytest.raises(bm.MandateError) as exc:
+        bm.validate_mandate_for_session(
+            mandate["id"], ["example.com"], False, actor="intruder@example.com",
+        )
+    assert exc.value.reason == "mandate_rbac_forbidden"
+    bm.revoke_mandate(mandate["id"])
+    with pytest.raises(bm.MandateError) as exc:
+        bm.validate_mandate_for_session(
+            mandate["id"], ["example.com"], False, actor="operator",
+        )
     assert exc.value.reason == "mandate_revoked"
 
 
@@ -331,3 +348,221 @@ class TestMandateRoutes:
             "/browser/mandates/999999/revoke",
             headers={"X-Admin-Api-Key": "mandate-admin"},
         ).status_code == 404
+
+
+def test_mandate_member_rbac_roles_and_enforcement(isolated_db):
+    from backend.core.database import get_db
+
+    mandate = bm.create_mandate(
+        "RBAC run", ["example.com"], ["navigate"],
+        created_by="Alice@Example.com",
+        members=[
+            {"email": "Bob@Example.com", "role": "operator"},
+            {"email": "carol@example.com", "role": "viewer"},
+            {"email": "dave@example.com", "role": "manager"},
+        ],
+        max_actions=5,
+    )
+    mid = mandate["id"]
+    members = bm.list_mandate_members(mid)
+    assert {m["email"]: m["role"] for m in members} == {
+        "alice@example.com": "owner",
+        "bob@example.com": "operator",
+        "carol@example.com": "viewer",
+        "dave@example.com": "manager",
+    }
+    assert bm.check_mandate_permission(mid, "alice@example.com", "manage") == "owner"
+    assert bm.check_mandate_permission(mid, "dave@example.com", "revoke") == "manager"
+    assert bm.check_mandate_permission(mid, "bob@example.com", "use") == "operator"
+    for actor, perm, reason in [
+        (None, "use", "mandate_rbac_required"),
+        ("", "use", "mandate_rbac_required"),
+        ("nobody@example.com", "use", "mandate_rbac_forbidden"),
+        ("carol@example.com", "use", "mandate_rbac_forbidden"),
+        ("bob@example.com", "manage", "mandate_rbac_forbidden"),
+    ]:
+        with pytest.raises(bm.MandateError) as exc:
+            bm.check_mandate_permission(mid, actor, perm)
+        assert exc.value.reason == reason
+
+    # Legacy zero-member mandate rows remain open.
+    legacy = _mandate(name="Legacy", origins=["example.com"], capabilities=["navigate"])
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM browser_mandate_members WHERE mandate_id = ?",
+            (legacy["id"],),
+        )
+        conn.commit()
+    assert bm.check_mandate_permission(legacy["id"], None, "use") == "owner"
+    legacy_session = _session(legacy, mandate_actor=None)
+    run(legacy_session.navigate("https://example.com/legacy-ok"))
+
+    updated = bm.add_mandate_member(
+        mid, "bob@example.com", "viewer", added_by="alice@example.com",
+    )
+    assert updated["role"] == "viewer"
+    with pytest.raises(ValueError, match="owner"):
+        bm.add_mandate_member(mid, "alice@example.com", "viewer")
+    with pytest.raises(ValueError, match="owner"):
+        bm.remove_mandate_member(mid, "alice@example.com")
+    with pytest.raises(ValueError, match="unknown mandate role"):
+        bm.add_mandate_member(mid, "new@example.com", "root")
+    with pytest.raises(ValueError, match="invalid member email"):
+        bm.add_mandate_member(mid, "bad email", "operator")
+    assert bm.remove_mandate_member(mid, "bob@example.com") is True
+    assert bm.remove_mandate_member(mid, "bob@example.com") is False
+
+    # Per-member enforcement is checked on every session action and reflects
+    # role changes / removals made after the session was opened.
+    session_mandate = bm.create_mandate(
+        "RBAC session", ["example.com"], ["navigate"],
+        created_by="alice@example.com",
+        members=[
+            {"email": "bob@example.com", "role": "operator"},
+            {"email": "carol@example.com", "role": "viewer"},
+        ],
+        max_actions=3,
+    )
+    smid = session_mandate["id"]
+    bob_session = _session(session_mandate, mandate_actor="bob@example.com")
+    run(bob_session.navigate("https://example.com/start"))
+    carol_session = _session(session_mandate, mandate_actor="carol@example.com")
+    with pytest.raises(SessionRefused) as exc:
+        run(carol_session.navigate("https://example.com/x"))
+    assert exc.value.reason == "mandate_rbac_forbidden"
+    assert carol_session.receipts()["steps"][-1]["outcome"] == "blocked"
+    anon_session = _session(session_mandate, mandate_actor=None)
+    with pytest.raises(SessionRefused) as exc:
+        run(anon_session.navigate("https://example.com/x"))
+    assert exc.value.reason == "mandate_rbac_required"
+
+    bm.remove_mandate_member(smid, "bob@example.com")
+    with pytest.raises(SessionRefused) as exc:
+        run(bob_session.navigate("https://example.com/after-removal"))
+    assert exc.value.reason == "mandate_rbac_forbidden"
+    assert bm.get_mandate(smid)["used_actions"] == 1
+
+    ok_mandate, _ = bm.validate_mandate_for_session(
+        smid, ["example.com"], False, actor="alice@example.com",
+    )
+    assert ok_mandate["id"] == smid
+    with pytest.raises(bm.MandateError) as exc:
+        bm.validate_mandate_for_session(
+            smid, ["example.com"], False, actor="carol@example.com",
+        )
+    assert exc.value.reason == "mandate_rbac_forbidden"
+
+
+def test_mandate_member_rbac_routes(isolated_db, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from backend.engine import app
+
+    monkeypatch.setenv("JAMBU_ADMIN_API_KEY", "rbac-admin")
+    headers = {"X-Admin-Api-Key": "rbac-admin"}
+    with TestClient(app) as client:
+        created = client.post(
+            "/browser/mandates",
+            json={
+                "name": "RBAC routes",
+                "origins": ["example.com"],
+                "capabilities": ["navigate"],
+                "max_actions": 4,
+                "created_by": "alice@example.com",
+                "members": [
+                    {"email": "bob@example.com", "role": "operator"},
+                    {"email": "carol@example.com", "role": "viewer"},
+                ],
+            },
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        mid = created.json()["id"]
+        listed = client.get("/browser/mandates").json()
+        assert any(
+            m["id"] == mid and m["member_count"] == 3 for m in listed["mandates"]
+        )
+        got = client.get(f"/browser/mandates/{mid}").json()
+        assert len(got["members"]) == 3
+
+        members = client.get(f"/browser/mandates/{mid}/members")
+        assert members.status_code == 200
+        body = members.json()
+        assert body["count"] == 3 and body["legacy_open"] is False
+        assert set(body["roles"]) == {"owner", "manager", "operator", "viewer"}
+        assert "manage" in body["roles"]["owner"]
+        assert "use" not in body["roles"]["viewer"]
+
+        no_auth = client.post(
+            f"/browser/mandates/{mid}/members",
+            json={"email": "x@example.com", "role": "operator"},
+        )
+        assert no_auth.status_code == 403
+        assert no_auth.json()["detail"]["reason"] == "mandate_rbac_required"
+
+        operator_denied = client.post(
+            f"/browser/mandates/{mid}/members",
+            json={"email": "x@example.com", "role": "operator"},
+            headers={"X-Jambu-Actor": "bob@example.com"},
+        )
+        assert operator_denied.status_code == 403
+        assert operator_denied.json()["detail"]["reason"] == "mandate_rbac_forbidden"
+
+        owner_add = client.post(
+            f"/browser/mandates/{mid}/members",
+            json={"email": "dave@example.com", "role": "manager"},
+            headers={"X-Jambu-Actor": "alice@example.com"},
+        )
+        assert owner_add.status_code == 200, owner_add.text
+        assert owner_add.json()["member"]["role"] == "manager"
+        invalid_role = client.post(
+            f"/browser/mandates/{mid}/members",
+            json={"email": "eve@example.com", "role": "root"},
+            headers=headers,
+        )
+        assert invalid_role.status_code == 422
+
+        last_owner = client.delete(
+            f"/browser/mandates/{mid}/members/alice@example.com",
+            headers=headers,
+        )
+        assert last_owner.status_code == 409
+        removed = client.delete(
+            f"/browser/mandates/{mid}/members/dave@example.com",
+            headers={"X-Jambu-Actor": "dave@example.com"},
+        )
+        assert removed.status_code == 200 and removed.json()["removed"] is True
+        assert client.delete(
+            f"/browser/mandates/{mid}/members/dave@example.com",
+            headers=headers,
+        ).status_code == 404
+
+        viewer_revoke = client.post(
+            f"/browser/mandates/{mid}/revoke",
+            headers={"X-Jambu-Actor": "carol@example.com"},
+        )
+        assert viewer_revoke.status_code == 403
+        assert viewer_revoke.json()["detail"]["reason"] == "mandate_rbac_forbidden"
+
+        no_actor_open = client.post(
+            "/browser/sessions",
+            json={"allow_domains": ["example.com"], "mandate_id": mid},
+        )
+        assert no_actor_open.status_code == 403
+        assert no_actor_open.json()["detail"]["reason"] == "mandate_rbac_required"
+        viewer_open = client.post(
+            "/browser/sessions",
+            json={
+                "allow_domains": ["example.com"], "mandate_id": mid,
+                "actor": "carol@example.com",
+            },
+        )
+        assert viewer_open.status_code == 403
+        assert viewer_open.json()["detail"]["reason"] == "mandate_rbac_forbidden"
+
+        owner_revoke = client.post(
+            f"/browser/mandates/{mid}/revoke",
+            headers={"X-Jambu-Actor": "alice@example.com"},
+        )
+        assert owner_revoke.status_code == 200
+        assert owner_revoke.json()["status"] == "revoked"

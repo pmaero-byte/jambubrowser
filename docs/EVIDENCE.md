@@ -138,11 +138,14 @@ curl -s -X POST localhost:8001/evidence/anchor \
    `POST /browser/receipts/archives/{id}/push`. Anchoring uses Solana memo when
    `JAMBU_MESHPAY_CLUSTER` + keypair are configured, otherwise an explicitly
    labelled offline mock record (no external chain transaction). Failed pushes
-   enter a durable SQLite retry/dead-letter queue drained by an engine sweep
-   worker (`POST /browser/receipts/webhook/process` / per-job retry routes);
-   the Agent Browser pane's Archive tab shows archives, queue stats and jobs.
-   There is still no WORM/object-lock storage, external replicated DLQ or
-   separate archiving of every delivery attempt.
+   enter a durable SQLite retry/dead-letter queue drained by leased sweep
+   claims (`POST /browser/receipts/webhook/process` / per-job retry routes);
+   every real delivery attempt is appended to
+   `browser_receipt_webhook_attempts` and exposed via
+   `GET /browser/receipts/webhook/attempts`, and the Agent Browser pane's
+   Archive tab shows archives, queue stats, leases, jobs and attempts. There
+   is still no WORM/object-lock storage or external replicated queue/attempt
+   store.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.
