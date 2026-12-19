@@ -659,7 +659,8 @@ async def browser_session_profile(session_id: str, action: str,
 
 async def browser_session_fallback(session_id: str, key: str,
                                    vision: bool = False, prompt: str = "",
-                                   include_image: bool = False) -> str:
+                                   include_image: bool = False,
+                                   native_image: bool = False) -> str:
     """
     Capture a canvas/PDF fallback screenshot (and optionally run the configured
     vision model). ``key`` is a canvas ref (e.g. @e4) or ``"pdf"`` from a
@@ -671,7 +672,10 @@ async def browser_session_fallback(session_id: str, key: str,
         key: Fallback key/ref from the snapshot's ``fallbacks`` list
         vision: Run the configured vision model on the captured screenshot
         prompt: Optional vision prompt
-        include_image: Include the base64 PNG data URL in the response
+        include_image: Include the base64 PNG data URL in the text response
+        native_image: Return an MCP image content block (plus text caption)
+            instead of only inline base64; useful for multimodal agent clients
+            and avoids spending text tokens on base64.
     """
     if not (key or "").strip():
         return "key is required (a fallback ref or 'pdf')."
@@ -687,11 +691,13 @@ async def browser_session_fallback(session_id: str, key: str,
         lines.append(str(result["note"]))
     if result.get("text"):
         lines.append("\nExtracted fallback text:\n" + str(result["text"])[:4000])
-    if result.get("png_base64"):
-        png = str(result["png_base64"])
-        lines.append(f"\nscreenshot: PNG base64 ({len(png)} chars)")
-        if include_image:
-            lines.append("data:image/png;base64," + png)
+    png_b64 = str(result.get("png_base64") or "")
+    if png_b64:
+        lines.append(f"\nscreenshot: PNG base64 ({len(png_b64)} chars)")
+        if include_image and not native_image:
+            lines.append("data:image/png;base64," + png_b64)
+        if native_image:
+            lines.append("screenshot: attached as native image content (image/png)")
     if result.get("capture_error"):
         lines.append(f"capture error: {result['capture_error']}")
     vis = result.get("vision")
@@ -701,7 +707,23 @@ async def browser_session_fallback(session_id: str, key: str,
             lines.append(f"grounded elements: {len(vis.get('elements') or [])}")
     elif result.get("vision_error"):
         lines.append(f"\nvision error: {result['vision_error']}")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    if native_image and png_b64:
+        import base64 as _base64
+
+        from mcp.server.fastmcp.utilities.types import Image
+        from mcp.types import TextContent
+
+        try:
+            png_bytes = _base64.b64decode(png_b64, validate=True)
+        except Exception:
+            png_bytes = None
+        if png_bytes:
+            return [
+                TextContent(type="text", text=text),
+                Image(data=png_bytes, format="PNG"),
+            ]
+    return text
 
 
 async def browser_session_webmcp(session_id: str, action: str = "list",
@@ -854,7 +876,7 @@ def register(mcp) -> None:
     mcp.tool()(browser_session_act_batch)
     mcp.tool()(browser_session_tabs)
     mcp.tool()(browser_session_profile)
-    mcp.tool()(browser_session_fallback)
+    mcp.tool(structured_output=False)(browser_session_fallback)
     mcp.tool()(browser_session_webmcp)
     mcp.tool()(browser_session_navigate)
     mcp.tool()(browser_session_telemetry)

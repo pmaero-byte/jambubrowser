@@ -58,6 +58,7 @@ class TestServerCard:
         assert "stdio" in transports
         assert card["authentication"]["type"] == "bearer"
         assert card["tools"]["count"] == 60
+        assert "browser_session_open" in card["instructions"]
         assert card["transports"][0]["url"] == "https://mcp.example.com/mcp/"
         # The card is public: no token material may leak.
         assert "super-secret-token" not in str(card)

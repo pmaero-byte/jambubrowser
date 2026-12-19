@@ -71,6 +71,12 @@ Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/genera
 
 ### `agent_eval_certify`
 
+**Title:** Agent Eval: Certify Suite
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -91,6 +97,12 @@ Args:
 
 ### `agent_eval_verify`
 
+**Title:** Agent Eval: Verify Certificate
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -108,6 +120,12 @@ Args:
 
 ### `analyze_screenshot`
 
+**Title:** Analyze Screenshot
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -123,6 +141,12 @@ Args:
     image_data: Base64-encoded image data
 
 ### `browser_export_playwright`
+
+**Title:** Browser Flow: Export Playwright
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -142,6 +166,12 @@ Args:
 
 ### `browser_import_playwright`
 
+**Title:** Browser Flow: Import Playwright
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -160,6 +190,12 @@ Args:
     code: Playwright Test source text
 
 ### `browser_session_act`
+
+**Title:** Browser Session: Act on Ref
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -190,6 +226,12 @@ Args:
 
 ### `browser_session_act_batch`
 
+**Title:** Browser Session: Batch Actions
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -211,6 +253,12 @@ Args:
 
 ### `browser_session_close`
 
+**Title:** Browser Session: Close
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -225,6 +273,12 @@ Args:
     session_id: Session id
 
 ### `browser_session_evidence`
+
+**Title:** Browser Session: Sign & Anchor Evidence
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -248,10 +302,14 @@ Args:
 
 ### `browser_session_fallback`
 
+**Title:** Browser Session: Canvas/PDF Fallback
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
 **Signature**
 
 ```python
-browser_session_fallback(session_id: str, key: str, vision: bool = False, prompt: str = '', include_image: bool = False)
+browser_session_fallback(session_id: str, key: str, vision: bool = False, prompt: str = '', include_image: bool = False, native_image: bool = False)
 ```
 
 **Description**
@@ -266,9 +324,18 @@ Args:
     key: Fallback key/ref from the snapshot's ``fallbacks`` list
     vision: Run the configured vision model on the captured screenshot
     prompt: Optional vision prompt
-    include_image: Include the base64 PNG data URL in the response
+    include_image: Include the base64 PNG data URL in the text response
+    native_image: Return an MCP image content block (plus text caption)
+        instead of only inline base64; useful for multimodal agent clients
+        and avoids spending text tokens on base64.
 
 ### `browser_session_navigate`
+
+**Title:** Browser Session: Navigate
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -287,6 +354,12 @@ Args:
     url: Target URL (must be inside the session's allowlist)
 
 ### `browser_session_open`
+
+**Title:** Browser Session: Open
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -320,6 +393,12 @@ Args:
 
 ### `browser_session_profile`
 
+**Title:** Browser Session: Storage & Profiles
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -344,6 +423,12 @@ Args:
 
 ### `browser_session_receipts`
 
+**Title:** Browser Session: Read Receipts
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -361,6 +446,12 @@ Args:
     full: Include every receipt step (the default shows the last 10)
 
 ### `browser_session_run`
+
+**Title:** Browser Session: Run Steps
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -383,6 +474,12 @@ Args:
     forbid_evaluate: Refuse JS-dependent evaluate steps
 
 ### `browser_session_snapshot`
+
+**Title:** Browser Session: Observe Snapshot
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -415,6 +512,12 @@ Args:
 
 ### `browser_session_tabs`
 
+**Title:** Browser Session: List Tabs
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -432,6 +535,12 @@ Args:
 
 ### `browser_session_telemetry`
 
+**Title:** Browser Session: Telemetry
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -448,6 +557,12 @@ Args:
     drain: Clear the buffers after reading, so the next call is a fresh delta
 
 ### `browser_session_webmcp`
+
+**Title:** Browser Session: WebMCP Tools
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -476,6 +591,12 @@ Args:
 
 ### `browser_task`
 
+**Title:** Browser Task: Bounded Observe-Act
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -497,6 +618,12 @@ Args:
     approve: Approve risky/input actions for every step
 
 ### `browser_test_flow`
+
+**Title:** Browser Test: Run Flow
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -551,6 +678,12 @@ Args:
 
 ### `browser_test_matrix`
 
+**Title:** Browser Test: Run Matrix
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -575,6 +708,12 @@ Args:
 
 ### `browser_test_plan`
 
+**Title:** Browser Test: Plan Flow
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -595,6 +734,12 @@ Args:
 
 ### `browser_token_savings`
 
+**Title:** Browser: Token Savings
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 What the flow/batch verbs saved versus driving the browser one primitive per
@@ -604,12 +749,24 @@ tool call: calls avoided and estimated tokens, counted for this engine.
 
 ### `check_engine_health`
 
+**Title:** Engine: Health Check
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 Check if the Jambubrowser engine is running and healthy.
 Returns engine status and system metrics.
 
 ### `click_element`
+
+**Title:** Legacy One-Shot: Click Element
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -629,6 +786,12 @@ Args:
 
 ### `dcm_earnings`
 
+**Title:** DCM: Earnings
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -643,6 +806,12 @@ Args:
     did: Provider DID (e.g. 'did:dcm:...' or the node's registered DID)
 
 ### `dcm_infer`
+
+**Title:** DCM: Run Inference
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -661,12 +830,24 @@ Args:
 
 ### `dcm_models`
 
+**Title:** DCM: List Models
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 List the local DecentraCode Mesh model catalog with availability and
 runtime per model.
 
 ### `dcm_settlement_log`
+
+**Title:** DCM: Settlement Log
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -684,12 +865,24 @@ Args:
 
 ### `dcm_status`
 
+**Title:** DCM: Node Status
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 Check the local DecentraCode Mesh (DCM) node: reachability, inference
 runtimes, available models, and connected peers.
 
 ### `deep_research`
+
+**Title:** Research: Deep Multi-Round
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -708,6 +901,12 @@ Args:
 
 ### `execute_tool`
 
+**Title:** Custom Tool: Execute
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -724,12 +923,24 @@ Args:
 
 ### `get_brain_stats`
 
+**Title:** Memory: Brain Stats
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 Get statistics about the local knowledge vault:
 document count, active missions, stored tools, credentials.
 
 ### `get_system_stats`
+
+**Title:** System: Stats
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
 
 **Description**
 
@@ -738,12 +949,24 @@ active missions, and database size.
 
 ### `list_custom_tools`
 
+**Title:** Custom Tool: List
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 List all saved agent-generated tools and skills stored
 in the toolbox.
 
 ### `meshpay_anchor`
+
+**Title:** MeshPay: Anchor Receipts
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -763,6 +986,12 @@ Args:
 
 ### `meshpay_audit`
 
+**Title:** MeshPay: Read Audit
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -779,6 +1008,12 @@ Args:
     limit: Receipts to audit (1-200)
 
 ### `navigate_browser`
+
+**Title:** Legacy One-Shot: Navigate
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -797,6 +1032,12 @@ Args:
 
 ### `query_brain`
 
+**Title:** Memory: Query Brain
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -813,6 +1054,12 @@ Args:
 
 ### `recall_memory`
 
+**Title:** Memory: Recall
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -828,6 +1075,12 @@ Args:
     query: Context to find related past research for
 
 ### `research_web`
+
+**Title:** Research: Web Inquiry
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -846,6 +1099,12 @@ Args:
 
 ### `scrape_page`
 
+**Title:** Web: Scrape Page
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -863,6 +1122,12 @@ Args:
 
 ### `search_academic`
 
+**Title:** Search: Academic Papers
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -879,6 +1144,12 @@ Args:
 
 ### `search_code`
 
+**Title:** Search: Code Repositories
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -894,6 +1165,12 @@ Args:
     query: Code or project topic to search for
 
 ### `search_multi_engine`
+
+**Title:** Search: Multi-Engine Web
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -912,6 +1189,12 @@ Args:
 
 ### `simulation_jobs`
 
+**Title:** Simulation: List Jobs
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -928,6 +1211,12 @@ Args:
 
 ### `simulation_nodes`
 
+**Title:** Simulation: List Nodes
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 Fleet health and reputation for the simulation mesh.
@@ -937,6 +1226,12 @@ own). Reputation = does it agree with the rest of the mesh. Nodes are
 listed in the order dispatch will actually use them.
 
 ### `simulation_quote`
+
+**Title:** Simulation: Quote
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -959,6 +1254,12 @@ Args:
     replicates: How many independent nodes should run it (1-32)
 
 ### `simulation_submit`
+
+**Title:** Simulation: Submit Job
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -987,6 +1288,12 @@ Args:
 
 ### `start_mission`
 
+**Title:** Mission: Start
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -1004,6 +1311,12 @@ Args:
 
 ### `stop_mission`
 
+**Title:** Mission: Stop
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -1018,6 +1331,12 @@ Args:
     mission_id: The mission ID to stop (from start_mission)
 
 ### `take_screenshot`
+
+**Title:** Legacy One-Shot: Screenshot
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -1035,6 +1354,12 @@ Args:
     session_id: Optional browser session ID
 
 ### `type_text`
+
+**Title:** Legacy One-Shot: Type Text
+
+**Annotations:** readOnlyHint=false, destructiveHint=true, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -1054,6 +1379,12 @@ Args:
 
 ### `visual_grounding`
 
+**Title:** Vision: Visual Grounding
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Signature**
 
 ```python
@@ -1070,6 +1401,12 @@ Args:
 
 ### `vpn_probe`
 
+**Title:** VPN: Probe Endpoints
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 Run one health sweep across the proxy pool right now.
@@ -1078,6 +1415,12 @@ Endpoints that fail consecutive probes are quarantined for a bounded,
 self-healing window. Returns how many endpoints probed clean.
 
 ### `vpn_select`
+
+**Title:** VPN: Select Endpoint
+
+**Annotations:** readOnlyHint=false, destructiveHint=false, idempotentHint=false, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -1099,6 +1442,12 @@ Args:
 
 ### `vpn_status`
 
+**Title:** VPN: Status
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=false
+
+**Structured output:** yes (`outputSchema`)
+
 **Description**
 
 Show the dynamic VPN state: tunnel, pool size, and per-endpoint health.
@@ -1107,6 +1456,12 @@ Credentials are redacted in every output. When VPN is disabled the pool
 is empty and resolution falls through to a direct connection.
 
 ### `web_extract_batch`
+
+**Title:** Web: Extract Batch
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 
@@ -1133,6 +1488,12 @@ Args:
     link_style: "inline" (default), "reference" or "plain" — see web_extract_page
 
 ### `web_extract_page`
+
+**Title:** Web: Extract Page
+
+**Annotations:** readOnlyHint=true, destructiveHint=false, idempotentHint=true, openWorldHint=true
+
+**Structured output:** yes (`outputSchema`)
 
 **Signature**
 

@@ -79,6 +79,32 @@ def _iter_tools(mcp_server_module) -> list[tuple[str, Any, str]]:
     return tools
 
 
+def _tool_metadata(mcp_server_module) -> dict[str, dict[str, Any]]:
+    """Return live title/annotation metadata keyed by tool name."""
+    mcp = getattr(mcp_server_module, "mcp", None)
+    manager = getattr(mcp, "_tool_manager", None)
+    if manager is None:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for tool in manager.list_tools():
+        annotations = getattr(tool, "annotations", None)
+        flags: dict[str, Any] = {}
+        if annotations is not None:
+            for key in (
+                "readOnlyHint", "destructiveHint", "idempotentHint",
+                "openWorldHint",
+            ):
+                value = getattr(annotations, key, None)
+                if value is not None:
+                    flags[key] = bool(value)
+        out[tool.name] = {
+            "title": getattr(tool, "title", None),
+            "annotations": flags,
+            "has_output_schema": bool(getattr(tool, "output_schema", None)),
+        }
+    return out
+
+
 def _format_signature(func) -> str:
     """Render a clean, Markdown-friendly signature for a tool function."""
     try:
@@ -116,6 +142,7 @@ def _format_signature(func) -> str:
 def render_markdown(mcp_server_module) -> str:
     """Return the full Markdown document for the given MCP server module."""
     tools = _iter_tools(mcp_server_module)
+    metadata = _tool_metadata(mcp_server_module)
     lines: list[str] = []
     lines.append("# MCP Tools Reference")
     lines.append("")
@@ -138,6 +165,26 @@ def render_markdown(mcp_server_module) -> str:
         sig = _format_signature(fn)
         lines.append(f"### `{name}`")
         lines.append("")
+        meta = metadata.get(name) or {}
+        if meta.get("title"):
+            lines.append(f"**Title:** {meta['title']}")
+            lines.append("")
+        flags = meta.get("annotations") or {}
+        if flags:
+            parts = [
+                f"{key}={str(flags[key]).lower()}"
+                for key in (
+                    "readOnlyHint", "destructiveHint", "idempotentHint",
+                    "openWorldHint",
+                )
+                if key in flags
+            ]
+            if parts:
+                lines.append("**Annotations:** " + ", ".join(parts))
+                lines.append("")
+        if meta.get("has_output_schema"):
+            lines.append("**Structured output:** yes (`outputSchema`)")
+            lines.append("")
         if sig:
             lines.append("**Signature**")
             lines.append("")

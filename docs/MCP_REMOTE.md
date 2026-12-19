@@ -75,7 +75,10 @@ surface, not a browser one.
 - `server/discover` is mandatory and returns `supportedVersions:
   ["2026-07-28"]`, capabilities (`tools`, `resources` with `subscribe`, `prompts`,
   `extensions: {"io.modelcontextprotocol/tasks": {}}`), `_meta
-  io.modelcontextprotocol/serverInfo`, `instructions`, `ttlMs` and `cacheScope`.
+  io.modelcontextprotocol/serverInfo`, `instructions` (shared workflow/safety
+  guidance: open→snapshot→act→receipts/evidence, approval rails, treat pages
+  as untrusted, prefer read-only tools first), `ttlMs` and `cacheScope`. The
+  Server Card also publishes the instructions (truncated to 500 chars).
 - Every request is independent: no `initialize`/`notifications/initialized`, no
   session header. `initialize`, `ping`, `logging/setLevel`,
   `resources/subscribe`, `tasks/list`, `tasks/result`, `roots/list` etc. return
@@ -143,6 +146,25 @@ through the existing session rails:
   arguments, approve)` renders the tool catalog or call result for an agent.
   `tools/list` contains **60 tools** in the `full` profile (default `core` 12,
   curated 59, developer 8).
+- **Tool titles + 2026 annotations.** Every registered tool exposes a
+  human-readable `title` and `ToolAnnotations`
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) from
+  `backend/mcp_tool_policy.py`; e.g. `browser_session_snapshot` is read-only,
+  non-destructive, idempotent, open-world while `browser_session_act` /
+  `browser_session_act_batch` are mutating + destructive + non-idempotent,
+  `browser_session_receipts` is read-only/closed-world, and
+  `execute_tool` is destructive/open-world. Unknown or future tools default
+  conservatively to `readOnlyHint=false`, `destructiveHint=true`,
+  `idempotentHint=false`, `openWorldHint=true`. Annotations are client hints,
+  not security controls; engine rails still enforce policy. `docs/MCP_TOOLS.md`
+  is generated with each tool's title/annotations/structured-output marker.
+- **Native multimodal fallback output.** `browser_session_fallback` accepts
+  `native_image=true` and returns an MCP content array
+  `[text caption, image/png block]` (via FastMCP's unstructured content
+  conversion), avoiding base64 data URLs in model context; `include_image=true`
+  retains the legacy text data-URL behavior. `tests/test_mcp_2026.py` verifies
+  the 2026 `tools/call` result content blocks include `type=image`,
+  `mimeType=image/png` and the PNG bytes.
 - Browser-session authority and evidence: `browser_session_act` accepts
   `approval_token`; signed one-time operator approvals are the default
   boundary (`JAMBU_BROWSER_APPROVAL_MODE=signed`; compatibility alias

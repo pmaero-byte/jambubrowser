@@ -124,7 +124,10 @@ Playwright `aria_snapshot_json()`:
   ref targets the centre). Snapshots carry a `fallbacks` entry
   `{kind:"canvas", ref, label, bbox, note}`. `POST /browser/sessions/{id}/
   fallback {key, vision?, prompt?}` (MCP `browser_session_fallback`) captures
-  a PNG screenshot and optionally runs the configured vision model.
+  a PNG screenshot and optionally runs the configured vision model. The MCP
+  tool's `native_image=true` returns a native `image/png` MCP content block
+  plus a short caption (for multimodal clients); `include_image=true` keeps
+  the legacy inline text data URL.
 - **PDF:** navigating to a `.pdf` URL extracts text via pypdf through the
   guarded request context; snapshot `text` holds the extracted text,
   `pdf` holds page/parsing metadata and `fallbacks` has

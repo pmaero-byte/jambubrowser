@@ -3533,3 +3533,53 @@ External anchoring still defaults to the mock transport; live Solana needs
 `JAMBU_MESHPAY_CLUSTER` + funded keypair + `solders`. Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance.
+
+## 51. MCP tool titles/annotations, server instructions and native image fallback (20 December 2026)
+
+**What was added.**
+
+- **Central tool policy (`backend/mcp_tool_policy.py`).**
+  All 60 registered tools receive a human-readable `title` and
+  `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
+  `openWorldHint`) in `register_all`; unknown/future tools default to
+  conservative mutating/destructive/non-idempotent/open-world hints. Examples:
+  `browser_session_snapshot`/`receipts`/`telemetry` are read-only,
+  `browser_session_act`/`act_batch`/`browser_test_flow`/`browser_task` are
+  mutating+destructive, `browser_session_open` is non-destructive, and
+  `execute_tool` is destructive+open-world. Annotations/titles flow through
+  `tools/list`, resources tool definitions, protocol `_tool_to_mcp`, and the
+  generated `docs/MCP_TOOLS.md`.
+- **Server instructions.** Shared `SERVER_INSTRUCTIONS` describes the
+  open→snapshot→act→receipts/evidence→close loop, compact/delta usage,
+  approval/approval_required semantics, untrusted page data and read-only-first
+  guidance; wired into `FastMCP`, stateless `server/discover`, and the public
+  server card (capped 500 chars).
+- **Native multimodal fallback.** `browser_session_fallback` gains
+  `native_image=true` (registered with `structured_output=False`) returning
+  standard MCP text + `image/png` content blocks after FastMCP conversion and
+  removing inline base64 from the caption; legacy defaults/`include_image`
+  remain unchanged.
+- **Tests + local evidence.** New `tests/test_mcp_tool_policy.py` (4 tests);
+  `tests/test_mcp_2026.py` adds title/annotation checks on 2026 `tools/list`,
+  discover instruction check and wire-level `tools/call` native image content
+  blocks; `tests/test_mcp_remote.py` checks card instructions;
+  `tests/test_browser_fallbacks.py` tests direct/FastMCP image conversion;
+  `tests/test_mcp_docs_generator.py` pins generated titles/annotations. Full
+  backend suite (excl. live e2e / real-LLM / search / socks): **3330 passed,
+  20 skipped, 0 failed** in 124.20 s. Frontend **522 passed** in 53 files,
+  `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs generator
+  rewrote `docs/MCP_TOOLS.md` (60 tools, titles/annotations); code-health
+  baseline no regressions; Ruff clean on new/changed logic files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Tool annotations are hints only (clients may ignore
+them; engine enforcement remains allowlists/approvals/mandates); a few
+mixed-mode tools (e.g. telemetry drain, profile export/import, evidence
+sign/anchor) receive a single tool-level hint and are marked conservative/read-
+only accordingly. Native image content was verified locally through FastMCP
+conversion and the stateless 2026 protocol; no external multimodal model was
+exercised. Real-model `browser_task` pass@1 remains blocked by provider HTTP
+402 insufficient balance; live Redis/AWS KMS/CAPTCHA/JWKS/S3 lanes remain
+env-gated skips without repository secrets; live Solana anchoring still needs
+cluster + funded keypair + `solders`.

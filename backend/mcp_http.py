@@ -328,6 +328,8 @@ def server_card() -> dict:
 
     metadata_url = protected_resource_metadata_url()
     oauth_meta = protected_resource_metadata()
+    from backend.mcp_tool_policy import SERVER_INSTRUCTIONS
+
     return {
         "name": "io.github.pmaero-byte/jambubrowser",
         "title": "Jambubrowser",
@@ -354,6 +356,7 @@ def server_card() -> dict:
                 "authorization_response_iss_parameter_supported": True,
             },
         },
+        "instructions": SERVER_INSTRUCTIONS[:500],
         "capabilities": server_capabilities(),
         "profiles": {
             "active": profile,

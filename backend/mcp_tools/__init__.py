@@ -40,6 +40,9 @@ def register_all(mcp) -> int:
         manager = getattr(mcp, "_tool_manager", None)
         if manager is not None:
             count = len(list(manager.list_tools()))
+    from backend.mcp_tool_policy import apply_tool_policy
+
+    apply_tool_policy(mcp)
     return count
 
 

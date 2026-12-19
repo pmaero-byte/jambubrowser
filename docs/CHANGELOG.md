@@ -4,6 +4,49 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — MCP tool titles/annotations, server instructions and native image fallback (20 December 2026)
+
+- **MCP tool titles + ToolAnnotations (`backend/mcp_tool_policy.py`,
+  `backend/mcp_tools/__init__.py`).** Every one of the 60 registered tools now
+  gets a human-readable title and conservative `ToolAnnotations`
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) applied
+  centrally after registration. Examples: snapshot/receipts/telemetry are
+  read-only; act/act_batch/test_flow/browser_task are mutating+destructive;
+  navigate/close/open have explicit non-destructive/state hints;
+  `execute_tool` is destructive/open-world. Unknown/future tools default to
+  mutating, destructive, non-idempotent, open-world. `tools/list` and
+  `resources` tool definitions expose the metadata; `server_card` and the
+  generated `docs/MCP_TOOLS.md` include titles/annotations/outputSchema notes.
+- **Server instructions (`backend/mcp_tool_policy.py`, `mcp_server.py`,
+  `mcp_protocol.py`, `mcp_http.py`).** Added shared `SERVER_INSTRUCTIONS`
+  covering the open→snapshot→compact/delta→act→receipts/evidence→close
+  workflow, approval rails, untrusted pages, read-only-first guidance and the
+  `tools/list` catalog. Wired into `FastMCP(instructions=…)`, stateless
+  `server/discover`, and the public server card (500-char cap).
+- **Native MCP image fallback (`backend/mcp_tools/browser_sessions.py`).**
+  `browser_session_fallback` adds `native_image: bool = False`; when true and
+  PNG bytes are present it returns `[TextContent caption, Image(png)]`
+  (FastMCP `structured_output=False` conversion → standard `TextContent` +
+  `ImageContent` blocks, `mimeType=image/png`) and omits the base64 data URL
+  from the caption. Default and `include_image=true` behavior are unchanged.
+- **Tests.** New `tests/test_mcp_tool_policy.py` (policy covers all 60 tools,
+  every annotation field boolean/title set, unknown default conservative,
+  fake registry application, instructions coverage); `tests/test_mcp_2026.py`
+  adds wire-level `tools/list` title/annotation assertions, discover
+  instructions assertions and a 2026 `tools/call` native-image content-block
+  test; `tests/test_mcp_remote.py` checks server-card instructions;
+  `tests/test_browser_fallbacks.py` covers direct + FastMCP conversion of
+  native image output; `tests/test_mcp_docs_generator.py` pins title/
+  annotation rendering in generated docs. Full backend suite (excl. live e2e /
+  real-LLM / search / socks): **3330 passed, 20 skipped, 0 failed** in
+  124.20 s. Frontend **522 passed** / 53 files, `tsc --noEmit` clean, ESLint
+  0 errors, Vite build success. Docs generator rewrote `docs/MCP_TOOLS.md`
+  (60 tools; titles + annotations); code-health baseline no regressions; Ruff
+  clean on new/changed files. Docs updated README, SECURITY, BROWSER_SESSIONS,
+  MCP_REMOTE and `docs/BENCHMARK_REPORT_2026.md` §51.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — Persistent Ed25519 key/JWKS cache and env-gated live JWKS/S3 lane (20 December 2026)
 
 - **Persistent/shared Ed25519 keys (`backend/core/mandate_actor_auth.py`,

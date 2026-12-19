@@ -1493,10 +1493,9 @@ class McpProtocol2026:
                 "version": __version__,
             }},
             "instructions": (
-                "Jambubrowser servers provide browser automation, research, "
-                "web extraction and mesh tools over stateless MCP 2026-07-28. "
-                "Call server/discover above; use tools/list for the catalog and "
-                "jambu://mcp/tools for a cacheable resource copy."
+                __import__(
+                    "backend.mcp_tool_policy", fromlist=["SERVER_INSTRUCTIONS"],
+                ).SERVER_INSTRUCTIONS
             ),
             "ttlMs": 3_600_000,
             "cacheScope": "public",

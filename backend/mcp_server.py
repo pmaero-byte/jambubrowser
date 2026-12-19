@@ -24,11 +24,15 @@ from mcp.server.fastmcp import FastMCP
 
 from backend import __version__
 from backend.mcp_resources import register as register_resources
+from backend.mcp_tool_policy import SERVER_INSTRUCTIONS
 from backend.mcp_tools import register_all
 
 log = logging.getLogger("jambu.mcp_server")
 
-mcp = FastMCP(f"Jambubrowser Sovereign Engine v{__version__}")
+mcp = FastMCP(
+    f"Jambubrowser Sovereign Engine v{__version__}",
+    instructions=SERVER_INSTRUCTIONS,
+)
 
 register_all(mcp)
 register_resources(mcp)

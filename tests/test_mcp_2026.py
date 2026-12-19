@@ -126,7 +126,9 @@ class TestDiscoveryAndStateless:
             assert deprecated not in caps
         assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "Jambubrowser"
         assert result["ttlMs"] > 0 and result["cacheScope"] == "public"
-        assert "tools/list" in result.get("instructions", "")
+        instructions = result.get("instructions", "")
+        assert "tools/list" in instructions
+        assert "browser_session_open" in instructions
 
     def test_direct_request_without_initialize(self):
         with _client() as c:
@@ -342,6 +344,38 @@ class TestTools2026:
         assert ui_meta["resourceUri"] == "ui://jambubrowser/tool-view"
         assert ui_meta["visibility"] == ["model", "app"]
 
+    def test_tools_have_titles_and_2026_annotations(self):
+        with _client() as c:
+            r = _rpc(c, "tools/list")
+        tools = {t["name"]: t for t in r.json()["result"]["tools"]}
+        snapshot = tools["browser_session_snapshot"]
+        assert snapshot["title"] == "Browser Session: Observe Snapshot"
+        assert snapshot["annotations"] == {
+            "title": "Browser Session: Observe Snapshot",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        }
+        act = tools["browser_session_act"]
+        assert act["annotations"]["readOnlyHint"] is False
+        assert act["annotations"]["destructiveHint"] is True
+        assert act["annotations"]["idempotentHint"] is False
+        assert act["annotations"]["openWorldHint"] is True
+        health = tools["check_engine_health"]
+        assert health["annotations"]["readOnlyHint"] is True
+        assert health["annotations"]["openWorldHint"] is False
+        receipts = tools["browser_session_receipts"]
+        assert receipts["annotations"]["readOnlyHint"] is True
+        assert receipts["annotations"]["openWorldHint"] is False
+        execute = tools["execute_tool"]
+        assert execute["annotations"]["destructiveHint"] is True
+        for name, tool in tools.items():
+            assert tool.get("title"), f"{name} title missing"
+            ann = tool.get("annotations") or {}
+            for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                assert isinstance(ann.get(key), bool), (name, key, ann)
+
     def test_structured_content_on_call(self):
         with _client() as c:
             r = _rpc(c, "tools/call", params={
@@ -354,6 +388,37 @@ class TestTools2026:
         assert "result" in result["structuredContent"]
         assert result["content"][0]["type"] == "text"
         assert "Engine" in result["content"][0]["text"]
+
+    def test_native_image_fallback_content_over_2026_protocol(self, monkeypatch):
+        from backend.mcp_tools import _shared
+
+        async def fake_call_engine(method, path, json_data=None, timeout=60.0):
+            assert method == "POST"
+            assert path == "/browser/sessions/bs-img/fallback"
+            return {
+                "kind": "canvas", "key": "@e1",
+                "png_base64": "iVBORw0KGgo=", "vision_available": True,
+            }
+
+        monkeypatch.setattr(_shared, "call_engine", fake_call_engine)
+        with _client() as c:
+            r = _rpc(c, "tools/call", params={
+                "name": "browser_session_fallback",
+                "arguments": {
+                    "session_id": "bs-img", "key": "@e1",
+                    "native_image": True,
+                },
+            })
+        assert r.status_code == 200
+        result = r.json()["result"]
+        assert result["resultType"] == "complete"
+        assert result["isError"] is False
+        blocks = result["content"]
+        assert [block["type"] for block in blocks] == ["text", "image"]
+        assert "attached as native image content" in blocks[0]["text"]
+        assert "data:image/png;base64," not in blocks[0]["text"]
+        assert blocks[1]["mimeType"] == "image/png"
+        assert blocks[1]["data"] == "iVBORw0KGgo="
 
     def test_input_validation_is_tool_execution_error(self):
         with _client() as c:

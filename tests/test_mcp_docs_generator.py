@@ -80,6 +80,14 @@ class TestRenderMarkdown:
         # The signature should reference the parameter names of a known tool.
         assert "query: str" in md or "url: str" in md
 
+    def test_includes_titles_and_annotations(self, mcp_module):
+        md = render_markdown(mcp_module)
+        assert "**Title:** Browser Session: Observe Snapshot" in md
+        assert "readOnlyHint=true" in md
+        assert "destructiveHint=true" in md
+        assert "openWorldHint=false" in md
+        assert "**Structured output:** yes (`outputSchema`)" in md
+
     def test_ends_with_single_newline(self, mcp_module):
         md = render_markdown(mcp_module)
         assert md.endswith("\n")

@@ -220,6 +220,35 @@ class TestMcpFallback:
         assert "data:image/png;base64,iVBORw0KGgo=" in out2
         assert "key is required" in run(browser_session_fallback("bs-1", " "))
 
+        # Native multimodal output: MCP image content block + caption text,
+        # without spending text tokens on the base64 data URL.
+        blocks = run(browser_session_fallback("bs-1", "@e1", native_image=True))
+        assert isinstance(blocks, list) and len(blocks) == 2
+        text_block, image = blocks
+        assert text_block.type == "text"
+        assert "attached as native image content" in text_block.text
+        assert "data:image/png;base64," not in text_block.text
+        image_content = image.to_image_content()
+        assert image_content.type == "image"
+        assert image_content.mimeType == "image/png"
+        assert image_content.data == "iVBORw0KGgo="
+
+        # Through FastMCP conversion (as used by the MCP transports), the
+        # same call yields standard TextContent + ImageContent blocks.
+        from mcp.server.fastmcp import FastMCP
+
+        test_mcp = FastMCP("fallback-test")
+        test_mcp.tool(structured_output=False)(browser_session_fallback)
+        converted = asyncio.run(test_mcp._tool_manager.call_tool(
+            "browser_session_fallback",
+            {"session_id": "bs-1", "key": "@e1", "native_image": True},
+            convert_result=True,
+        ))
+        types = [getattr(block, "type", None) for block in converted]
+        assert types == ["text", "image"]
+        assert converted[1].mimeType == "image/png"
+        assert converted[1].data == "iVBORw0KGgo="
+
 
 PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 
