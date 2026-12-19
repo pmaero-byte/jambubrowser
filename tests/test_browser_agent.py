@@ -506,6 +506,40 @@ class TestRoutes:
         assert denied.status_code == 403
         assert denied.json()["detail"]["reason"] == "approval_required"
 
+        pending = client.get(f"/browser/sessions/{sid}/approvals/pending")
+        assert pending.status_code == 200
+        body = pending.json()
+        assert body["pending"] is True
+        assert body["approval"]["target"] == "Delete account"
+        assert body["approval"]["action"] == "click"
+        assert "operation" not in body["approval"]
+        assert "approve" not in body["approval"]
+
+        pending_token = client.post(
+            f"/browser/sessions/{sid}/approvals/pending",
+            headers={"X-Admin-Api-Key": "http-admin"},
+        )
+        assert pending_token.status_code == 200, pending_token.text
+        token = pending_token.json()["token"]
+        assert pending_token.json()["approval"]["ref"] == "@e3"
+        ok = client.post(f"/browser/sessions/{sid}/act", json={
+            "action": "click", "ref": "@e3", "approval_token": token,
+        })
+        assert ok.status_code == 200, ok.text
+        assert client.get(
+            f"/browser/sessions/{sid}/approvals/pending",
+        ).json()["pending"] is False
+        replay = client.post(f"/browser/sessions/{sid}/act", json={
+            "action": "click", "ref": "@e3", "approval_token": token,
+        })
+        assert replay.status_code == 403
+        assert replay.json()["detail"]["reason"] == "approval_replayed"
+        no_pending = client.post(
+            f"/browser/sessions/{sid}/approvals/pending",
+            headers={"X-Admin-Api-Key": "http-admin"},
+        )
+        assert no_pending.status_code == 409
+
         issued = client.post(
             f"/browser/sessions/{sid}/approvals",
             headers={"X-Admin-Api-Key": "http-admin"},

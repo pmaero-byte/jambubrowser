@@ -43,9 +43,11 @@ from backend.core.approval import (
     ApprovalError,
     act_operation,
     approval_secret,
+    canonical_digest,
     signed_approvals_required,
     step_operation,
     verify_approval_token,
+    webmcp_operation,
 )
 from backend.core.receipt_chain import compute_step_hash, verify_receipt_chain
 from backend.core.security import is_safe_url
@@ -122,36 +124,52 @@ _FLOW_BLOCKED_REASONS = frozenset({
 _PREAPPROVED_STEP: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "jambu_preapproved_step", default=False,
 )
+_PENDING_APPROVAL_REASONS = frozenset({
+    "approval_required", "approval_invalid", "approval_expired",
+    "approval_mismatch",
+})
+
+_PENDING_CANDIDATE: contextvars.ContextVar[Optional[dict]] = (
+    contextvars.ContextVar("jambu_pending_approval_candidate", default=None)
+)
 
 
 def _record_action_outcome(method):
-    """Record an unexpected failure/refusal when the action wrote no receipt."""
+    """Record failures/refusals and publish a pending-approval descriptor."""
     @functools.wraps(method)
     async def wrapper(self, action, *args, **kwargs):
         before = len(self.steps)
+        candidate_token = _PENDING_CANDIDATE.set(None)
         try:
-            return await method(self, action, *args, **kwargs)
-        except SessionRefused as exc:
-            if len(self.steps) == before:
-                ref = kwargs.get("ref")
-                if ref is None and args and isinstance(args[0], str):
-                    ref = args[0] if action not in ("selector",) else None
-                outcome = (
-                    "blocked" if exc.reason in _FLOW_BLOCKED_REASONS
-                    else "failed"
-                )
-                self._record(
-                    action, outcome, ref=ref or None,
-                    detail=f"{exc.reason}: {exc.detail or exc.reason}"[:200],
-                )
-            raise
-        except Exception as exc:
-            if len(self.steps) == before:
-                self._record(
-                    action, "failed",
-                    detail=f"{type(exc).__name__}: {str(exc)[:160]}",
-                )
-            raise
+            try:
+                result = await method(self, action, *args, **kwargs)
+            except SessionRefused as exc:
+                if len(self.steps) == before:
+                    ref = kwargs.get("ref")
+                    if ref is None and args and isinstance(args[0], str):
+                        ref = args[0] if action not in ("selector",) else None
+                    outcome = (
+                        "blocked" if exc.reason in _FLOW_BLOCKED_REASONS
+                        else "failed"
+                    )
+                    self._record(
+                        action, outcome, ref=ref or None,
+                        detail=f"{exc.reason}: {exc.detail or exc.reason}"[:200],
+                    )
+                if exc.reason in _PENDING_APPROVAL_REASONS:
+                    self._commit_pending_candidate()
+                raise
+            except Exception as exc:
+                if len(self.steps) == before:
+                    self._record(
+                        action, "failed",
+                        detail=f"{type(exc).__name__}: {str(exc)[:160]}",
+                    )
+                raise
+            self._clear_pending_approval()
+            return result
+        finally:
+            _PENDING_CANDIDATE.reset(candidate_token)
     return wrapper
 
 # Steps whose failure is worth explaining in DOM terms. A refused ``evaluate``
@@ -497,10 +515,12 @@ class BrowserAgentSession:
         self._last_download: Optional[dict] = None
         # Where saved downloads land (artifact dir when the session has one).
         self.artifacts_dir = artifacts_dir
-        # Signed operator approvals: one-time jti ledger (+ expiries) and a
-        # scoped flag set while running a step already covered by a verified
-        # flow-step token.
+        # Signed operator approvals: one-time jti ledger (+ expiries).
         self._consumed_approvals: dict[str, float] = {}
+        # Last blocked approval: operator-facing summary + exact operation
+        # kept server-side so /approvals/pending can issue a bound token.
+        self.pending_approval: Optional[dict] = None
+        self._pending_operation: Optional[dict] = None
 
     # -- helpers -------------------------------------------------------------
 
@@ -623,6 +643,40 @@ class BrowserAgentSession:
             )
         self._consumed_approvals[jti] = max(exp, now + 1)
 
+    def _set_pending_approval(
+        self, action: str, operation: dict, *, ref: str = "",
+        selector: str = "", detail: str = "",
+    ) -> None:
+        """Remember the exact blocked operation for operator approval."""
+        target = ""
+        if ref and ref in self.catalog:
+            target = str(self.catalog[ref].get("name") or "")
+        self._pending_operation = operation
+        self.pending_approval = {
+            "kind": str(operation.get("kind") or "act"),
+            "action": str(operation.get("action") or action),
+            "ref": str(ref or ""),
+            "selector": str(selector or ""),
+            "target": target,
+            "page_url": self.last_url,
+            "digest": canonical_digest(operation),
+            "detail": str(detail or "")[:200],
+        }
+
+    def _commit_pending_candidate(self) -> None:
+        candidate = _PENDING_CANDIDATE.get()
+        if isinstance(candidate, dict) and candidate.get("operation") is not None:
+            self._set_pending_approval(
+                candidate.get("action", "act"), candidate["operation"],
+                ref=candidate.get("ref", ""),
+                selector=candidate.get("selector", ""),
+                detail=candidate.get("detail", ""),
+            )
+
+    def _clear_pending_approval(self) -> None:
+        self.pending_approval = None
+        self._pending_operation = None
+
     def _resolve_operation_approval(
         self, action: str, approve: bool, approval_token: str,
         operation: dict, *, ref: Optional[str] = None,
@@ -655,12 +709,16 @@ class BrowserAgentSession:
         """Resolve effective approval for one direct ``act``-style call."""
         if _PREAPPROVED_STEP.get():
             return True
+        operation = act_operation(
+            page_url=self.last_url, action=action, ref=ref,
+            selector=selector, text=text, value=value, key=key,
+            files=files, dialog=dialog, tab=tab, url=url, extra=extra,
+        )
+        _PENDING_CANDIDATE.set({
+            "action": action, "operation": operation, "ref": ref,
+            "selector": selector, "detail": self._approval_hint(),
+        })
         if approval_token or signed_approvals_required():
-            operation = act_operation(
-                page_url=self.last_url, action=action, ref=ref,
-                selector=selector, text=text, value=value, key=key,
-                files=files, dialog=dialog, tab=tab, url=url, extra=extra,
-            )
             return self._resolve_operation_approval(
                 action, approve, approval_token, operation,
                 ref=ref or selector or None,
@@ -673,8 +731,14 @@ class BrowserAgentSession:
         if _PREAPPROVED_STEP.get():
             return True
         action = str(step.get("action") or "step").strip().lower()
+        operation = step_operation(step)
+        _PENDING_CANDIDATE.set({
+            "action": action, "operation": operation,
+            "ref": str(step.get("ref") or ""),
+            "selector": str(step.get("selector") or ""),
+            "detail": self._approval_hint(),
+        })
         if approval_token or signed_approvals_required():
-            operation = step_operation(step)
             return self._resolve_operation_approval(
                 action, approve, approval_token, operation,
                 ref=str(step.get("ref") or "") or None,
@@ -1230,7 +1294,8 @@ class BrowserAgentSession:
 
     async def webmcp_call(self, name: str, arguments: Optional[dict] = None,
                           *, approve: bool = False,
-                          timeout: Optional[int] = None) -> dict:
+                          timeout: Optional[int] = None,
+                          approval_token: str = "") -> dict:
         """Execute one page-declared WebMCP tool under session rails."""
         self.touch()
         self._require_agent_control("webmcp_call")
@@ -1266,19 +1331,38 @@ class BrowserAgentSession:
             self.require_approval
             or bool(annotations.get("consequential"))
         )
-        effective_approve = bool(approve) and not signed_approvals_required()
+        operation = webmcp_operation(
+            page_url=self.last_url, name=name, arguments=args,
+        )
+        if approval_token or signed_approvals_required():
+            try:
+                effective_approve = self._resolve_operation_approval(
+                    "webmcp_call", approve, approval_token, operation,
+                    ref=name,
+                )
+            except SessionRefused:
+                self._set_pending_approval(
+                    "webmcp_call", operation, ref=name,
+                    detail=self._approval_hint(),
+                )
+                raise
+        else:
+            effective_approve = bool(approve)
         if needs_approval and not effective_approve:
             reason = (
                 "page marks this tool consequential"
                 if annotations.get("consequential")
                 else "session requires approval for page tools"
             )
-            if signed_approvals_required():
+            if signed_approvals_required() and not approval_token:
                 reason = (
                     "page tools need a signed operator approval token in "
                     "signed-approval mode (approve=true is disabled)"
                 )
             self._record("webmcp_call", "blocked", ref=name, detail=reason)
+            self._set_pending_approval(
+                "webmcp_call", operation, ref=name, detail=reason,
+            )
             raise SessionRefused(
                 "approval_required", f"WebMCP tool {name!r}: {reason}",
             )
@@ -1315,6 +1399,8 @@ class BrowserAgentSession:
                 f"{','.join(sorted(annotations)) or 'none'}; digest={digest}"
             ),
         )
+        if outcome == "ok":
+            self._clear_pending_approval()
         return {
             "outcome": outcome,
             "name": name,
@@ -1602,6 +1688,11 @@ class BrowserAgentSession:
             elif action == "type":
                 await self._call_optional("cdp_dispatch", ref, "type",
                                           text=text, timeout_ms=wait_ms)
+                if extra.get("press_enter"):
+                    await self._call_optional(
+                        "cdp_dispatch", ref, "press", key="Enter",
+                        timeout_ms=wait_ms,
+                    )
             elif action == "select":
                 await self._call_optional("cdp_dispatch", ref, "select",
                                           text=selected_value, timeout_ms=wait_ms)
@@ -1625,6 +1716,8 @@ class BrowserAgentSession:
             await self._call_optional("click", ref, timeout_ms=wait_ms)
         elif action == "type":
             await self._call_optional("type_text", ref, text, timeout_ms=wait_ms)
+            if extra.get("press_enter"):
+                await self._call_optional("press", ref, "Enter", timeout_ms=wait_ms)
         elif action == "select":
             await self._call_optional("select_option", ref, selected_value,
                                       timeout_ms=wait_ms)
@@ -1932,6 +2025,7 @@ class BrowserAgentSession:
                 "upload", "blocked", ref=ref or None,
                 detail=f"uploads require approval; {self._approval_hint()}",
             )
+            self._commit_pending_candidate()
             raise SessionRefused(
                 "approval_required",
                 f"upload reads local files; {self._approval_hint()}",
@@ -2389,7 +2483,18 @@ class BrowserAgentSession:
                     screenshots.append({"i": i, "action": action,
                                         "bytes": evidence.get("screenshot_bytes", 0)})
                 passed += 1
+                self._clear_pending_approval()
             except SessionRefused as refusal:
+                if refusal.reason in _PENDING_APPROVAL_REASONS:
+                    if self.pending_approval is None:
+                        self._set_pending_approval(
+                            action, step_operation(step),
+                            ref=str(step.get("ref") or ""),
+                            selector=str(step.get("selector") or ""),
+                            detail=self._approval_hint(),
+                        )
+                    else:
+                        self._commit_pending_candidate()
                 if len(self.steps) == receipts_before:
                     outcome = (
                         "blocked"
@@ -2941,12 +3046,13 @@ class BrowserAgentSession:
         return "\n".join(lines)
 
     async def act_by_ax_ref(self, action: str, ref: int, text: str = "",
-                            approve: bool = False, press_enter: bool = False) -> dict:
+                            approve: bool = False, press_enter: bool = False,
+                            approval_token: str = "") -> dict:
         """Dispatch click/type by integer AX-tree ref (1-based).
 
-        ``press_enter`` sends Return to the typed element through the adapter's
-        ref-scoped ``press`` (the DOM press handler), so submitting a search box
-        is one deterministic call. An adapter without ``press`` reports
+        ``press_enter`` submits the typed element through the same ``act``
+        call (one receipt, one approval token), so it cannot bypass the
+        signed-approval gate. An adapter without ``press`` reports
         ``press_enter: "unsupported"`` rather than pretending it fired.
         """
         try:
@@ -2957,15 +3063,11 @@ class BrowserAgentSession:
         if idx < 1 or idx > len(elements):
             raise SessionRefused("unknown_ref", f"@{idx} out of range (1..{len(elements)}) — snapshot again")
         catalog_ref = elements[idx - 1].get("ref")
-        if action != "type":
-            return await self.act(action, catalog_ref, text=text, approve=approve)
-        out = await self.act("type", catalog_ref, text=text, approve=approve)
-        if press_enter:
-            try:
-                await self._call_optional("press", catalog_ref, "Enter")
-            except SessionRefused:
-                out = {**out, "press_enter": "unsupported"}
-        return out
+        extra = {"press_enter": True} if (action == "type" and press_enter) else {}
+        return await self.act(
+            action, catalog_ref, text=text, approve=approve,
+            approval_token=approval_token, **extra,
+        )
 
     async def send_input(self, kind: str, x: float = 0, y: float = 0,
                          delta_x: float = 0, delta_y: float = 0,

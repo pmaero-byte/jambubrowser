@@ -2,7 +2,7 @@
 
 Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/generate_docs.py`. Do not edit by hand — re-run the generator after adding or renaming a tool.
 
-**Total tools:** 59
+**Total tools:** 60
 
 ## Table of contents
 
@@ -14,6 +14,7 @@ Auto-generated from the `backend/mcp_tools/` family modules by `tools/mcp/genera
 - [`browser_session_act`](#browser_session_act)
 - [`browser_session_act_batch`](#browser_session_act_batch)
 - [`browser_session_close`](#browser_session_close)
+- [`browser_session_evidence`](#browser_session_evidence)
 - [`browser_session_fallback`](#browser_session_fallback)
 - [`browser_session_navigate`](#browser_session_navigate)
 - [`browser_session_open`](#browser_session_open)
@@ -223,6 +224,25 @@ Close a browser session (ephemeral context is torn down).
 Args:
     session_id: Session id
 
+### `browser_session_evidence`
+
+**Signature**
+
+```python
+browser_session_evidence(session_id: str, include_payload: bool = False)
+```
+
+**Description**
+
+Sign a session's full append-only receipt chain into an Ed25519 evidence
+bundle and verify it (signature, payload hash, chain from genesis and
+Merkle root). The bundle is saved by the engine; use the standalone
+verifier for an independent check.
+
+Args:
+    session_id: Session id
+    include_payload: Include the full signed bundle JSON in the reply
+
 ### `browser_session_fallback`
 
 **Signature**
@@ -421,7 +441,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_webmcp(session_id: str, action: str = 'list', name: str = '', arguments: str = '{}', approve: bool = False)
+browser_session_webmcp(session_id: str, action: str = 'list', name: str = '', arguments: str = '{}', approve: bool = False, approval_token: str = '')
 ```
 
 **Description**
@@ -430,8 +450,9 @@ Optional fast path for pages that register WebMCP tools
 (``document.modelContext.registerTool``). Page tools are untrusted:
 descriptions/schemas are bounded and PII-scrubbed, results are marked
 untrusted, and the session approval gate applies (consequential tools
-require approve=true). Pages without WebMCP return supported=false; use
-snapshot/act DOM automation as the fallback.
+require approve=true or a signed approval_token in signed mode). Pages
+without WebMCP return supported=false; use snapshot/act DOM automation as
+the fallback.
 
 Args:
     session_id: Open browser session id
@@ -440,6 +461,7 @@ Args:
     arguments: JSON object string of tool arguments (action="call")
     approve: Explicit approval required by the session gate / for
         consequential-annotated tools
+    approval_token: Signed one-time operator approval token (kind=webmcp)
 
 ### `browser_task`
 

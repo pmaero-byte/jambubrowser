@@ -82,7 +82,7 @@ PUBLIC_PATHS = {
 }
 
 DEFAULT_DESCRIPTION = (
-    "Audit web apps, drive a real browser, run mesh compute — 59 MCP tools."
+    "Audit web apps, drive a real browser, run mesh compute — 60 MCP tools."
 )
 
 
@@ -91,14 +91,18 @@ DEFAULT_DESCRIPTION = (
 # ---------------------------------------------------------------------------
 
 def active_profile() -> str:
-    """``JAMBU_MCP_PROFILE`` = full (default) | curated.
+    """``JAMBU_MCP_PROFILE`` = full (default) | curated | core | developer.
 
     Curated keeps the surface compact for better tool selection and drops
     the arbitrary-execution tool (``execute_tool``), which remote callers
-    should opt into explicitly via ``full``.
+    should opt into explicitly via ``full``. ``core`` is the 12-tool minimum
+    surface for agents that want a tiny stable contract; ``developer`` is the
+    8-tool flow-authoring/execution surface.
     """
     profile = (os.environ.get("JAMBU_MCP_PROFILE") or "full").strip().lower()
-    return profile if profile in ("full", "curated") else "full"
+    if profile in ("full", "curated", "core", "developer"):
+        return profile
+    return "full"
 
 
 # ---------------------------------------------------------------------------
@@ -353,8 +357,9 @@ def server_card() -> dict:
         "capabilities": server_capabilities(),
         "profiles": {
             "active": profile,
-            "available": ["full", "curated"],
+            "available": ["full", "curated", "core", "developer"],
             "curated_note": "curated excludes execute_tool (arbitrary execution)",
+            "core_note": "core is the 12-tool external-agent surface",
         },
         "tools": {"count": len(tools), "names": tools},
     }

@@ -154,6 +154,18 @@ def act_operation(
     }
 
 
+def webmcp_operation(
+    *, page_url: str, name: str, arguments: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Canonical operation for one WebMCP page-tool call."""
+    return {
+        "kind": "webmcp",
+        "page": _text(page_url),
+        "name": _text(name),
+        "arguments": _jsonable(arguments or {}),
+    }
+
+
 def step_operation(step: Any) -> dict[str, Any]:
     """Canonical operation for one declarative flow-step approval."""
     if not isinstance(step, dict):

@@ -2876,3 +2876,65 @@ mode). The approval UI is API/curl only (no per-action approval card yet).
 Domain/approval operator policy envs are optional. Real-model `browser_task`
 pass@1 remains blocked by provider HTTP 402 insufficient balance; live-service
 credentials remain unset so the live lane skips.
+
+## 42. Approval UI/pending/resume flow, MCP evidence tool, WebMCP approvals and 12-tool core profile (19 December 2026)
+
+**What was added.**
+
+- **Pending approval state + endpoints.** `BrowserAgentSession` stores the last
+  blocked operation privately (`_pending_operation`) and a public non-secret
+  descriptor (`pending_approval`: kind, action, ref/selector, target name, page
+  URL, digest, detail). `GET /browser/sessions/{id}/approvals/pending` exposes
+  the descriptor; admin-key-protected `POST .../approvals/pending` signs a
+  one-time token for that exact operation (409 `no_pending_approval` when none).
+  Pending state clears on success and is retained for recoverable refusals
+  (`approval_required`/`invalid`/`expired`/`mismatch`), not replays.
+- **Agent Browser approval card.** `AgentBrowserPane.tsx` now renders an
+  **Approval required** card on blocked actions showing the raw
+  action/target/page and digest, an in-memory `X-Admin-Api-Key` field and
+  **Approve once**; it calls the pending-token endpoint and retries the exact
+  action. Pure helpers `parseApiError` / `approvalSummary` are unit-tested.
+  `act-by-ref` accepts `approval_token` and folds `press_enter` into the same
+  `act`, receipt and token (no second unapproved press).
+- **`browser_task` keep-open + resume.** The builtin now returns
+  `session_id`, `pending_approval` and `resume` instructions on approval
+  refusal instead of closing the session, and
+  `browser_task(resume_session_id=..., approval_token=...)` replays the exact
+  pending act/WebMCP/step operation before continuing the observe→act loop.
+- **WebMCP signed approvals.** `webmcp_operation` binds page URL + tool name +
+  canonical arguments; `webmcp_call`, `POST /webmcp/call`, MCP
+  `browser_session_webmcp`, and `POST /approvals` (`kind="webmcp"`, `name`,
+  `arguments`) accept `approval_token` with one-time replay/mismatch
+  enforcement.
+- **MCP evidence tool + core profile.** New
+  `browser_session_evidence(session_id, include_payload=false)` signs/verifies
+  browser-session evidence bundles over MCP (full surface **60 tools**,
+  curated **59**). New `JAMBU_MCP_PROFILE=core` keeps exactly **12 tools**
+  (`browser_session_open/snapshot/act/act_batch/navigate/receipts/evidence/
+  close`, `browser_task`, `browser_test_flow`, `browser_test_plan`,
+  `check_engine_health`); server card advertises `full/curated/core/developer`.
+  Tool-count tests, `server.json`, README/docs counts and generated
+  `docs/MCP_TOOLS.md` were updated together.
+- **Local evidence.** Full backend suite (excl. live e2e/real-LLM/search/socks):
+  **3285 passed, 18 skipped, 0 failed** in 158.27 s.
+  `tests/test_browser_approval_tokens.py` **15 passed**;
+  `tests/test_receipt_chain.py` **7 passed**;
+  `tests/test_browser_agent.py` HTTP signed/pending flow passed; MCP
+  profile/count suites passed. Frontend: **512 tests passed** (50 files),
+  `tsc --noEmit` clean, ESLint 0 errors, `npm run build` success. Scripted
+  `browser_task` benchmark (real Chromium): **20/20 core, 3/3 safety, 2/2
+  probes**, 42,978 tokens, p50/p95 162/477 ms. Ruff clean on changed files;
+  code-health baseline no regressions.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Signed approval mode is still opt-in
+(`JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1`), the desktop card requires the
+operator to enter the admin key in memory each session, and `browser_task`
+resume keeps the old session open until resumed or TTL-reaped (at most the
+session cap). The 12-tool `core` profile is selectable (`JAMBU_MCP_PROFILE=core`)
+but not the default for stdio compatibility; full profile remains 60 tools.
+Evidence bundles can be created over REST/MCP but there is still no external
+timestamp/SIEM anchor or receipts UI. Real-model `browser_task` pass@1 remains
+blocked by provider HTTP 402 insufficient balance, and live-service secrets
+remain unset (live lane skips).

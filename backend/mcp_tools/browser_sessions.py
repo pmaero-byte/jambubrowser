@@ -439,6 +439,55 @@ async def browser_session_receipts(session_id: str,
     return "\n".join(lines)
 
 
+async def browser_session_evidence(session_id: str,
+                                   include_payload: bool = False) -> str:
+    """
+    Sign a session's full append-only receipt chain into an Ed25519 evidence
+    bundle and verify it (signature, payload hash, chain from genesis and
+    Merkle root). The bundle is saved by the engine; use the standalone
+    verifier for an independent check.
+
+    Args:
+        session_id: Session id
+        include_payload: Include the full signed bundle JSON in the reply
+    """
+    import json as _json
+
+    result = await _shared.call_engine(
+        "POST", f"/browser/sessions/{session_id}/evidence", {},
+        timeout=60.0,
+    )
+    if "error" in result:
+        return f"Evidence bundle failed: {result['error']}"
+    from backend.decentralized.evidence import verify_bundle
+
+    try:
+        verdict = verify_bundle(result)
+    except Exception as exc:  # malformed bundle must not crash the renderer
+        verdict = {"valid": False, "reason": f"{type(exc).__name__}: {exc}"}
+    subject = result.get("subject") if isinstance(result.get("subject"), dict) else {}
+    lines = [
+        f"# Browser session evidence — id={result.get('id', '?')}",
+        f"kind: {result.get('kind', '?')} · algorithm: {result.get('algorithm', '?')}",
+        f"session: {subject.get('session_id', session_id)}",
+        f"steps: {subject.get('steps', '?')} · allowlist: {subject.get('allow_domains')}",
+        f"chain verified from genesis: {subject.get('verified_from_genesis')}",
+        f"genesis: `{subject.get('chain_genesis')}`",
+        f"chain_head: `{subject.get('chain_head')}`",
+        f"merkle_root: `{subject.get('merkle_root')}`",
+        f"payload_hash: `{result.get('payload_hash')}`",
+        f"public_key: `{result.get('public_key')}`",
+        f"verification: {'VALID' if verdict.get('valid') else 'INVALID'}"
+        + (f" ({verdict.get('reason')})" if verdict.get("reason") else ""),
+        "independent check: `python scripts/verify_evidence_bundle.py bundle.json`",
+    ]
+    if include_payload:
+        lines.append("\n```json\n" + _json.dumps(result, indent=1) + "\n```")
+    else:
+        lines.append("(pass include_payload=true to receive the full signed bundle)")
+    return "\n".join(lines)
+
+
 async def browser_session_tabs(session_id: str) -> str:
     """
     List the open tabs/popups in a browser session (id, active/popup flags,
@@ -590,14 +639,16 @@ async def browser_session_fallback(session_id: str, key: str,
 
 async def browser_session_webmcp(session_id: str, action: str = "list",
                                  name: str = "", arguments: str = "{}",
-                                 approve: bool = False) -> str:
+                                 approve: bool = False,
+                                 approval_token: str = "") -> str:
     """
     Optional fast path for pages that register WebMCP tools
     (``document.modelContext.registerTool``). Page tools are untrusted:
     descriptions/schemas are bounded and PII-scrubbed, results are marked
     untrusted, and the session approval gate applies (consequential tools
-    require approve=true). Pages without WebMCP return supported=false; use
-    snapshot/act DOM automation as the fallback.
+    require approve=true or a signed approval_token in signed mode). Pages
+    without WebMCP return supported=false; use snapshot/act DOM automation as
+    the fallback.
 
     Args:
         session_id: Open browser session id
@@ -606,6 +657,7 @@ async def browser_session_webmcp(session_id: str, action: str = "list",
         arguments: JSON object string of tool arguments (action="call")
         approve: Explicit approval required by the session gate / for
             consequential-annotated tools
+        approval_token: Signed one-time operator approval token (kind=webmcp)
     """
     import json as _json
 
@@ -649,11 +701,13 @@ async def browser_session_webmcp(session_id: str, action: str = "list",
             return f"arguments is not valid JSON: {exc}"
         if not isinstance(parsed, dict):
             return "arguments must be a JSON object."
+        payload = {"name": name.strip(), "arguments": parsed,
+                   "approve": bool(approve)}
+        if (approval_token or "").strip():
+            payload["approval_token"] = approval_token.strip()
         result = await _shared.call_engine(
             "POST", f"/browser/sessions/{session_id}/webmcp/call",
-            {"name": name.strip(), "arguments": parsed,
-             "approve": bool(approve)},
-            timeout=60.0,
+            payload, timeout=60.0,
         )
         if "error" in result:
             return f"WebMCP call refused/failed: {result['error']}"
@@ -739,6 +793,7 @@ def register(mcp) -> None:
     mcp.tool()(browser_session_telemetry)
     mcp.tool()(browser_token_savings)
     mcp.tool()(browser_session_receipts)
+    mcp.tool()(browser_session_evidence)
     mcp.tool()(browser_session_close)
 
     # Helpers in this module are not tools: they render engine

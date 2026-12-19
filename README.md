@@ -63,7 +63,7 @@ A session carries an allowlist and approval policy, and the runtime enforces the
 - **Invariant:** page content cannot widen the session's authority, reach the engine, or read a credential.
 - **Implementation:** `backend/core/security.py` (`is_engine_url`), `backend/modules/browser_agent.py`, `backend/modules/browser_debug.py` (`NetworkPolicy`), `backend/routes/vault.py`, `backend/core/approval.py`.
 - **Authority modes:** default local mode allows the `approve` boolean; `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1` disables it and requires an admin-issued, short-lived, one-time HMAC token bound to session, page URL, exact action/target/payload (or a full flow step), served by `POST /browser/sessions/{id}/approvals`. Operator env vars (`JAMBU_BROWSER_ALLOWED_DOMAINS`, `JAMBU_BROWSER_FORCE_APPROVAL`, `JAMBU_BROWSER_FORCE_SCRUB_PII`) cap what a model-supplied session open can ask for.
-- **Honest limit:** signed approval mode is opt-in; the default local boolean mode trusts the caller, and the allowlist is still model-supplied unless the operator sets the domain policy env. The approval endpoint requires a separate admin key and secret.
+- **Honest limit:** signed approval mode is opt-in; the default local boolean mode trusts the caller, and the allowlist is still model-supplied unless the operator sets the domain policy env. The approval endpoint requires a separate admin key and secret (the desktop Agent Browser pane collects the admin key in the per-action approval card; `browser_task` keeps a session open with `pending_approval` and resumes with `resume_session_id` + `approval_token`).
 
 ### M4. Quarantine boundary with typed schemas
 
@@ -171,7 +171,7 @@ This table is intentionally conservative. "Live" means a real Chromium process w
 | Password/OTP masking | Yes | Static + live snapshot | Yes | Not yet | Values absent from snapshot |
 | Receipt redaction | Yes | Yes | — | Not yet | Typed values absent from receipts |
 | Quarantine boundary | Yes | Yes | — | Not yet | Schema validation; coverage gaps |
-| Evidence bundles | Yes | Yes | — (in-process fake page + standalone verifier) | Not yet | Signature, full chain + Merkle root verified; no external anchor/UI |
+| Evidence bundles | Yes | Yes | — (in-process fake page + standalone verifier) | Not yet | Signature, full chain + Merkle root verified; MCP evidence tool + REST; no external anchor/receipts UI |
 | Deterministic flows | Yes | Yes | Yes | Not yet | Usable as a test runner |
 | Standard agent benchmark | No | — | — | — | **No score claimed** |
 
@@ -330,13 +330,13 @@ The runtime is general. The repository also ships an **audit engine** in which s
 
 - **The agent loop is a prototype.** It does not yet use a full observation-fed ReAct executor; `browser_task` is a bounded bridge.
 - **Tabs and profiles are implemented with remaining limits.** `target=_blank` popups and explicit tabs plus encrypted named storage profiles work; OAuth/SSO choreography, IndexedDB and some conditional/passkey flows remain outside the benchmarked paths.
-- **The MCP surface speaks 2026-07-28 but is still large.** Structured output, MRTR, tasks, resources, OAuth 2.1 and MCP Apps are implemented; the surface is 59 tools, not the 12-tool core target.
+- **The MCP surface speaks 2026-07-28 with explicit profiles.** Structured output, MRTR, tasks, resources, OAuth 2.1 and MCP Apps are implemented. `full` exposes 60 tools, while `JAMBU_MCP_PROFILE=core` is a 12-tool external-agent surface and `developer` is 8 flow/agent verbs; `curated` drops arbitrary execution.
 - **No standard web-agent benchmark score is claimed.** A 25-task local harness and scripted validation exist; the real-model run is blocked by provider HTTP 402.
 - **Security is hardening, not immunity.** Deterministic controls reduce the blast radius of prompt injection; they do not make injection impossible. Signed approval tokens are an opt-in mode, not the default.
 - **The air gap is application-layer.** `offline` blocks every path the engine controls, but a kernel firewall or network namespace is still required for a hard guarantee.
 - **The gap report is not a penetration test.** It checks headers, cookies, forms, DOM patterns, storage keys and a fixed same-origin probe list; it does not exploit findings.
 - **Desktop verification is macOS-first.** Windows and Linux desktop paths are not yet verified to the same standard.
-- **Evidence receipts still have operational limits.** They are append-only in memory and exported in signed bundles, not streamed to an external anchor/receipts UI by default; non-flow reads like raw tab listing may be unrecorded.
+- **Signed approvals are an opt-in workflow with no external anchor yet.** The Agent Browser pane renders a per-action approval card (admin key + Approve once), API/REST/MCP issue one-time tokens, and `browser_task` can resume a kept-open session; the default remains the local boolean mode, and there is no team/mandate management UI. Session receipts are exported in signed bundles (REST + MCP) but not streamed to an external timestamp/SIEM or receipts UI.
 
 If you need a production browser agent today, use a maintained hosted runtime and keep a human on consequential actions. Jambubrowser is for researchers and operators who need local control, inspectable behaviour, and an auditable record.
 

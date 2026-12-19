@@ -128,6 +128,7 @@ class GreenwichActRequest(BaseModel):
     ref: int = 1
     text: str = ""
     approve: bool = False
+    approval_token: str = ""
     press_enter: bool = False
 
 
@@ -146,6 +147,7 @@ class ActRequest(BaseModel):
     key: str = ""         # press key (falls back to text, default Enter)
     approve: bool = False
     approval_token: str = ""  # signed one-time operator approval token
+    press_enter: bool = False  # type action: press Enter via the same act/token
     selector: str = ""
     files: Optional[list[str]] = None
     dialog: Optional[str] = None
@@ -191,6 +193,7 @@ class WebMcpCallRequest(BaseModel):
     name: str
     arguments: dict = {}
     approve: bool = False
+    approval_token: str = ""
     timeout: Optional[int] = None
 
 
@@ -469,6 +472,7 @@ async def session_webmcp_call(session_id: str, req: WebMcpCallRequest):
     try:
         return await session.webmcp_call(
             req.name, req.arguments, approve=req.approve, timeout=req.timeout,
+            approval_token=req.approval_token,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
@@ -495,6 +499,8 @@ async def act(session_id: str, req: ActRequest):
             "button": req.button, "modifiers": req.modifiers, "press": req.press,
         }.items() if v is not None
     }
+    if req.press_enter:
+        gesture["press_enter"] = True
     try:
         return await session.act(
             req.action, req.ref, text=req.text, approve=req.approve,
@@ -517,23 +523,15 @@ class ApprovalIssueRequest(ActRequest):
     action: str = ""
     kind: str = "act"
     step: Optional[dict] = None
+    name: str = ""
+    arguments: Optional[dict] = None
     ttl_seconds: Optional[int] = None
 
 
-@router.post("/{session_id}/approvals")
-async def issue_session_approval(session_id: str, req: ApprovalIssueRequest,
-                                 request: Request):
-    """Issue a signed one-time approval token (admin-protected, fail closed)."""
+def _require_admin_key(request: Request) -> None:
+    """Fail-closed operator auth for approval-token issuance."""
     import hmac
     import os
-
-    from backend.core.approval import (
-        ApprovalError,
-        act_operation,
-        approval_secret,
-        issue_approval_token,
-        step_operation,
-    )
 
     admin_key = (os.environ.get("JAMBU_ADMIN_API_KEY") or "").strip()
     presented = request.headers.get("x-admin-api-key", "")
@@ -547,6 +545,21 @@ async def issue_session_approval(session_id: str, req: ApprovalIssueRequest,
         )
     if not presented or not hmac.compare_digest(presented, admin_key):
         raise HTTPException(status_code=403, detail="invalid admin key")
+
+
+@router.post("/{session_id}/approvals")
+async def issue_session_approval(session_id: str, req: ApprovalIssueRequest,
+                                 request: Request):
+    """Issue a signed one-time approval token (admin-protected, fail closed)."""
+    from backend.core.approval import (
+        ApprovalError,
+        act_operation,
+        approval_secret,
+        issue_approval_token,
+        step_operation,
+    )
+
+    _require_admin_key(request)
     session = _get(session_id)
     kind = (req.kind or "act").strip().lower()
     if kind == "act":
@@ -557,6 +570,8 @@ async def issue_session_approval(session_id: str, req: ApprovalIssueRequest,
                 "modifiers": req.modifiers, "press": req.press,
             }.items() if v is not None
         }
+        if req.press_enter:
+            gesture["press_enter"] = True
         operation = act_operation(
             page_url=session.last_url, action=req.action, ref=req.ref,
             selector=req.selector, text=req.text, value=req.value,
@@ -567,8 +582,17 @@ async def issue_session_approval(session_id: str, req: ApprovalIssueRequest,
         if not isinstance(req.step, dict) or not req.step:
             raise HTTPException(status_code=422, detail="kind=step requires a non-empty step object")
         operation = step_operation(req.step)
+    elif kind == "webmcp":
+        from backend.core.approval import webmcp_operation
+
+        if not (req.name or "").strip():
+            raise HTTPException(status_code=422, detail="kind=webmcp requires a tool name")
+        operation = webmcp_operation(
+            page_url=session.last_url, name=req.name.strip(),
+            arguments=req.arguments or {},
+        )
     else:
-        raise HTTPException(status_code=422, detail="kind must be 'act' or 'step'")
+        raise HTTPException(status_code=422, detail="kind must be 'act', 'step' or 'webmcp'")
     try:
         issued = issue_approval_token(
             approval_secret(), session_id=session.id, operation=operation,
@@ -579,6 +603,47 @@ async def issue_session_approval(session_id: str, req: ApprovalIssueRequest,
         raise HTTPException(status_code=status, detail=exc.message)
     issued["kind"] = kind
     issued["page"] = session.last_url
+    return issued
+
+
+@router.get("/{session_id}/approvals/pending")
+async def get_pending_approval(session_id: str):
+    """Return the last blocked action awaiting operator approval (no secrets)."""
+    session = _get(session_id)
+    return {
+        "session_id": session.id,
+        "pending": session.pending_approval is not None,
+        "approval": session.pending_approval,
+    }
+
+
+@router.post("/{session_id}/approvals/pending")
+async def issue_pending_approval(session_id: str, request: Request):
+    """Issue a signed one-time token for the session's exact pending action."""
+    from backend.core.approval import (
+        ApprovalError,
+        approval_secret,
+        issue_approval_token,
+    )
+
+    _require_admin_key(request)
+    session = _get(session_id)
+    operation = getattr(session, "_pending_operation", None)
+    if operation is None or not session.pending_approval:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "no_pending_approval",
+                    "message": "no blocked browser action is awaiting approval"},
+        )
+    try:
+        issued = issue_approval_token(
+            approval_secret(), session_id=session.id, operation=operation,
+        )
+    except ApprovalError as exc:
+        status = 503 if exc.code == "approval_unavailable" else 400
+        raise HTTPException(status_code=status, detail=exc.message)
+    issued["kind"] = str(operation.get("kind") or "act")
+    issued["approval"] = session.pending_approval
     return issued
 
 
@@ -901,7 +966,10 @@ async def accessibility_tree(session_id: str):
 async def act_by_ref(session_id: str, req: GreenwichActRequest):
     session = _get(session_id)
     try:
-        return await session.act_by_ax_ref(req.action, req.ref, text=req.text, approve=req.approve, press_enter=req.press_enter)
+        return await session.act_by_ax_ref(
+            req.action, req.ref, text=req.text, approve=req.approve,
+            press_enter=req.press_enter, approval_token=req.approval_token,
+        )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
 

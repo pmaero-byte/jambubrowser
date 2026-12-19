@@ -208,3 +208,45 @@ def test_mcp_receipts_reports_invalid_chain(monkeypatch):
     monkeypatch.setattr(_shared, "call_engine", fake_call)
     out = _run(browser_session_receipts("bs-1"))
     assert "INVALID from genesis" in out
+
+
+def test_mcp_evidence_tool_signs_verifies_and_renders_bundle(monkeypatch):
+    from backend.core.receipt_chain import verify_receipt_chain
+    from backend.decentralized.evidence import build_bundle
+    from backend.mcp_tools import _shared
+    from backend.mcp_tools.browser_sessions import browser_session_evidence
+
+    monkeypatch.setenv("JAMBU_EVIDENCE_KEY", "33" * 32)
+    session = _session()
+    session._record("navigate", "ok", url="https://example.com/")
+    session._record("click", "ok", ref="@e1")
+    receipt_log = session.receipts()
+    assert verify_receipt_chain(receipt_log["steps"])["valid"] is True
+    bundle = build_bundle(
+        "browser_session",
+        {"session_id": session.id, "steps": 2,
+         "allow_domains": session.allow_domains,
+         "merkle_root": receipt_log["merkle_root"],
+         "chain_head": receipt_log["chain_head"],
+         "chain_genesis": receipt_log["chain_genesis"],
+         "verified_from_genesis": True},
+        receipt_log,
+    )
+    bundle["id"] = 42
+
+    calls = []
+
+    async def fake_call(method, path, data=None, timeout=None):
+        calls.append((method, path, data))
+        return bundle
+
+    monkeypatch.setattr(_shared, "call_engine", fake_call)
+    short = _run(browser_session_evidence("bs-chain"))
+    assert calls == [("POST", "/browser/sessions/bs-chain/evidence", {})]
+    assert "id=42" in short
+    assert "chain verified from genesis: True" in short
+    assert "verification: VALID" in short
+    assert "include_payload=true" in short
+    full = _run(browser_session_evidence("bs-chain", include_payload=True))
+    assert '"kind": "browser_session"' in full
+    assert "include_payload=true" not in full

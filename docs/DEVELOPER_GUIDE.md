@@ -236,6 +236,10 @@ SEARXNG_URL=http://localhost:8888/search
 #        -H "X-Admin-Api-Key: $JAMBU_ADMIN_API_KEY" -H 'Content-Type: application/json' \
 #        -d '{"action":"click","ref":"@e3"}'    # or {"kind":"step","step":{...}}
 # Use:   pass the returned token as approval_token on POST /act or the flow step.
+# Pending flow: refusal returns session_id + pending_approval; GET /browser/sessions/$SID/approvals/pending
+#               then POST .../approvals/pending (same admin header) issues a token for that exact action;
+#               desktop Agent Browser pane shows the per-action approval card for this flow.
+# MCP tool profile: JAMBU_MCP_PROFILE=core gives the 12-tool external-agent surface (full default 60 tools).
 
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis

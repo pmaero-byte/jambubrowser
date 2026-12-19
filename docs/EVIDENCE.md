@@ -119,12 +119,11 @@ curl -s -X POST localhost:8001/evidence/anchor \
 
 1. **Key custody is file-based** (0600 file or env var). Production should
    move it to the vault/KMS; revocation is not implemented.
-2. **Browser-session evidence is exposed over REST, not yet as an MCP
-   evidence-bundle tool** (`GET /browser/sessions/{id}/receipts` and
-   `browser_session_receipts` expose the full chain with `chain_valid`;
-   `POST /browser/sessions/{id}/evidence` signs and stores the bundle). The log
-   itself is in memory until exported/signed; there is no external anchor or
-   receipts UI by default.
+2. **Browser-session evidence is now exposed over MCP** as
+   `browser_session_evidence(session_id, include_payload=false)`, alongside
+   `GET /browser/sessions/{id}/receipts` with `chain_valid` and
+   `POST /browser/sessions/{id}/evidence`. The log itself is in memory until
+   exported/signed; there is no external timestamp anchor or receipts UI yet.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

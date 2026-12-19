@@ -15,6 +15,7 @@ from backend.core.approval import (
     signed_approvals_required,
     step_operation,
     verify_approval_token,
+    webmcp_operation,
 )
 from backend.modules.browser_agent import BrowserAgentSession, SessionRefused
 
@@ -38,6 +39,24 @@ class _Page:
         self.clicks: list[str] = []
         self.typed: list[tuple[str, str]] = []
         self.evals: list[str] = []
+        self.presses: list[tuple[str, str]] = []
+        self.webmcp_calls: list[tuple[str, dict]] = []
+
+    async def webmcp_tools(self, timeout_ms=None):
+        return {
+            "supported": True,
+            "tools": [{
+                "name": "purchase_item",
+                "description": "Buy an item",
+                "annotations": {"consequential": True},
+                "inputSchema": {"type": "object"},
+            }],
+            "errors": [],
+        }
+
+    async def webmcp_call(self, name, arguments, timeout_ms=None):
+        self.webmcp_calls.append((name, arguments))
+        return {"result": {"value": "done"}, "frame_url": self.url}
 
     async def goto(self, url):
         self.url = url
@@ -51,6 +70,9 @@ class _Page:
 
     async def type_text(self, ref, text, **kwargs):
         self.typed.append((ref, text))
+
+    async def press(self, ref, key, **kwargs):
+        self.presses.append((ref, key))
 
     async def eval_js(self, script):
         self.evals.append(script)
@@ -291,6 +313,80 @@ class TestSignedApprovalSession:
         assert eval_report["ok"] is True
         assert page.evals == ["document.title"]
 
+    def test_act_by_ax_ref_press_enter_uses_one_token_and_rail(self):
+        page = _Page()
+        session = BrowserAgentSession(
+            "bs-approval", page, allow_domains=["example.com"],
+            require_approval=True,
+        )
+        run(session._read_state())
+        with pytest.raises(SessionRefused) as exc:
+            run(session.act_by_ax_ref(
+                "type", 2, text="a@example.com", press_enter=True,
+            ))
+        assert exc.value.reason == "approval_required"
+        assert page.typed == [] and page.presses == []
+        assert session.pending_approval["target"] == "Email"
+        operation = act_operation(
+            page_url=session.last_url, action="type", ref="@e2",
+            text="a@example.com", extra={"press_enter": True},
+        )
+        token = issue_approval_token(
+            SECRET, session_id=session.id, operation=operation,
+        )["token"]
+        out = run(session.act_by_ax_ref(
+            "type", 2, text="a@example.com", press_enter=True,
+            approval_token=token,
+        ))
+        assert out["outcome"] == "ok"
+        assert page.typed == [("@e2", "a@example.com")]
+        assert page.presses == [("@e2", "Enter")]
+        assert session.pending_approval is None
+
+    def test_webmcp_signed_mode_requires_token_and_is_one_time(self):
+        session, page = make_session()
+        with pytest.raises(SessionRefused) as exc:
+            run(session.webmcp_call("purchase_item", {"sku": "A1"}, approve=True))
+        assert exc.value.reason == "approval_required"
+        assert "signed operator approval token" in exc.value.detail
+        assert page.webmcp_calls == []
+
+        operation = webmcp_operation(
+            page_url=session.last_url, name="purchase_item",
+            arguments={"sku": "A1"},
+        )
+        issued = issue_approval_token(
+            SECRET, session_id=session.id, operation=operation,
+        )
+        out = run(session.webmcp_call(
+            "purchase_item", {"sku": "A1"},
+            approval_token=issued["token"],
+        ))
+        assert out["outcome"] == "ok"
+        assert page.webmcp_calls == [("purchase_item", {"sku": "A1"})]
+
+        with pytest.raises(SessionRefused) as exc:
+            run(session.webmcp_call(
+                "purchase_item", {"sku": "A1"},
+                approval_token=issued["token"],
+            ))
+        assert exc.value.reason == "approval_replayed"
+
+        wrong_args = issue_approval_token(
+            SECRET, session_id=session.id,
+            operation=webmcp_operation(
+                page_url=session.last_url, name="purchase_item",
+                arguments={"sku": "B2"},
+            ),
+        )
+        with pytest.raises(SessionRefused) as exc:
+            run(session.webmcp_call(
+                "purchase_item", {"sku": "A1"},
+                approval_token=wrong_args["token"],
+            ))
+        assert exc.value.reason == "approval_mismatch"
+        assert page.webmcp_calls == [("purchase_item", {"sku": "A1"})]
+
     def test_act_many_honours_tokens_and_ignores_top_level_approve(self):
         session, page = make_session()
         blocked = run(session.act_many(
@@ -305,6 +401,106 @@ class TestSignedApprovalSession:
         ]))
         assert ok["ok"] is True
         assert page.clicks == ["@e1"]
+
+
+class TestBrowserTaskApprovalResume:
+    def test_keeps_session_open_then_resumes_pending_action_once(self, monkeypatch):
+        import backend.agent.builtin_tools as builtin
+        import backend.llm as llm_mod
+
+        outer_secret = SECRET
+        page = _Page()
+        session = BrowserAgentSession(
+            "bs-task-approval", page, allow_domains=["example.com"],
+            require_approval=False,
+        )
+
+        class Service:
+            def __init__(self):
+                self.closed = []
+
+            async def open(self, **kwargs):
+                return session
+
+            def get(self, session_id):
+                return session if session_id == session.id else None
+
+            async def close(self, session_id):
+                self.closed.append(session_id)
+
+        service = Service()
+        replies = [
+            '{"action": "click", "ref": "@e1", "reason": "delete"}',
+            '{"action": "done", "answer": "deleted"}',
+        ]
+
+        class FakeLLM:
+            def __init__(self):
+                self.i = 0
+
+            async def chat(self, *args, **kwargs):
+                text = replies[min(self.i, len(replies) - 1)]
+                self.i += 1
+                return type("Resp", (), {"content": text})()
+
+        monkeypatch.setattr(
+            builtin, "get_browser_agent_service", lambda: service,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            "backend.modules.browser_agent.get_browser_agent_service",
+            lambda: service,
+        )
+        fake_llm = FakeLLM()
+        monkeypatch.setattr(llm_mod, "get_default", lambda: fake_llm)
+
+        first = run(builtin.browser_task("https://example.com/", "delete it"))
+        assert first["status"] == "needs_approval"
+        assert first["session_id"] == session.id
+        assert first["pending_approval"]["target"] == "Delete account"
+        assert first["resume"]["tool"] == "browser_task"
+        assert service.closed == []  # kept open for resume
+        assert page.clicks == []
+
+        operation = session._pending_operation
+        token = issue_approval_token(
+            outer_secret, session_id=session.id, operation=operation,
+        )["token"]
+        resumed = run(builtin.browser_task(
+            "https://example.com/", "delete it",
+            resume_session_id=session.id, approval_token=token,
+        ))
+        assert resumed["status"] == "done"
+        assert resumed["answer"] == "deleted"
+        assert page.clicks == ["@e1"]
+        assert service.closed == [session.id]
+        assert session.pending_approval is None
+
+    def test_resume_without_pending_returns_error_on_unknown_session(
+        self, monkeypatch,
+    ):
+        import backend.agent.builtin_tools as builtin
+        import backend.llm as llm_mod
+
+        class Service:
+            async def open(self, **kwargs):
+                raise AssertionError("must not open new session")
+
+            def get(self, session_id):
+                return None
+
+            async def close(self, session_id):
+                return None
+
+        monkeypatch.setattr(
+            "backend.modules.browser_agent.get_browser_agent_service",
+            lambda: Service(),
+        )
+        monkeypatch.setattr(llm_mod, "get_default", lambda: None)
+        out = run(builtin.browser_task(
+            "https://example.com/", "x", resume_session_id="missing",
+        ))
+        assert out["status"] == "error"
 
 
 class TestApprovalEndpoint:
@@ -339,6 +535,29 @@ class TestApprovalEndpoint:
             self._request(),
         ))
         assert step_issued["kind"] == "step"
+
+        webmcp_issued = run(routes.issue_session_approval(
+            session.id,
+            routes.ApprovalIssueRequest(
+                kind="webmcp", name="purchase_item", arguments={"sku": "A1"},
+            ),
+            self._request(),
+        ))
+        assert webmcp_issued["kind"] == "webmcp"
+        called = run(session.webmcp_call(
+            "purchase_item", {"sku": "A1"},
+            approval_token=webmcp_issued["token"],
+        ))
+        assert called["outcome"] == "ok"
+        assert page.webmcp_calls[-1] == ("purchase_item", {"sku": "A1"})
+
+        with pytest.raises(Exception) as exc:
+            run(routes.issue_session_approval(
+                session.id,
+                routes.ApprovalIssueRequest(kind="webmcp", name=""),
+                self._request(),
+            ))
+        assert getattr(exc.value, "status_code", None) == 422
 
         with pytest.raises(Exception) as exc:
             run(routes.issue_session_approval(

@@ -187,3 +187,8 @@ class TestToolCountClaimsDoNotDrift:
             f"MCP_REMOTE.md says developer has {claims.get('developer')} tools, "
             f"code derives {developer}"
         )
+        assert claims.get("core") == len(mcp_server.CORE_TOOLS) == 12, (
+            f"MCP_REMOTE.md says core has {claims.get('core')} tools, "
+            f"code derives {len(mcp_server.CORE_TOOLS)}"
+        )
+        assert set(mcp_server.CORE_TOOLS) <= tools

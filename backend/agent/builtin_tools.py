@@ -534,14 +534,18 @@ async def browser_task(
     max_steps: Annotated[int, "Maximum browser actions before stopping"] = 8,
     local: Annotated[bool, "Allow loopback/private hosts for local dev"] = False,
     network_mode: Annotated[str, "Egress mode: offline (loopback only), local (loopback + private LAN), online"] = "",
+    resume_session_id: Annotated[str, "Open session id returned by a needs_approval result"] = "",
+    approval_token: Annotated[str, "Signed operator approval token for the pending action on resume"] = "",
 ) -> dict:
     """Browse a URL toward a goal with a bounded observe→act loop.
 
     This is the native agent's way to actually use the hardened browser: it
     opens a real ``BrowserAgentSession``, observes the live page, asks the
     configured LLM for one action, dispatches it through the session's rails,
-    and repeats. Risky elements still stop at ``approval_required``; the tool
-    returns that state instead of approving it on the model's behalf.
+    and repeats. Risky elements stop at ``approval_required``: the session is
+    kept open with ``session_id`` and ``pending_approval`` so an operator can
+    issue a one-time token and resume via ``resume_session_id`` +
+    ``approval_token``.
     """
     from urllib.parse import urlparse
 
@@ -567,19 +571,67 @@ async def browser_task(
         mode = "offline"
     service = get_browser_agent_service()
     session = None
+    keep_open = False
     history: list[str] = []
     last_ref = ""
     usage = {"prompt_tokens": 0, "completion_tokens": 0,
              "total_tokens": 0, "cost_usd": 0.0}
+    resuming = bool((resume_session_id or "").strip())
     try:
-        session = await service.open(
-            allow_domains=[host],
-            require_approval=False,
-            scrub_pii=True,
-            allow_private=bool(local),
-            network_mode=mode,
-        )
-        await session.navigate(url)
+        if resuming:
+            getter = getattr(service, "get", None)
+            if not callable(getter):
+                return {"url": url, "status": "error",
+                        "error": "browser service cannot resume sessions"}
+            session = getter(resume_session_id.strip())
+            if session is None:
+                return {"url": url, "status": "error",
+                        "error": f"no such session: {resume_session_id}"}
+            history.append(f"#0 resumed session {session.id}")
+            operation = getattr(session, "_pending_operation", None)
+            if approval_token and isinstance(operation, dict):
+                kind = str(operation.get("kind") or "act")
+                if kind == "act":
+                    gesture = dict(operation.get("extra") or {})
+                    await session.act(
+                        str(operation.get("action") or ""),
+                        str(operation.get("ref") or ""),
+                        text=str(operation.get("text") or ""),
+                        value=str(operation.get("value") or ""),
+                        key=str(operation.get("key") or ""),
+                        selector=str(operation.get("selector") or ""),
+                        files=operation.get("files"),
+                        dialog=operation.get("dialog") or "",
+                        tab=str(operation.get("tab") or ""),
+                        url=str(operation.get("url") or ""),
+                        approval_token=approval_token,
+                        **gesture,
+                    )
+                elif kind == "webmcp":
+                    await session.webmcp_call(
+                        str(operation.get("name") or ""),
+                        operation.get("arguments") or {},
+                        approval_token=approval_token,
+                    )
+                elif kind == "step":
+                    step = dict(operation.get("step") or {})
+                    step["approval_token"] = approval_token
+                    report = await session.run_flow([step])
+                    if not report.get("ok"):
+                        raise SessionRefused(
+                            "approval_rejected",
+                            f"approved step failed: {report.get('status')}",
+                        )
+                history.append(f"#0 approved pending {kind} action")
+        else:
+            session = await service.open(
+                allow_domains=[host],
+                require_approval=False,
+                scrub_pii=True,
+                allow_private=bool(local),
+                network_mode=mode,
+            )
+            await session.navigate(url)
         llm = get_default()
         for i in range(steps):
             state = await session.snapshot()
@@ -714,26 +766,52 @@ async def browser_task(
             "usage": dict(usage),
         }
     except SessionRefused as e:
+        reason = getattr(e, "reason", "refused")
+        approval_reasons = {
+            "approval_required", "approval_invalid", "approval_expired",
+            "approval_mismatch", "approval_replayed",
+        }
         target = ""
+        pending = getattr(session, "pending_approval", None) if session is not None else None
         try:
-            if session is not None and getattr(e, "reason", "") == "approval_required":
+            if session is not None and isinstance(pending, dict):
+                target = str(pending.get("target") or "")
+            if not target and session is not None and reason == "approval_required":
                 target = (session.catalog.get(last_ref) or {}).get("name", "")
         except Exception:
             target = ""
-        status = "needs_approval" if getattr(e, "reason", "") == "approval_required" else "blocked"
+        needs_approval = reason in approval_reasons
+        if needs_approval and session is not None:
+            keep_open = True
+        status = "needs_approval" if needs_approval else "blocked"
         security = None
         if session is not None and getattr(session, "last_url", ""):
             security = await _security_snapshot(session)
-        return {
+        out = {
             "url": getattr(session, "last_url", url) if session is not None else url,
             "status": status,
-            "reason": getattr(e, "reason", "refused"),
+            "reason": reason,
             "detail": getattr(e, "detail", str(e)),
             "target": target,
             "history": history,
             "security": security,
             "usage": dict(usage),
         }
+        if needs_approval and session is not None:
+            out["session_id"] = session.id
+            out["pending_approval"] = pending
+            out["resume"] = {
+                "tool": "browser_task",
+                "session_id": session.id,
+                "url": url,
+                "goal": goal,
+                "how": (
+                    "POST /browser/sessions/{id}/approvals/pending with "
+                    "X-Admin-Api-Key, then call browser_task(resume_session_id="
+                    "session_id, approval_token=<token>, url=..., goal=...)"
+                ),
+            }
+        return out
     except EgressBlocked as e:
         return {
             "url": getattr(session, "last_url", url) if session is not None else url,
@@ -753,7 +831,7 @@ async def browser_task(
             "usage": dict(usage),
         }
     finally:
-        if session is not None:
+        if session is not None and not keep_open:
             try:
                 await service.close(session.id)
             except Exception:

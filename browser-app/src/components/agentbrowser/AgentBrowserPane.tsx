@@ -17,11 +17,14 @@ import {
 import { createWebSocket, localFetch, localFetchStream } from "../../utils/api";
 import {
   type AxNode,
+  type PendingApproval,
   type SessionEvent,
   allowDomainsFor,
+  approvalSummary,
   formatSessionEvent,
   frameToDataUrl,
   normalizeTargetUrl,
+  parseApiError,
   parseAxTree,
   pointerToPageCoords,
 } from "./sessionUtils";
@@ -75,6 +78,12 @@ export function AgentBrowserPane() {
   const [engineUp, setEngineUp] = useState<boolean | null>(null);
   const [selectedRef, setSelectedRef] = useState<number | null>(null);
   const [typeText, setTypeText] = useState("");
+  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [pendingAct, setPendingAct] = useState<
+    { ref: number; text: string; pressEnter: boolean } | null
+  >(null);
+  const [adminKey, setAdminKey] = useState("");
+  const [approvalBusy, setApprovalBusy] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const sseAbortRef = useRef<AbortController | null>(null);
@@ -183,6 +192,9 @@ export function AgentBrowserPane() {
     setEvents([]);
     setPageTitle("");
     setPageUrl("");
+    setPendingApproval(null);
+    setPendingAct(null);
+    setAdminKey("");
     setSelectedRef(null);
     if (id) {
       try {
@@ -347,8 +359,25 @@ export function AgentBrowserPane() {
     [ensureSession, refreshAx, refreshGaps],
   );
 
+  const refreshPendingApproval = useCallback(async (id: string): Promise<void> => {
+    try {
+      const res = await localFetch(
+        `/browser/sessions/${encodeURIComponent(id)}/approvals/pending`,
+      );
+      if (!res.ok) return;
+      const body = (await res.json()) as {
+        pending?: boolean;
+        approval?: PendingApproval | null;
+      };
+      if (body.pending && body.approval) setPendingApproval(body.approval);
+      else setPendingApproval(null);
+    } catch {
+      /* the action error already explains the refusal */
+    }
+  }, []);
+
   const actByRef = useCallback(
-    async (ref: number, text: string, pressEnter: boolean) => {
+    async (ref: number, text: string, pressEnter: boolean, approvalToken = "") => {
       const id = sessionRef.current;
       if (!id) return;
       setBusy("acting");
@@ -363,12 +392,19 @@ export function AgentBrowserPane() {
             text,
             approve: approveActions,
             press_enter: pressEnter,
+            ...(approvalToken ? { approval_token: approvalToken } : {}),
           }),
         });
         if (!res.ok) {
-          const detail = (await res.json().catch(() => ({}))) as { detail?: unknown };
-          throw new Error(typeof detail.detail === "string" ? detail.detail : `HTTP ${res.status}`);
+          const parsed = parseApiError(await res.json().catch(() => null), res.status);
+          if (parsed.reason.startsWith("approval_")) {
+            setPendingAct({ ref, text, pressEnter });
+            await refreshPendingApproval(id);
+          }
+          throw new Error(parsed.message);
         }
+        setPendingApproval(null);
+        setPendingAct(null);
         setTimeout(() => refreshAx(id), 500);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -376,8 +412,39 @@ export function AgentBrowserPane() {
         setBusy("");
       }
     },
-    [refreshAx, approveActions],
+    [refreshAx, refreshPendingApproval, approveActions],
   );
+
+  const approvePendingOnce = useCallback(async () => {
+    const id = sessionRef.current;
+    if (!id || !pendingAct) return;
+    if (!adminKey.trim()) {
+      setError("Enter the operator admin key to approve this action.");
+      return;
+    }
+    setApprovalBusy(true);
+    setError("");
+    try {
+      const res = await localFetch(
+        `/browser/sessions/${encodeURIComponent(id)}/approvals/pending`,
+        { method: "POST", headers: { "X-Admin-Api-Key": adminKey.trim() } },
+      );
+      if (!res.ok) {
+        const parsed = parseApiError(await res.json().catch(() => null), res.status);
+        throw new Error(parsed.message);
+      }
+      const body = (await res.json()) as { token?: string };
+      if (!body.token) throw new Error("approval token missing from engine response");
+      const act = pendingAct;
+      setPendingApproval(null);
+      await actByRef(act.ref, act.text, act.pressEnter, body.token);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      await refreshPendingApproval(id);
+    } finally {
+      setApprovalBusy(false);
+    }
+  }, [adminKey, actByRef, pendingAct, refreshPendingApproval]);
 
   const sendInput = useCallback((payload: Record<string, unknown>) => {
     if (!approveActions) {
@@ -635,6 +702,59 @@ export function AgentBrowserPane() {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {pendingApproval && pendingAct && (
+          <div
+            role="alertdialog"
+            aria-label="Approval required"
+            className="mt-1 flex flex-col gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 p-2 text-[11px]"
+          >
+            <div className="flex items-start gap-1.5">
+              <CircleAlert size={12} className="mt-0.5 shrink-0 text-amber-600" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium text-foreground">
+                  Approval required: {approvalSummary(pendingApproval)}
+                </p>
+                <p className="truncate font-mono text-[10px] text-muted-foreground" title={pendingApproval.page_url || ""}>
+                  {pendingApproval.kind || "action"} · digest {(pendingApproval.digest || "").slice(0, 12)}
+                  {pendingApproval.detail ? ` · ${pendingApproval.detail}` : ""}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="password"
+                value={adminKey}
+                onChange={(e) => setAdminKey(e.target.value)}
+                placeholder="Operator admin key (X-Admin-Api-Key)"
+                aria-label="Operator admin key"
+                autoComplete="off"
+                spellCheck={false}
+                className="min-w-0 flex-1 rounded border border-border bg-background px-1.5 py-1 text-[11px] outline-none"
+              />
+              <Button
+                size="sm"
+                onClick={() => void approvePendingOnce()}
+                disabled={approvalBusy || busy !== "" || !adminKey.trim()}
+                title="Issue one signed token for this exact action and retry it"
+              >
+                {approvalBusy ? <Loader2 size={12} className="animate-spin" /> : null}
+                <span className={approvalBusy ? "ml-1" : ""}>Approve once</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setPendingApproval(null);
+                  setPendingAct(null);
+                }}
+                disabled={approvalBusy}
+              >
+                Dismiss
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* ── body ────────────────────────────────────────────────────── */}

@@ -1,7 +1,7 @@
 # Local AI agents ↔ Jambubrowser (macOS)
 
 Three ways for a local AI tool to drive every Jambubrowser use case.
-Pick one — they all reach the same Python engine and the same 59 tools.
+Pick one — they all reach the same Python engine and the same 60 tools.
 
 | Path | When to use | Needs app window? |
 |---|---|---|
@@ -29,8 +29,9 @@ served live by `agent_bridge_status` (path B) and statically in
 2. If the desktop app (or `bin/jambubrowser-engine`) already runs the
    engine, the launcher reuses it. Otherwise it boots a private engine
    on a free loopback port and tears it down on exit.
-3. Profiles via `JAMBU_MCP_PROFILE`: `full` (59 tools) · `curated`
-   (drops `execute_tool`) · `developer` (8 browser-testing verbs).
+3. Profiles via `JAMBU_MCP_PROFILE`: `full` (60 tools) · `curated`
+   (drops `execute_tool`) · `core` (12 browser/evidence verbs) ·
+   `developer` (8 browser-testing verbs).
 
 For cloud-model web reading without a browser session, the `web_extract_page`
 / `web_extract_batch` tools return deterministic zero-LLM Markdown + AX tree +
@@ -46,7 +47,7 @@ printf '%s\n' \
  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
  | ./bin/jambubrowser-mcp 2>/dev/null | python3 -c \
  "import json,sys; print(len([json.loads(l) for l in sys.stdin][2]['result']['tools']), 'tools')"
-# → 59 tools
+# → 60 tools
 ```
 
 ## B. In-app `invoke` (Tauri commands)

@@ -17,9 +17,12 @@ POST /browser/sessions/{id}/navigate   {url}          # allowlist-checked
 GET  /browser/sessions/{id}/snapshot                  # catalog: @e1… + scrubbed text
 GET  /browser/sessions/{id}/snapshot?compact=true     # token-budgeted projection
 POST /browser/sessions/{id}/act        {action, ref, text?, value?, key?, approve?, approval_token?, timeout?}
-POST /browser/sessions/{id}/approvals  {action, ref, ...}         # admin-key signed one-time token (or {kind:"step", step:{...}})
+POST /browser/sessions/{id}/approvals  {action, ref, ...}         # admin-key signed one-time token (or {kind:"step"|"webmcp", ...})
+GET  /browser/sessions/{id}/approvals/pending      # last blocked action summary (action/target/page/digest)
+POST /browser/sessions/{id}/approvals/pending      # admin-key token for that exact blocked action
 GET  /browser/sessions/{id}/receipts                  # full chain from genesis + chain_valid + Merkle root
-POST /browser/sessions/{id}/evidence                  # signed bundle (chain replayed by verifier)
+POST /browser/sessions/{id}/evidence                  # signed bundle (chain replayed by verifier; MCP browser_session_evidence)
+POST /browser/sessions/{id}/webmcp/call               # optional approval_token (kind=webmcp)
 DELETE /browser/sessions/{id}
 ```
 
@@ -124,6 +127,12 @@ Refusals are explicit HTTP 403s with machine-readable reasons:
 `human_takeover`, `session_limit` (429), `not_found` (404),
 `approval_unavailable` (503).
 
+The Agent Browser pane renders a per-action **Approval required** card for
+these refusals: it shows the raw action/target/page and digest, collects the
+operator admin key (`X-Admin-Api-Key`, kept in memory only), requests a
+one-time token from `POST /approvals/pending`, and retries the exact
+`act-by-ref` action (type+Enter is one action and one token).
+
 ## Live verification (real Playwright, real example.com)
 
 ```
@@ -149,9 +158,14 @@ without a ref), `check`, `uncheck`, `hover`, `dblclick`, `wheel`,
 `set_range`, `navigate`, `upload`, `drag` and `done`; select takes `value`,
 press takes `key` (default Enter), drag takes `to` and always stops at
 `needs_approval` in `browser_task`, and upload also requires operator
-approval. Risky elements stop at `approval_required`; the tool never
-self-approves. The result is quarantined as untrusted data before synthesis,
-using the `browser_task_result` schema (`backend/core/schemas.py`).
+approval. Risky elements stop at `approval_required`; the tool never self-approves. On
+an approval refusal the session is kept open and the result includes
+`session_id`, the operator-readable `pending_approval` descriptor (action,
+target, page, digest) and resumable instructions; issuing a one-time token for
+that pending action and calling `browser_task(..., resume_session_id=...,
+approval_token=...)` replays the approved action and continues the loop. The
+result is quarantined as untrusted data before synthesis, using the
+`browser_task_result` schema (`backend/core/schemas.py`).
 
 ## Security-gap report
 

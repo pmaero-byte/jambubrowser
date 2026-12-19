@@ -1,11 +1,14 @@
 import { describe, it, expect } from "vitest";
 import {
+  approvalSummary,
   parseAxTree,
+  parseApiError,
   hostOfUrl,
   normalizeTargetUrl,
   allowDomainsFor,
   formatSessionEvent,
   frameToDataUrl,
+  type PendingApproval,
   pointerToPageCoords,
 } from "./sessionUtils";
 
@@ -167,5 +170,44 @@ describe("pointerToPageCoords", () => {
       .toEqual({ x: 0, y: 0 });
     expect(pointerToPageCoords({ clientX: 5, clientY: 5 }, el({}), { width: 0, height: 0 }))
       .toEqual({ x: 0, y: 0 });
+  });
+});
+
+
+describe("approval helpers", () => {
+  it("summarises raw action, target and page", () => {
+    const pending: PendingApproval = {
+      action: "click",
+      ref: "@e3",
+      target: "Delete account",
+      page_url: "https://example.com/settings",
+    };
+    expect(approvalSummary(pending)).toBe(
+      "click Delete account on https://example.com/settings",
+    );
+    expect(approvalSummary({ action: "evaluate" })).toBe("evaluate page");
+  });
+
+  it("parses structured and string engine errors", () => {
+    expect(parseApiError({
+      detail: { reason: "approval_required", message: "signed token needed" },
+    }, 403)).toEqual({
+      reason: "approval_required",
+      message: "signed token needed",
+    });
+    expect(parseApiError({ detail: "plain failure" }, 409)).toEqual({
+      reason: "",
+      message: "plain failure",
+    });
+    expect(parseApiError(null, 500)).toEqual({
+      reason: "",
+      message: "HTTP 500",
+    });
+    expect(parseApiError({
+      detail: { reason: "approval_replayed" },
+    }, 403)).toEqual({
+      reason: "approval_replayed",
+      message: "approval_replayed",
+    });
   });
 });

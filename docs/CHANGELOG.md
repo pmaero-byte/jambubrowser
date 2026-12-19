@@ -4,6 +4,62 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Approval pending/UI/resume flow, MCP evidence tool, WebMCP tokens, and 12-tool core profile (19 December 2026)
+
+- **Pending approval API + Agent Browser approval card
+  (`backend/modules/browser_agent.py`, `backend/routes/browser_sessions.py`,
+  `browser-app/src/components/agentbrowser/AgentBrowserPane.tsx`).**
+  Blocked actions now publish a non-secret pending descriptor (`kind`, action,
+  ref/selector, target name, page URL, digest, detail) with the exact
+  operation stored server-side. `GET /browser/sessions/{id}/approvals/pending`
+  returns it; admin-key-protected `POST /browser/sessions/{id}/approvals/pending`
+  issues a one-time token for that exact operation and returns 409 when
+  nothing is pending. The Agent Browser pane shows an **Approval required**
+  card with the raw action/target/page/digest, an in-memory admin-key field
+  and **Approve once** button; it obtains the token and retries the exact
+  `act-by-ref` action. `act-by-ref` now accepts `approval_token` plus
+  `press_enter` inside the same `act`/receipt/token (type+Enter cannot bypass
+  the signed gate).
+- **`browser_task` keeps sessions open and resumes approvals
+  (`backend/agent/builtin_tools.py`).** On `approval_*` refusal the builtin
+  keeps the session alive and returns `session_id`, `pending_approval` and
+  `resume` instructions; `browser_task(resume_session_id=..., approval_token=...)`
+  replays the exact pending act/WebMCP/step action without re-asking the
+  model, then continues the loop. Pending state clears on success; unknown
+  resume ids return an error.
+- **WebMCP signed-mode approvals (`backend/core/approval.py`,
+  `backend/modules/browser_agent.py`, `backend/routes/browser_sessions.py`,
+  `backend/mcp_tools/browser_sessions.py`).** Added `webmcp_operation` binding
+  (page URL + tool name + canonical JSON arguments); `webmcp_call`,
+  `POST /webmcp/call`, MCP `browser_session_webmcp` and the approvals endpoint
+  (`kind="webmcp"`, `name`, `arguments`) accept `approval_token`, with
+  replay/mismatch refusal and pending descriptor updates.
+- **Browser-session evidence over MCP + 12-tool core profile
+  (`backend/mcp_tools/browser_sessions.py`, `backend/mcp_server.py`,
+  `backend/mcp_http.py`).** New `browser_session_evidence(session_id,
+  include_payload=false)` signs the receipt chain and verifies the bundle
+  (full response surfaces 60 tools; curated 59). New
+  `JAMBU_MCP_PROFILE=core` exposes exactly 12 tools (`browser_session_open/
+  snapshot/act/act_batch/navigate/receipts/evidence/close`, `browser_task`,
+  `browser_test_flow`, `browser_test_plan`, `check_engine_health`); server
+  card advertises `full/curated/core/developer`.
+- **Tests + local evidence.** `tests/test_browser_approval_tokens.py` now
+  **15 passed** (adds pending/act-by-ref type+Enter one-token flow, WebMCP
+  tokens, `browser_task` keep-open/resume, endpoint webmcp/pending);
+  `tests/test_receipt_chain.py` **7 passed** (adds MCP evidence bundle
+  verification/rendering); HTTP signed approval tests extended with pending
+  endpoints/replay; MCP profile/count tests updated for 60 tools + core 12.
+  Frontend `sessionUtils` approval helpers + tests: **19 passed** (full suite
+  **512 passed** / 50 files), `tsc --noEmit` clean, ESLint 0 errors, Vite
+  build success. Full backend suite (excl. live e2e/real-LLM/search/socks):
+  **3285 passed, 18 skipped, 0 failed** in 158.27 s. Scripted `browser_task`
+  benchmark (real Chromium): **20/20 core, 3/3 safety, 2/2 probes**, 42,978
+  tokens. Ruff clean on changed files; code-health baseline no regressions.
+  Docs updated in `README.md`, `SECURITY.md`, `docs/BROWSER_SESSIONS.md`,
+  `docs/EVIDENCE.md`, `docs/MCP_REMOTE.md`, `docs/MCP_TOOLS.md` (regenerated),
+  `docs/DEVELOPER_GUIDE.md`, `docs/LOCAL_AGENTS.md`, counts/manifest files and
+  `docs/BENCHMARK_REPORT_2026.md` §42.
+
 ### Added — Append-only verifiable receipts, signed operator approvals and flow-rail parity (19 December 2026)
 
 - **Complete receipt chain + independent verification (`backend/core/receipt_chain.py`, `backend/modules/browser_agent.py`, `backend/decentralized/evidence.py`, `scripts/verify_evidence_bundle.py`).**

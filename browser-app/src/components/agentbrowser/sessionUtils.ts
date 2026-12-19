@@ -142,6 +142,44 @@ export interface PagePoint {
   y: number;
 }
 
+/** Operator-facing summary of a blocked browser action awaiting approval. */
+export interface PendingApproval {
+  kind?: string;
+  action?: string;
+  ref?: string;
+  selector?: string;
+  target?: string;
+  page_url?: string;
+  digest?: string;
+  detail?: string;
+}
+
+/** Normalise the engine's ``{detail: {reason, message} | string}`` error. */
+export function parseApiError(
+  payload: unknown, status: number,
+): { reason: string; message: string } {
+  const detail = (payload as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string") return { reason: "", message: detail };
+  if (detail && typeof detail === "object") {
+    const obj = detail as { reason?: unknown; message?: unknown };
+    return {
+      reason: typeof obj.reason === "string" ? obj.reason : "",
+      message: typeof obj.message === "string"
+        ? obj.message
+        : typeof obj.reason === "string" ? obj.reason : `HTTP ${status}`,
+    };
+  }
+  return { reason: "", message: `HTTP ${status}` };
+}
+
+/** Human line for an approval card: action + target + page (raw, no model prose). */
+export function approvalSummary(p: PendingApproval): string {
+  const action = String(p.action || "action");
+  const target = String(p.target || p.ref || p.selector || "page");
+  const page = String(p.page_url || "");
+  return `${action} ${target}${page ? ` on ${page}` : ""}`;
+}
+
 /**
  * Map a click on the rendered <img> onto page coordinates.
  *

@@ -1,14 +1,17 @@
-"""MCP server for Jambubrowser — 59 tools over the engine API.
+"""MCP server for Jambubrowser — 60 tools over the engine API.
 
 This module is the *registry*: it builds the FastMCP server, hands it to every
 tool family in `backend/mcp_tools/`, applies the configured tool profile, and
 runs. The tools themselves live in the family modules, one per domain, because
-59 tools plus their renderers did not fit in a file anyone could read.
+60 tools plus their renderers did not fit in a file anyone could read.
 
 Tool profiles (``JAMBU_MCP_PROFILE``):
 - ``full`` (default for stdio installs) — every tool.
 - ``curated`` — drops arbitrary-execution tools. Remote deployments
   (`backend/mcp_http.py`) should use this.
+- ``core`` — the 12-tool minimum surface for external agents: open/snapshot/
+  act/act_batch/navigate/receipts/evidence/close + browser_task, test_flow/
+  test_plan and health.
 - ``developer`` — only the high-level browser-testing verbs, so an agent
   choosing among tools pays the smallest possible selection cost.
 """
@@ -45,6 +48,40 @@ DEVELOPER_TOOLS = {
     "check_engine_health",
 }
 
+CORE_TOOLS = {
+    "browser_session_open",
+    "browser_session_snapshot",
+    "browser_session_act",
+    "browser_session_act_batch",
+    "browser_session_navigate",
+    "browser_session_receipts",
+    "browser_session_evidence",
+    "browser_session_close",
+    "browser_task",
+    "browser_test_flow",
+    "browser_test_plan",
+    "check_engine_health",
+}
+
+
+def _remove_non_profile(keep: set[str]) -> list[str]:
+    """Remove every registered tool whose name is not in *keep*."""
+    try:
+        names = [t.name for t in mcp._tool_manager.list_tools()]
+    except Exception:
+        names = list(keep)
+    removed = []
+    for name in names:
+        if name in keep:
+            continue
+        try:
+            mcp.remove_tool(name)
+            removed.append(name)
+        except Exception:
+            log.debug(f"mcp tool {name} already absent from the registry",
+                      exc_info=True)
+    return removed
+
 
 def apply_tool_profile(profile: str) -> list[str]:
     """Remove non-profile tools from the live registry. Returns removals."""
@@ -59,25 +96,9 @@ def apply_tool_profile(profile: str) -> list[str]:
                                       exc_info=True)
         return removed
     if profile == "developer":
-        try:
-            names = [t.name for t in mcp._tool_manager.list_tools()]
-        except Exception:
-            # No tool manager to enumerate: fall back to keeping the developer
-            # verbs by removing everything we know is not one of them.
-            log.debug("tool manager unavailable; using static developer list",
-                      exc_info=True)
-            names = list(DEVELOPER_TOOLS)
-        removed = []
-        for name in names:
-            if name in DEVELOPER_TOOLS:
-                continue
-            try:
-                mcp.remove_tool(name)
-                removed.append(name)
-            except Exception:
-                log.debug(f"mcp tool {name} already absent from the registry",
-                                      exc_info=True)
-        return removed
+        return _remove_non_profile(DEVELOPER_TOOLS)
+    if profile == "core":
+        return _remove_non_profile(CORE_TOOLS)
     return []
 
 

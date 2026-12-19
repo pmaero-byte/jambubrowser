@@ -57,7 +57,7 @@ class TestServerCard:
         assert "streamable-http" in transports
         assert "stdio" in transports
         assert card["authentication"]["type"] == "bearer"
-        assert card["tools"]["count"] == 59
+        assert card["tools"]["count"] == 60
         assert card["transports"][0]["url"] == "https://mcp.example.com/mcp/"
         # The card is public: no token material may leak.
         assert "super-secret-token" not in str(card)
@@ -94,6 +94,7 @@ class TestAuthBoundary:
     def _client(self, monkeypatch, token: str = "tok"):
         monkeypatch.setenv("JAMBU_MCP_TOKEN", token)
         from starlette.testclient import TestClient
+
         from backend.mcp_http import build_app
 
         return TestClient(build_app())
@@ -148,7 +149,7 @@ class TestAuthBoundary:
             card = client.get("/.well-known/mcp-server-card.json")
         assert health.status_code == 200
         assert card.status_code == 200
-        assert card.json()["tools"]["count"] == 59
+        assert card.json()["tools"]["count"] == 60
 
 
 class TestToolProfile:
@@ -165,12 +166,12 @@ class TestToolProfile:
             assert "execute_tool" not in names
             assert "meshpay_audit" in names  # everything else stays
             assert "browser_session_open" in names
-            assert len(names) == 58
+            assert len(names) == 59
         finally:
             full = self._reload("full")
             names = {t.name for t in full.mcp._tool_manager.list_tools()}
             assert "execute_tool" in names
-            assert len(names) == 59
+            assert len(names) == 60
             os.environ.pop("JAMBU_MCP_PROFILE", None)
 
     def test_developer_profile_keeps_only_high_level_tools(self):
@@ -184,6 +185,21 @@ class TestToolProfile:
             assert len(names) == 8
         finally:
             self._reload("full")
+            os.environ.pop("JAMBU_MCP_PROFILE", None)
+
+    def test_core_profile_is_twelve_tools_and_restores(self):
+        try:
+            core = self._reload("core")
+            names = {t.name for t in core.mcp._tool_manager.list_tools()}
+            assert names == core.CORE_TOOLS
+            assert len(names) == 12
+            assert "browser_session_evidence" in names
+            assert "browser_session_act" in names
+            assert "execute_tool" not in names
+            assert "research_web" not in names
+        finally:
+            full = self._reload("full")
+            assert len(full.mcp._tool_manager.list_tools()) == 60
             os.environ.pop("JAMBU_MCP_PROFILE", None)
 
 
@@ -201,7 +217,7 @@ class TestRegistryManifest:
         import re
         assert re.match(r"^[a-zA-Z0-9.-]+/[a-zA-Z0-9._-]+$", m["name"])
         assert 1 <= len(m["description"]) <= 100
-        assert m["version"] not in ("latest",) and not m["version"][0] in "^~"
+        assert m["version"] not in ("latest",) and m["version"][0] not in "^~"
         assert m["repository"]["source"] == "github"
 
     def test_remote_transport_shape(self):
@@ -223,6 +239,7 @@ class TestEngineMount:
     @pytest.fixture
     def client(self):
         from fastapi.testclient import TestClient
+
         from backend.engine import app
         with TestClient(app) as c:
             yield c
@@ -230,7 +247,7 @@ class TestEngineMount:
     def test_card_served_by_engine(self, client):
         resp = client.get("/.well-known/mcp-server-card.json")
         assert resp.status_code == 200
-        assert resp.json()["tools"]["count"] == 59
+        assert resp.json()["tools"]["count"] == 60
 
     def test_mcp_mount_requires_auth(self, client, monkeypatch):
         monkeypatch.setenv("JAMBU_MCP_TOKEN", "engine-tok")
@@ -303,7 +320,7 @@ class TestProtocolE2E:
         init, tools = asyncio.run(go())
         assert init.serverInfo.name.startswith("Jambubrowser")
         names = {t.name for t in tools.tools}
-        assert len(names) == 59
+        assert len(names) == 60
         assert {"research_web", "dcm_infer", "meshpay_audit", "browser_session_act",
                 "browser_test_flow"} <= names
 
