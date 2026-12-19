@@ -2851,6 +2851,19 @@ insufficient balance.
   - `Live service integrations` run
     [50508343073](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343073)
     — **success with 3 skipped** (Redis/AWS KMS/CAPTCHA secrets unset; expected).
+  - Final commit `5fcd6ca` (contextvar-scoped flow-step preapproval isolation)
+    re-ran the full matrix green:
+    - `test` run
+      [50509040265](https://github.com/pmaero-byte/jambubrowser/actions/runs/50509040265)
+      — **all 8 jobs success** (Browser agent + live Chromium **578 passed** in
+      28.03 s; kernel egress **9 passed, 1 skipped** in 1.41 s + OAuth **79
+      passed** in 39.15 s; backend integration **27 passed** in 2.32 s).
+    - `Jambubrowser Audit` run
+      [50509040329](https://github.com/pmaero-byte/jambubrowser/actions/runs/50509040329)
+      — **success**.
+    - `Live service integrations` run
+      [50509040264](https://github.com/pmaero-byte/jambubrowser/actions/runs/50509040264)
+      — **success with 3 skipped** (secrets unset).
 
 **Remaining limits.** Receipts are in-memory per session until exported as a
 signed evidence bundle; there is no external timestamp/blockchain anchor or

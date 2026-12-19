@@ -75,6 +75,14 @@ All notable changes to Jambubrowser.
   run [50508343041](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343041)
   success; `Live service integrations` run
   [50508343073](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343073)
+  success with 3 env-gated skips. Final commit `5fcd6ca` (contextvar-scoped
+  flow-step preapproval isolation) re-ran all green: `test` run
+  [50509040265](https://github.com/pmaero-byte/jambubrowser/actions/runs/50509040265)
+  all 8 jobs (browser 578 passed in 28.03 s; kernel egress 9 passed/1 skipped
+  in 1.41 s + OAuth 79 passed in 39.15 s; integration 27 passed in 2.32 s),
+  Audit run [50509040329](https://github.com/pmaero-byte/jambubrowser/actions/runs/50509040329)
+  success, Live service integrations run
+  [50509040264](https://github.com/pmaero-byte/jambubrowser/actions/runs/50509040264)
   success with 3 env-gated skips. Docs updated in `README.md`,
   `SECURITY.md`, `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`,
   `docs/RESEARCH.md`, `docs/DEVELOPER_GUIDE.md`, `docs/MCP_REMOTE.md`,
