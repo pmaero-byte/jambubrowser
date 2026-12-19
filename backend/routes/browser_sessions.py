@@ -361,22 +361,20 @@ async def open_session(req: OpenRequest, request: Request):
     a known size instead of whatever the fingerprint picked.
     """
     actor = None
+    actor_exp = None
     if req.mandate_id is not None:
-        from backend.core.mandate_actor_auth import ActorAuthError, resolve_actor
+        from backend.core.mandate_actor_auth import ActorAuthError, resolve_actor_claims
 
         try:
-            actor = resolve_actor(
+            claims = resolve_actor_claims(
                 actor=req.actor or request.headers.get("x-jambu-actor") or "",
-                actor_token=(
-                    req.actor_token
-                    or request.headers.get("x-jambu-actor-token")
-                    or ""
-                ),
+                actor_token=(req.actor_token
+                             or request.headers.get("x-jambu-actor-token") or ""),
             )
+            actor, actor_exp = claims["actor"], claims.get("exp")
         except ActorAuthError as exc:
             raise HTTPException(
-                status_code=401,
-                detail={"reason": exc.reason, "message": exc.message},
+                status_code=401, detail={"reason": exc.reason, "message": exc.message},
             )
     try:
         context_options = req.resolved_context_options(req.context_options)
@@ -393,6 +391,7 @@ async def open_session(req: OpenRequest, request: Request):
             sync_to_greenwich_memory=req.sync_to_greenwich_memory,
             mandate_id=req.mandate_id,
             mandate_actor=actor,
+            mandate_actor_exp=actor_exp,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"reason": "invalid_viewport",

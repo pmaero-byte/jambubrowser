@@ -144,13 +144,19 @@ curl -s -X POST localhost:8001/evidence/anchor \
    `browser_receipt_webhook_attempts` and exposed via
    `GET /browser/receipts/webhook/attempts`, and the Agent Browser pane's
    Archive tab shows archives, queue stats, leases, jobs and attempts. With
-   `JAMBU_RECEIPTS_WORM_DIR` set, archive snapshots and attempts are also
-   sealed as write-once 0444 JSON records (`archives/archive-<id>.json`,
-   `attempts/attempt-<id>.json`) with payload SHA-256 verification and
-   `JAMBU_RECEIPTS_WORM_REQUIRED=1` fail-closed rollback; SQLite retention
-   deletion does not remove WORM copies. The configured WORM directory can
-   live on a mounted object-lock/WORM filesystem, but there is no cloud SDK
-   driver or external replicated queue/attempt database built in.
+   `JAMBU_RECEIPTS_WORM_BACKEND=dir` (`JAMBU_RECEIPTS_WORM_DIR`) archive
+   snapshots and attempts are sealed as write-once 0444 JSON files
+   (`archives/archive-<id>.json`, `attempts/attempt-<id>.json`); with
+   `JAMBU_RECEIPTS_WORM_BACKEND=s3` (`JAMBU_RECEIPTS_WORM_S3_BUCKET` and
+   Object Lock mode/retention/KMS SSE settings) the same records are written
+   to an S3-compatible bucket with `ObjectLockMode`,
+   `ObjectLockRetainUntilDate` and `ChecksumSHA256`, refusing conflicting
+   overwrites. Both backends carry payload SHA-256 verification,
+   `JAMBU_RECEIPTS_WORM_REQUIRED=1` fail-closed rollback, and SQLite
+   retention deletion never removes WORM copies. There is no automatic cloud
+   lifecycle configuration or external replicated queue/attempt database
+   built in; the S3 path requires `boto3` and credentials (live S3 not
+   exercised without them).
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

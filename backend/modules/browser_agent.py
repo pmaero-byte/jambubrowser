@@ -121,6 +121,7 @@ _FLOW_BLOCKED_REASONS = frozenset({
     "mandate_not_found", "mandate_revoked", "mandate_expired",
     "mandate_capability", "mandate_origin", "mandate_limit",
     "mandate_rbac_required", "mandate_rbac_forbidden",
+    "mandate_actor_token_expired",
 })
 
 
@@ -490,6 +491,7 @@ class BrowserAgentSession:
         artifacts_dir: Optional[str] = None,
         mandate: Optional[dict] = None,
         mandate_actor: Optional[str] = None,
+        mandate_actor_exp: Optional[float] = None,
     ):
         if not allow_domains:
             raise ValueError("allow_domains must be non-empty (fail closed)")
@@ -508,6 +510,9 @@ class BrowserAgentSession:
         )
         self.mandate_actor: Optional[str] = (
             str(mandate_actor or "").strip().lower() or None
+        )
+        self.mandate_actor_exp: Optional[float] = (
+            float(mandate_actor_exp) if mandate_actor_exp is not None else None
         )
         self.scrub_pii = scrub_pii
         # Local dev testing: permit loopback/private hosts, but only for hosts
@@ -738,6 +743,14 @@ class BrowserAgentSession:
         cap = capability if capability is not None else capability_for_action(action)
         if not cap:
             return
+        if (
+            self.mandate_actor_exp is not None
+            and time.time() >= self.mandate_actor_exp
+        ):
+            raise SessionRefused(
+                "mandate_actor_token_expired",
+                "mandate actor token has expired; reopen the session with a fresh token",
+            )
         target_url = (url or "").strip()
         if not target_url and ref:
             element = self.catalog.get(ref)
@@ -936,6 +949,7 @@ class BrowserAgentSession:
             "closed": self.closed,
             "mandate": self.mandate_info(),
             "mandate_actor": self.mandate_actor,
+            "mandate_actor_expires_at": self.mandate_actor_exp,
         }
 
     async def navigate(self, url: str) -> dict:

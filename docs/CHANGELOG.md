@@ -4,6 +4,61 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Per-user Ed25519/JWKS actor auth, expiry revalidation and S3 Object-Lock WORM adapter (19 December 2026)
+
+- **Per-user Ed25519 and IdP JWKS actor authentication
+  (`backend/core/mandate_actor_auth.py`, `backend/routes/browser_control.py`).**
+  `JAMBU_MANDATE_ACTOR_AUTH` now supports `signed` (default HMAC shared
+  secret), `ed25519` (per-user EdDSA JWT tokens verified against registered
+  public keys in `JAMBU_MANDATE_ACTOR_KEYS_FILE`/`_JSON`, with optional
+  per-user private keys for local minting and issuer
+  `JAMBU_MANDATE_ACTOR_ISSUER`), `jwks` (IdP-issued JWT tokens verified against
+  `JAMBU_MANDATE_ACTOR_JWKS_FILE`/`_JSON`/`_URL` with issuer/audience/algorithm
+  allowlist `RS256,ES256,EdDSA` and URL cache), and `asserted` opt-out.
+  Unknown values fail closed to `signed`. `POST /browser/mandates/actor-tokens`
+  dispatches by mode (HMAC or per-user Ed25519; 503 in jwks mode since the IdP
+  issues tokens). `GET /browser/mandates/actor-auth/status` reports mode,
+  configured state, key/JWKS counts, issuer and allowed algorithms without
+  secrets.
+- **Token expiry revalidation on every session action
+  (`backend/routes/browser_sessions.py`, `browser_agent_service.py`,
+  `browser_agent.py`, `browser_flow.py`).** Resolved actor identity now
+  includes `exp`; sessions store `mandate_actor_expires_at`, expose it in
+  `info()`, and refuse mutating actions with `mandate_actor_token_expired`
+  (blocked receipt) once the token expires, in addition to per-action member
+  role re-checks.
+- **S3/Object-Lock WORM adapter (`backend/core/receipts_worm.py`,
+  `backend/routes/browser_control.py`).** `JAMBU_RECEIPTS_WORM_BACKEND=dir|s3`
+  (auto-detected from env when unset). `s3` config:
+  `JAMBU_RECEIPTS_WORM_S3_BUCKET`, `_PREFIX`, `_REGION`, `_ENDPOINT_URL`,
+  `_ACCESS_KEY_ID` + `_SECRET_ACCESS_KEY` (or default chain), `_USE_SSL`,
+  `_OBJECT_LOCK_MODE` default `GOVERNANCE`/`COMPLIANCE`, `_RETENTION_DAYS`
+  default 365, optional `_KMS_KEY_ID`/`_SSE`. Writes use `ObjectLockMode`,
+  `ObjectLockRetainUntilDate`, `ChecksumSHA256`, metadata and optional KMS SSE;
+  existing objects are compared byte-for-byte (identical idempotent, conflict
+  raises `WormError`). Verification/list/status routes and fail-closed
+  `JAMBU_RECEIPTS_WORM_REQUIRED=1` rollback work across both backends.
+  `boto3` is imported lazily and fails clearly when missing.
+- **UI.** Mandates tab displays active actor-auth mode/configured/key/issuer
+  status; Archive tab displays WORM backend (dir/s3) and S3 bucket/mode/
+  retention when configured.
+- **Tests.** New `tests/test_receipts_worm_s3.py` (fake S3 client: Object Lock
+  headers/retention/checksum/KMS, idempotent/conflict writes, verification/list
+  /HTTP routes, retention survival, tamper detection, required rollback,
+  config validation, missing boto3). Expanded `tests/test_mandate_actor_auth.py`
+  with per-user Ed25519 (mint/verify/expiry/tamper/wrong-key/route mint+revoke),
+  JWKS file/URL cache (verify/issuer/audience/kid/algorithm/expiry/IdP-only
+  mint status) and `tests/test_browser_mandates.py` with session-level token
+  expiry revalidation. Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3320 passed, 18 skipped, 0 failed** in 119.60 s. Frontend
+  **522 passed** / 53 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build
+  success. Docs generator wrote `docs/MCP_TOOLS.md` (60 tools full);
+  code-health baseline no regressions; Ruff clean on new/changed logic files.
+  Docs updated README, SECURITY, BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE,
+  DEVELOPER_GUIDE and `docs/BENCHMARK_REPORT_2026.md` §49.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — WORM-compatible immutable ledger and signed actor authentication for mandates (19 December 2026)
 
 - **WORM-compatible immutable retention/export (`backend/core/receipts_worm.py`,

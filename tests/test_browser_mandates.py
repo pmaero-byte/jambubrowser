@@ -575,3 +575,20 @@ def test_mandate_member_rbac_routes(isolated_db, monkeypatch):
         )
         assert owner_revoke.status_code == 200
         assert owner_revoke.json()["status"] == "revoked"
+
+
+def test_session_revalidates_mandate_actor_token_expiry(isolated_db):
+    mandate = _mandate(
+        origins=["example.com"], capabilities=["navigate"], max_actions=2,
+    )
+    expired = _session(mandate, mandate_actor_exp=time.time() - 5)
+    assert expired.info()["mandate_actor_expires_at"] is not None
+    with pytest.raises(SessionRefused) as exc:
+        run(expired.navigate("https://example.com/expired-token"))
+    assert exc.value.reason == "mandate_actor_token_expired"
+    assert expired.receipts()["steps"][-1]["outcome"] == "blocked"
+    assert bm.get_mandate(mandate["id"])["used_actions"] == 0
+
+    fresh = _session(mandate, mandate_actor_exp=time.time() + 60)
+    run(fresh.navigate("https://example.com/fresh-token"))
+    assert bm.get_mandate(mandate["id"])["used_actions"] == 1

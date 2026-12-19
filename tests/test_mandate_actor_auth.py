@@ -275,3 +275,245 @@ def test_signed_actor_routes_member_management_and_session_open(
         )
         assert unavailable.status_code == 503
         assert unavailable.json()["detail"]["reason"] == "mandate_actor_unavailable"
+
+
+def _ed25519_pair():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    private = Ed25519PrivateKey.generate()
+    public = private.public_key()
+    priv_hex = private.private_bytes(
+        serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+        serialization.NoEncryption(),
+    ).hex()
+    pub_hex = public.public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+    ).hex()
+    return private, public, priv_hex, pub_hex
+
+
+def test_ed25519_per_user_actor_tokens_and_route_mint(tmp_path, monkeypatch):
+    import json
+
+    import jwt
+
+    _, _, alice_priv, alice_pub = _ed25519_pair()
+    _, _, bob_priv, bob_pub = _ed25519_pair()
+    attacker_private, _, _, _ = _ed25519_pair()
+    registry = {"keys": [
+        {"email": "alice@example.com", "kid": "alice-1",
+         "public_key": alice_pub, "private_key": alice_priv},
+        {"email": "bob@example.com", "kid": "bob-1",
+         "public_key": bob_pub, "private_key": bob_priv},
+        {"email": "carol@example.com", "kid": "carol-1",
+         "public_key": bob_pub},
+    ]}
+    keys_file = tmp_path / "actor-keys.json"
+    keys_file.write_text(json.dumps(registry), encoding="utf-8")
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_AUTH", "ed25519")
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_KEYS_JSON", raising=False)
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_KEYS_FILE", str(keys_file))
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_ISSUER", "https://local.test")
+
+    assert auth.actor_auth_mode() == "ed25519"
+    status = auth.actor_auth_status()
+    assert status["mode"] == "ed25519" and status["configured"] is True
+    assert status["key_count"] == 3 and status["mintable_count"] == 2
+    assert status["algorithms"] == ["EdDSA"]
+
+    issued = auth.issue_actor_token_for_mode(
+        "Alice@Example.com", ttl_seconds=60, now=1000.0,
+    )
+    assert issued["mode"] == "ed25519"
+    assert issued["algorithm"] == "EdDSA" and issued["kid"] == "alice-1"
+    assert issued["issuer"] == "https://local.test"
+    assert issued["email"] == "alice@example.com"
+    assert issued["expires_at"] == 1060
+    assert len(issued["token"].split(".")) == 3
+
+    claims = auth.resolve_actor_claims(
+        actor_token=issued["token"], now=1059.0,
+    )
+    assert claims["actor"] == "alice@example.com"
+    assert claims["exp"] == 1060 and claims["mode"] == "ed25519"
+    assert claims["algorithm"] == "EdDSA" and claims["kid"] == "alice-1"
+    assert claims["issuer"] == "https://local.test"
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.resolve_actor_claims(actor_token=issued["token"], now=1060.0)
+    assert exc.value.reason == "mandate_actor_token_expired"
+
+    # Tampered signature and wrong-user key are rejected.
+    tampered = issued["token"][:-1] + (
+        "A" if issued["token"][-1] != "A" else "B"
+    )
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.resolve_actor_claims(actor_token=tampered, now=1001.0)
+    assert exc.value.reason == "mandate_actor_token_invalid"
+    forged = jwt.encode(
+        {"aud": auth.AUDIENCE, "sub": "alice@example.com",
+         "iat": 1000, "exp": 1060},
+        attacker_private, algorithm="EdDSA", headers={"kid": "alice-1"},
+    )
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.resolve_actor_claims(actor_token=forged, now=1001.0)
+    assert exc.value.reason == "mandate_actor_token_invalid"
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.issue_actor_token_for_mode("carol@example.com")
+    assert exc.value.reason == "mandate_actor_unavailable"
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.issue_actor_token_for_mode("nobody@example.com")
+    assert exc.value.reason == "mandate_actor_key_not_found"
+
+    # Route mint + per-member use with the Ed25519 token (no admin key).
+    from fastapi.testclient import TestClient
+
+    from backend.core import database
+    from backend.engine import app
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "ed25519-routes.db"))
+    monkeypatch.setenv("JAMBU_ADMIN_API_KEY", "ed-admin")
+    admin = {"X-Admin-Api-Key": "ed-admin"}
+    with TestClient(app) as client:
+        api_status = client.get("/browser/mandates/actor-auth/status")
+        assert api_status.status_code == 200
+        assert api_status.json()["mode"] == "ed25519"
+        assert api_status.json()["configured"] is True
+        minted = client.post(
+            "/browser/mandates/actor-tokens", headers=admin,
+            json={"email": "alice@example.com", "ttl_seconds": 60},
+        )
+        assert minted.status_code == 200, minted.text
+        assert minted.json()["mode"] == "ed25519"
+        token = minted.json()["token"]
+        missing = client.post(
+            "/browser/mandates/actor-tokens", headers=admin,
+            json={"email": "nobody@example.com"},
+        )
+        assert missing.status_code == 422
+        assert missing.json()["detail"]["reason"] == "mandate_actor_key_not_found"
+        created = client.post(
+            "/browser/mandates", headers=admin,
+            json={
+                "name": "Ed25519 RBAC", "origins": ["example.com"],
+                "capabilities": ["navigate"], "created_by": "alice@example.com",
+            },
+        )
+        assert created.status_code == 200
+        mid = created.json()["id"]
+        revoked = client.post(
+            f"/browser/mandates/{mid}/revoke",
+            headers={"X-Jambu-Actor-Token": token},
+        )
+        assert revoked.status_code == 200, revoked.text
+        assert revoked.json()["status"] == "revoked"
+
+
+def test_jwks_idp_actor_tokens_file_url_cache_and_route_status(
+    tmp_path, monkeypatch,
+):
+    import json
+    import time
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
+    jwk.update({"kid": "idp-1", "use": "sig", "alg": "RS256"})
+    jwks_doc = {"keys": [jwk]}
+    jwks_file = tmp_path / "jwks.json"
+    jwks_file.write_text(json.dumps(jwks_doc), encoding="utf-8")
+
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_AUTH", "jwks")
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_FILE", str(jwks_file))
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_JWKS_JSON", raising=False)
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_JWKS_URL", raising=False)
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_ISSUER", "https://idp.example.test")
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_AUDIENCE", auth.AUDIENCE)
+
+    status = auth.actor_auth_status()
+    assert status["mode"] == "jwks" and status["configured"] is True
+    assert status["jwks_key_count"] == 1
+    assert status["algorithms"] == ["RS256", "ES256", "EdDSA"]
+    assert status["issuer"] == "https://idp.example.test"
+    assert status["audience"] == auth.AUDIENCE
+
+    def idp_token(*, sub="alice@example.com", iss="https://idp.example.test",
+                  aud=auth.AUDIENCE, exp=1060, kid="idp-1"):
+        return jwt.encode(
+            {"sub": sub, "aud": aud, "iss": iss, "iat": 1000, "exp": exp,
+             "jti": "idp-token-1"},
+            private_key, algorithm="RS256", headers={"kid": kid},
+        )
+
+    token = idp_token()
+    claims = auth.resolve_actor_claims(actor_token=token, now=1059.0)
+    assert claims["actor"] == "alice@example.com"
+    assert claims["exp"] == 1060 and claims["mode"] == "jwks"
+    assert claims["algorithm"] == "RS256" and claims["kid"] == "idp-1"
+    assert claims["issuer"] == "https://idp.example.test"
+    assert claims["jti"] == "idp-token-1"
+
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.resolve_actor_claims(actor_token=token, now=1060.0)
+    assert exc.value.reason == "mandate_actor_token_expired"
+    for bad in (
+        idp_token(iss="https://evil-idp.example"),
+        idp_token(aud="some-other-audience"),
+        idp_token(kid="unknown-kid"),
+        idp_token(sub="bad email"),
+    ):
+        with pytest.raises(auth.ActorAuthError) as exc:
+            auth.resolve_actor_claims(actor_token=bad, now=1001.0)
+        assert exc.value.reason == "mandate_actor_token_invalid"
+
+    # Tokens are IdP-issued in jwks mode; local mint fails closed.
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.issue_actor_token_for_mode("alice@example.com")
+    assert exc.value.reason == "mandate_actor_unavailable"
+    assert "IdP/JWKS" in exc.value.message
+
+    # URL JWKS source uses cache and refreshes after expiry.
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_FILE", "")
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_JSON", "")
+    url = "https://idp.example.test/.well-known/jwks.json"
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_URL", url)
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_CACHE_SECONDS", "60")
+    auth._JWKS_CACHE.clear()
+    calls: list[str] = []
+
+    def fake_fetch(target):
+        calls.append(target)
+        return jwks_doc
+
+    monkeypatch.setattr(auth, "_fetch_jwks_url", fake_fetch)
+    resolved = auth.resolve_actor_claims(actor_token=token, now=1001.0)
+    assert resolved["actor"] == "alice@example.com"
+    auth.resolve_actor_claims(actor_token=token, now=1002.0)
+    assert calls == [url]
+    auth._JWKS_CACHE[url] = (time.time() - 1, jwks_doc)
+    auth.resolve_actor_claims(actor_token=token, now=1003.0)
+    assert len(calls) == 2
+
+    # Route status in jwks mode; mint endpoint refuses (IdP-issued).
+    from fastapi.testclient import TestClient
+
+    from backend.core import database
+    from backend.engine import app
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "jwks-routes.db"))
+    monkeypatch.setenv("JAMBU_ADMIN_API_KEY", "jwks-admin")
+    with TestClient(app) as client:
+        api_status = client.get("/browser/mandates/actor-auth/status")
+        assert api_status.status_code == 200
+        body = api_status.json()
+        assert body["mode"] == "jwks" and body["configured"] is True
+        assert body["jwks_key_count"] == 1
+        refused = client.post(
+            "/browser/mandates/actor-tokens",
+            headers={"X-Admin-Api-Key": "jwks-admin"},
+            json={"email": "alice@example.com"},
+        )
+        assert refused.status_code == 503
+        assert refused.json()["detail"]["reason"] == "mandate_actor_unavailable"

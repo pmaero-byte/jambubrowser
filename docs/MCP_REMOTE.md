@@ -163,12 +163,16 @@ through the existing session rails:
   `browser_task` keeps the session open on approval refusal and can resume with
   `resume_session_id` + `approval_token`, and `browser_session_webmcp` accepts
   `approval_token` (kind=`webmcp`). `browser_session_open` accepts optional
-  `mandate_id` + `actor_token` (signed `X-Jambu-Actor-Token`; `actor` only in
-  asserted local mode) to bind the session to a capability-scoped team
-  mandate and satisfy its per-member RBAC (`owner`/`manager`/`operator`/`viewer`);
-  token minting is `POST /browser/mandates/actor-tokens`, member management
-  routes live under `/browser/mandates/{id}/members`, and archive/attempt
-  records also seal to WORM files when `JAMBU_RECEIPTS_WORM_DIR` is set.
+  `mandate_id` + `actor_token` (`X-Jambu-Actor-Token`; HMAC, per-user Ed25519
+  or IdP-JWKS per `JAMBU_MANDATE_ACTOR_AUTH`; `actor` only in asserted local
+  mode) to bind the session to a capability-scoped team mandate and satisfy
+  its per-member RBAC (`owner`/`manager`/`operator`/`viewer`); token expiry is
+  revalidated on session actions. Token minting is
+  `POST /browser/mandates/actor-tokens` (HMAC/Ed25519; IdP issues in jwks
+  mode), member management routes live under
+  `/browser/mandates/{id}/members`, and archive/attempt records also seal to
+  WORM files (`JAMBU_RECEIPTS_WORM_DIR`) or S3 Object-Lock objects
+  (`JAMBU_RECEIPTS_WORM_S3_BUCKET`) when configured.
   `JAMBU_MCP_PROFILE=core` exposes the 12-tool external-agent contract.
   Receipts archive pushes use a durable retry/dead-letter queue swept by the
   engine worker; webhook/retry/archive/mandate management routes are

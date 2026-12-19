@@ -3386,3 +3386,66 @@ defaults to the mock transport; live Solana needs `JAMBU_MESHPAY_CLUSTER` +
 funded keypair + `solders`. Real-model `browser_task` pass@1 remains blocked
 by provider HTTP 402 insufficient balance; live-service tests skip without
 repository secrets.
+
+## 49. Per-user Ed25519/JWKS actor auth, expiry revalidation and S3 Object-Lock WORM adapter (19 December 2026)
+
+**What was added.**
+
+- **Per-user Ed25519 and IdP JWKS actor authentication.** `actor_auth_mode()`
+  now supports `signed` (default HMAC shared secret), `ed25519` (per-user
+  EdDSA JWT tokens verified against registered public keys in
+  `JAMBU_MANDATE_ACTOR_KEYS_FILE`/`_JSON`; optional per-user private keys for
+  local minting; issuer `JAMBU_MANDATE_ACTOR_ISSUER`), `jwks` (IdP-issued JWT
+  verification against `JAMBU_MANDATE_ACTOR_JWKS_FILE`/`_JSON`/`_URL`, issuer/
+  audience/algorithm allowlist `RS256,ES256,EdDSA`, URL cache) and explicit
+  local `asserted`; unknown values fail closed to `signed`. Actor tokens are
+  verified for signature, audience/issuer, subject, issued-at and expiry.
+  `POST /browser/mandates/actor-tokens` mints per mode (HMAC, per-user
+  Ed25519; 503 in jwks mode since the IdP issues tokens; 422 unknown key);
+  `GET /browser/mandates/actor-auth/status` reports mode/configured/key counts/
+  issuer/algorithms without secrets.
+- **Session token expiry revalidation.** Resolved actor claims include `exp`;
+  session open stores `mandate_actor_expires_at`, exposes it in `info()`, and
+  `_enforce_mandate` checks `time.time() >= exp` before every mutating action,
+  refusing with `mandate_actor_token_expired` and a blocked receipt (on top of
+  per-action member role re-checks).
+- **S3/Object-Lock WORM adapter.** `JAMBU_RECEIPTS_WORM_BACKEND=dir|s3`
+  (auto-detected when unset). Directory backend unchanged (write-once 0444,
+  `O_CREAT|O_EXCL`). S3 backend uses `JAMBU_RECEIPTS_WORM_S3_BUCKET`,
+  `_PREFIX`, `_REGION`, `_ENDPOINT_URL`, `_ACCESS_KEY_ID`/`_SECRET_ACCESS_KEY`
+  (or default AWS chain), `_USE_SSL`, `_KMS_KEY_ID`/`_SSE`,
+  `_OBJECT_LOCK_MODE` (`GOVERNANCE` default or `COMPLIANCE`) and
+  `_RETENTION_DAYS` (default 365). Objects are written with `ObjectLockMode`,
+  `ObjectLockRetainUntilDate`, `ChecksumSHA256`, metadata and optional KMS SSE;
+  existing objects are compared byte-for-byte (identical idempotent, conflict
+  raises `WormError`). Verification/listing/status and required-mode rollback
+  work across both backends; `boto3` is imported lazily with a clear error.
+- **UI.** Mandates tab shows active actor-auth mode/configured/key/issuer
+  status; Archive tab shows WORM backend and S3 bucket/mode/retention.
+- **Tests + local evidence.** New `tests/test_receipts_worm_s3.py` (fake S3
+  client covering Object Lock/retention/checksum/KMS, idempotence/conflict,
+  status/records/routes, retention survival, tamper detection, required
+  rollback, config validation, missing boto3). Expanded
+  `tests/test_mandate_actor_auth.py` (Ed25519 per-user mint/verify/expiry/
+  tamper/wrong key/route mint+revoke; JWKS file and URL cache verify/issuer/
+  audience/kid/algorithm/expiry/IdP-only mint/status) and
+  `tests/test_browser_mandates.py` (session token-expiry revalidation).
+  Full backend suite (excl. live e2e / real-LLM / search / socks): **3320
+  passed, 18 skipped, 0 failed** in 119.60 s. Frontend **522 passed** in 53
+  files, `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs
+  generator wrote `docs/MCP_TOOLS.md` (60 tools full); code-health baseline no
+  regressions; Ruff clean on new/changed logic files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** The JWKS/Ed25519/S3 paths were verified with local
+files, generated keys and a fake S3 client; no live external IdP, AWS/S3
+Object-Lock bucket or boto3 credential chain was exercised. S3 buckets must be
+versioned + Object Lock enabled and lifecycle/retention policy configured by
+the operator (no automatic bucket setup); Ed25519 key registry and JWKS cache
+are process-local files/env. HMAC `signed` remains default and `asserted`/
+admin-key break-glass remain opt-ins. External anchoring still defaults to the
+mock transport; live Solana needs `JAMBU_MESHPAY_CLUSTER` + funded keypair +
+`solders`. Real-model `browser_task` pass@1 remains blocked by provider HTTP
+402 insufficient balance; live Redis/AWS KMS/CAPTCHA tests skip without
+repository secrets.

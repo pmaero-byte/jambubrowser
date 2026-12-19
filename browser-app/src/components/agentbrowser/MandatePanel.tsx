@@ -101,6 +101,14 @@ export function MandatePanel({
   onSelectMandate,
 }: MandatePanelProps) {
   const [mandates, setMandates] = useState<Mandate[]>([]);
+  const [actorAuth, setActorAuth] = useState<{
+    mode?: string;
+    configured?: boolean;
+    issuer?: string | null;
+    key_count?: number;
+    jwks_key_count?: number;
+    error?: string | null;
+  } | null>(null);
   const [membersByMandate, setMembersByMandate] = useState<
     Record<number, MandateMember[]>
   >({});
@@ -133,8 +141,16 @@ export function MandatePanel({
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setBusy("loading");
     try {
-      const res = await localFetch("/browser/mandates?include_revoked=true&limit=100");
+      const [res, authRes] = await Promise.all([
+        localFetch("/browser/mandates?include_revoked=true&limit=100"),
+        localFetch("/browser/mandates/actor-auth/status"),
+      ]);
       if (!res.ok) throw new Error(await apiError(res));
+      if (authRes.ok) {
+        setActorAuth(await authRes.json());
+      } else {
+        setActorAuth(null);
+      }
       const body = (await res.json()) as { mandates?: Mandate[] };
       const list = body.mandates ?? [];
       setMandates(list);
@@ -399,6 +415,20 @@ export function MandatePanel({
           className="rounded border border-border bg-background px-1.5 py-1 font-mono text-[10px] text-foreground outline-none"
         />
       </label>
+      {actorAuth?.mode && (
+        <p className="text-[10px] text-muted-foreground">
+          Actor auth: {actorAuth.mode} ·{" "}
+          {actorAuth.configured ? "configured" : "not configured"}
+          {actorAuth.mode === "ed25519" && actorAuth.key_count != null
+            ? ` · ${actorAuth.key_count} key(s)`
+            : ""}
+          {actorAuth.mode === "jwks" && actorAuth.jwks_key_count != null
+            ? ` · ${actorAuth.jwks_key_count} JWKS key(s)`
+            : ""}
+          {actorAuth.issuer ? ` · issuer ${actorAuth.issuer}` : ""}
+          {actorAuth.error ? ` · ${actorAuth.error}` : ""}
+        </p>
+      )}
       <Button
         size="sm"
         variant="outline"

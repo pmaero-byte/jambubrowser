@@ -354,7 +354,7 @@ FLOW_BLOCKED_REASONS = frozenset({
     "upload_path_denied", "upload_limit", "mandate_not_found",
     "mandate_revoked", "mandate_expired", "mandate_capability",
     "mandate_origin", "mandate_limit", "mandate_rbac_required",
-    "mandate_rbac_forbidden",
+    "mandate_rbac_forbidden", "mandate_actor_token_expired",
 })
 
 

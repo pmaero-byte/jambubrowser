@@ -107,7 +107,9 @@ describe("ReceiptsArchivePanel", () => {
       }
       if (p === "/browser/receipts/worm/status") {
         return jsonResponse({
-          enabled: true, required: false, ready: true, records: 2,
+          enabled: true, backend: "s3", bucket: "worm-bucket",
+          object_lock_mode: "COMPLIANCE", retention_days: 30,
+          required: false, ready: true, records: 2,
           archives: 1, attempts: 1, valid: 2, invalid: 0, verified: true,
           errors: [],
         });
@@ -161,7 +163,9 @@ describe("ReceiptsArchivePanel", () => {
     expect(screen.getByText(/worker worker-a:abc123/)).toBeInTheDocument();
     expect(screen.getByText("45ms")).toBeInTheDocument();
     expect(
-      screen.getByText(/WORM ledger: verified · 1 archive\(s\) · 1 attempt\(s\)/),
+      screen.getByText(
+        /WORM ledger: verified · 1 archive\(s\) · 1 attempt\(s\) · s3 \(worm-bucket · COMPLIANCE · 30d\)/,
+      ),
     ).toBeInTheDocument();
 
     const exportLink = screen.getByLabelText("Export archive 1 as NDJSON");

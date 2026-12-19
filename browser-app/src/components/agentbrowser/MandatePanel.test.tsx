@@ -63,6 +63,12 @@ describe("MandatePanel", () => {
     mockFetch.mockImplementation(async (path: string, options?: RequestInit) => {
       const p = String(path);
       const method = (options?.method || "GET").toUpperCase();
+      if (p === "/browser/mandates/actor-auth/status") {
+        return jsonResponse({
+          mode: "ed25519", configured: true, issuer: "https://idp.example.test",
+          key_count: 2, mintable_count: 1,
+        });
+      }
       if (p.startsWith("/browser/mandates?") && method === "GET") {
         return jsonResponse({ mandates, count: mandates.length });
       }
@@ -132,6 +138,9 @@ describe("MandatePanel", () => {
       expect(screen.getByText("Checkout research")).toBeInTheDocument(),
     );
     expect(screen.getByText("1 active / 2 total")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Actor auth: ed25519 · configured · 2 key\(s\) · issuer https:\/\/idp\.example\.test/),
+    ).toBeInTheDocument();
     expect(
       screen.getAllByText(/origins: example.com, shop.example.com/).length,
     ).toBeGreaterThanOrEqual(1);
@@ -253,6 +262,9 @@ describe("MandatePanel", () => {
       if (String(path).endsWith("/members")) {
         return jsonResponse({ mandate_id: 3, members: [], count: 0 });
       }
+      if (String(path) === "/browser/mandates/actor-auth/status") {
+        return jsonResponse({ mode: "signed", configured: false });
+      }
       return jsonResponse({ mandates: [activeMandate], count: 1 });
     });
     render(
@@ -294,6 +306,9 @@ describe("MandatePanel", () => {
   it("allows a per-member actor to revoke without an admin key", async () => {
     mockFetch.mockImplementation(async (path: string, options?: RequestInit) => {
       const p = String(path);
+      if (p === "/browser/mandates/actor-auth/status") {
+        return jsonResponse({ mode: "signed", configured: true });
+      }
       if (p.endsWith("/members")) {
         return jsonResponse({
           mandate_id: 3,
@@ -338,6 +353,9 @@ describe("MandatePanel", () => {
     mockFetch.mockImplementation(async (path: string, options?: RequestInit) => {
       const p = String(path);
       const method = (options?.method || "GET").toUpperCase();
+      if (p === "/browser/mandates/actor-auth/status") {
+        return jsonResponse({ mode: "signed", configured: true });
+      }
       if (p.endsWith("/members")) {
         return jsonResponse({ mandate_id: 3, members: [], count: 0 });
       }

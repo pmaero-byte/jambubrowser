@@ -125,6 +125,7 @@ class BrowserAgentService:
         profile: Optional[str] = None,
         mandate_id: Optional[int] = None,
         mandate_actor: Optional[str] = None,
+        mandate_actor_exp: Optional[float] = None,
     ) -> BrowserAgentSession:
         self._prune()
         if len(self._sessions) >= self.max_sessions:
@@ -306,6 +307,7 @@ class BrowserAgentService:
             require_approval=require_approval, scrub_pii=effective_scrub,
             allow_private=network_allow_private, artifacts_dir=artifacts_dir,
             mandate=mandate, mandate_actor=mandate_actor,
+            mandate_actor_exp=mandate_actor_exp,
         )
         agent.sync_to_greenwich_memory = bool(sync_to_greenwich_memory)
         self._sessions[session_id] = agent

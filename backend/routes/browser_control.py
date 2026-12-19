@@ -277,7 +277,7 @@ async def list_receipts_worm_records(
     record_type: str = "", limit: int = 100, verify: bool = True,
 ):
     """List immutable WORM archive/attempt records (metadata + verification)."""
-    from backend.core.receipts_worm import list_worm_records, worm_dir
+    from backend.core.receipts_worm import WormError, list_worm_records, worm_backend
 
     if limit < 1 or limit > 200:
         raise HTTPException(status_code=422, detail="limit must be 1..200")
@@ -287,11 +287,18 @@ async def list_receipts_worm_records(
             status_code=422,
             detail="record_type must be 'archive' or 'webhook_attempt'",
         )
-    rows = list_worm_records(kind, limit=limit, verify=verify)
+    try:
+        enabled = worm_backend() is not None
+        rows = list_worm_records(kind, limit=limit, verify=verify)
+    except WormError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason": "worm_unavailable", "message": str(exc)},
+        )
     return {
         "records": rows,
         "count": len(rows),
-        "enabled": worm_dir() is not None,
+        "enabled": enabled,
     }
 
 
@@ -301,16 +308,23 @@ async def seal_receipt_archive_worm(archive_id: int):
     from backend.core.receipts_archive import get_receipt_archive
     from backend.core.receipts_worm import (
         WormError,
-        worm_dir,
+        worm_backend,
         worm_status,
         write_archive_record,
     )
 
-    if worm_dir() is None:
+    try:
+        backend = worm_backend()
+    except WormError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason": "worm_unavailable", "message": str(exc)},
+        )
+    if backend is None:
         raise HTTPException(
             status_code=409,
             detail={"reason": "worm_not_configured",
-                    "message": "JAMBU_RECEIPTS_WORM_DIR is not configured"},
+                    "message": "no receipt WORM backend is configured"},
         )
     archive = get_receipt_archive(archive_id)
     if archive is None:
@@ -369,8 +383,7 @@ async def issue_mandate_actor_token(req: ActorTokenRequest, request: Request):
     from backend.core.mandate_actor_auth import (
         MAX_ACTOR_TTL,
         ActorAuthError,
-        actor_secret,
-        issue_actor_token,
+        issue_actor_token_for_mode,
     )
 
     _require_admin_key(request)
@@ -382,11 +395,14 @@ async def issue_mandate_actor_token(req: ActorTokenRequest, request: Request):
             detail=f"ttl_seconds must be 1..{MAX_ACTOR_TTL}",
         )
     try:
-        return issue_actor_token(
-            actor_secret(), req.email, ttl_seconds=req.ttl_seconds,
+        return issue_actor_token_for_mode(
+            req.email, ttl_seconds=req.ttl_seconds,
         )
     except ActorAuthError as exc:
-        status = 422 if exc.reason == "mandate_actor_invalid" else 503
+        status = (
+            422 if exc.reason in ("mandate_actor_invalid", "mandate_actor_key_not_found")
+            else 503
+        )
         raise HTTPException(
             status_code=status,
             detail={"reason": exc.reason, "message": exc.message},

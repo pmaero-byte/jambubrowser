@@ -68,6 +68,12 @@ interface WebhookAttempt {
 
 interface WormStatus {
   enabled: boolean;
+  backend?: string | null;
+  bucket?: string;
+  prefix?: string;
+  object_lock_mode?: string;
+  retention_days?: number;
+  error?: string | null;
   required?: boolean;
   ready?: boolean;
   records?: number;
@@ -394,10 +400,19 @@ export function ReceiptsArchivePanel() {
           WORM ledger:{" "}
           {wormStatus?.enabled
             ? `${wormStatus.verified ? "verified" : "INVALID"} · ${wormStatus.archives ?? 0} archive(s) · ${wormStatus.attempts ?? 0} attempt(s)` +
+              (wormStatus.backend ? ` · ${wormStatus.backend}` : "") +
+              (wormStatus.backend === "s3" && wormStatus.bucket
+                ? ` (${wormStatus.bucket}${wormStatus.object_lock_mode ? ` · ${wormStatus.object_lock_mode}` : ""}${wormStatus.retention_days ? ` · ${wormStatus.retention_days}d` : ""})`
+                : "") +
               (wormStatus.required ? " · required" : "")
             : "disabled"}
         </span>
       </div>
+      {wormStatus?.error && (
+        <p className="rounded bg-destructive/10 p-1.5 text-destructive">
+          WORM config: {wormStatus.error}
+        </p>
+      )}
       {wormStatus?.enabled && (wormStatus.errors?.length ?? 0) > 0 && (
         <p className="rounded bg-destructive/10 p-1.5 text-destructive">
           WORM error: {wormStatus.errors?.[0]?.filename}: {wormStatus.errors?.[0]?.error}

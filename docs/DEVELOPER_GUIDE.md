@@ -260,22 +260,43 @@ JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS=10000     # 0 disables count rotation
 # (GET /browser/receipts/webhook/attempts?archive_id=&job_id=&status=).
 
 # WORM-compatible immutable ledger for archives + webhook attempts
-# JAMBU_RECEIPTS_WORM_DIR=/mnt/worm/jambubrowser  # disabled when unset
+# JAMBU_RECEIPTS_WORM_BACKEND=dir  # or s3; auto-detected when unset
+# JAMBU_RECEIPTS_WORM_DIR=/mnt/worm/jambubrowser  # dir backend (disabled when unset)
 # JAMBU_RECEIPTS_WORM_REQUIRED=0  # 1 = roll back archive/attempt if WORM fails
+# S3 Object-Lock backend (requires boto3 / jambu[kms]; bucket must have Object Lock)
+# JAMBU_RECEIPTS_WORM_S3_BUCKET=
+# JAMBU_RECEIPTS_WORM_S3_PREFIX=jambubrowser/receipts
+# JAMBU_RECEIPTS_WORM_S3_REGION=us-east-1
+# JAMBU_RECEIPTS_WORM_S3_ENDPOINT_URL=  # optional S3-compatible endpoint
+# JAMBU_RECEIPTS_WORM_S3_ACCESS_KEY_ID=  # or default AWS credential chain
+# JAMBU_RECEIPTS_WORM_S3_SECRET_ACCESS_KEY=
+# JAMBU_RECEIPTS_WORM_S3_USE_SSL=1
+# JAMBU_RECEIPTS_WORM_S3_OBJECT_LOCK_MODE=GOVERNANCE  # or COMPLIANCE
+# JAMBU_RECEIPTS_WORM_S3_RETENTION_DAYS=365
+# JAMBU_RECEIPTS_WORM_S3_KMS_KEY_ID=  # optional aws:kms SSE key
+# JAMBU_RECEIPTS_WORM_S3_SSE=  # optional AES256/aws:kms when no key id
 
 # Team mandates with per-member RBAC (origins/caps/action budget/expiry/revocation)
 # Managed in the Agent Browser Mandates tab or /browser/mandates. Create needs
 # X-Admin-Api-Key = JAMBU_ADMIN_API_KEY; member roles owner/manager/operator/viewer
-# manage use/manage/revoke. Actor auth defaults to signed tokens: mint via
-# POST /browser/mandates/actor-tokens (admin key) and send X-Jambu-Actor-Token
-# (or actor_token on session open); set JAMBU_MANDATE_ACTOR_SECRET/_FILE and
-# optional JAMBU_MANDATE_ACTOR_TTL=900 (max 86400). JAMBU_MANDATE_ACTOR_AUTH=asserted
-# is the trusted-local opt-out accepting the plain X-Jambu-Actor header; unknown
-# values fail closed to signed. Legacy zero-member mandates migrate closed with
-# creator seeded as owner. Denials are mandate_* refusals with a blocked receipt.
+# manage use/manage/revoke. Actor-auth modes (unknown fails closed to signed):
+#   signed (default): HMAC shared secret, mint POST /browser/mandates/actor-tokens
+#   ed25519: per-user EdDSA keys in JAMBU_MANDATE_ACTOR_KEYS_FILE/_JSON
+#   jwks: IdP-issued JWT verified via JAMBU_MANDATE_ACTOR_JWKS_FILE/_JSON/_URL
+#   asserted: trusted-local opt-out accepting plain X-Jambu-Actor
+# Tokens go in X-Jambu-Actor-Token (or actor_token on session open); token expiry
+# is revalidated before every mutating action. Legacy zero-member mandates
+# migrate closed with creator seeded as owner.
 # JAMBU_MANDATE_ACTOR_AUTH=signed
 # JAMBU_MANDATE_ACTOR_SECRET=  # or JAMBU_MANDATE_ACTOR_SECRET_FILE
 # JAMBU_MANDATE_ACTOR_TTL=900
+# JAMBU_MANDATE_ACTOR_ISSUER=jambu-local
+# JAMBU_MANDATE_ACTOR_KEYS_FILE=  # or JAMBU_MANDATE_ACTOR_KEYS_JSON
+# JAMBU_MANDATE_ACTOR_JWKS_FILE=  # or _JSON / _URL
+# JAMBU_MANDATE_ACTOR_JWKS_ISSUER=
+# JAMBU_MANDATE_ACTOR_JWKS_AUDIENCE=jambu-mandate-actor
+# JAMBU_MANDATE_ACTOR_JWKS_ALGORITHMS=RS256,ES256,EdDSA
+# JAMBU_MANDATE_ACTOR_JWKS_CACHE_SECONDS=300
 
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis
