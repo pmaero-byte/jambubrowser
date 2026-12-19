@@ -48,8 +48,19 @@ All notable changes to Jambubrowser.
   regressions; Ruff clean on new/changed files. Docs updated README, SECURITY,
   BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE, DEVELOPER_GUIDE and
   `docs/BENCHMARK_REPORT_2026.md` §50.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions at commit `3e4ea64` (`test` run
+  [50524830616](https://github.com/pmaero-byte/jambubrowser/actions/runs/50524830616))
+  passed **all 8 jobs**: Browser agent + live Chromium **594 passed** in
+  32.32 s; Frontend **522 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.46 s + OAuth **79 passed** in
+  35.54 s; backend integration **27 passed** in 3.05 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50524830620](https://github.com/pmaero-byte/jambubrowser/actions/runs/50524830620)
+  success; `Live service integrations` run
+  [50524830605](https://github.com/pmaero-byte/jambubrowser/actions/runs/50524830605)
+  success with **5 env-gated skips** (JWKS/S3 lane present; secrets unset)
+  (temporary draft PR [#28](https://github.com/pmaero-byte/jambubrowser/pull/28)
+  closed after recording evidence).
 
 ### Added — Per-user Ed25519/JWKS actor auth, expiry revalidation and S3 Object-Lock WORM adapter (19 December 2026)
 

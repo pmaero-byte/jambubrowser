@@ -3506,8 +3506,23 @@ repository secrets.
   files. Live test code paths were additionally exercised locally: JWKS test
   against a local HTTP JWKS server (1 passed) and S3 test against an in-memory
   fake boto3 client (passed, 2 objects).
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `3e4ea64`, temporary draft PR
+  [#28](https://github.com/pmaero-byte/jambubrowser/pull/28), closed after
+  recording evidence).**
+  - `test` run
+    [50524830616](https://github.com/pmaero-byte/jambubrowser/actions/runs/50524830616)
+    — **all 8 jobs success**: Browser agent + live Chromium **594 passed** in
+    32.32 s; Frontend **522 tests** / 53 files + typecheck/ESLint/build
+    success; Linux kernel egress **9 passed, 1 skipped** in 1.46 s + OAuth
+    **79 passed** in 35.54 s; backend integration **27 passed** in 3.05 s;
+    Python 3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50524830620](https://github.com/pmaero-byte/jambubrowser/actions/runs/50524830620)
+    — **success**.
+  - `Live service integrations` run
+    [50524830605](https://github.com/pmaero-byte/jambubrowser/actions/runs/50524830605)
+    — **success with 5 env-gated skips** (external JWKS/S3/Redis/KMS/CAPTCHA
+    secrets unset; lane includes new live JWKS and S3 tests).
 
 **Remaining limits.** Live JWKS/S3 tests require operator-supplied external
 endpoint/Object-Lock bucket/credentials and were not run against a real IdP or
