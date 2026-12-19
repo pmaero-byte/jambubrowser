@@ -61,8 +61,19 @@ All notable changes to Jambubrowser.
   `README.md`, `SECURITY.md`, `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`,
   `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md` and
   `docs/BENCHMARK_REPORT_2026.md` §46.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions at commit `99d9c9a` (`test` run
+  [50518677886](https://github.com/pmaero-byte/jambubrowser/actions/runs/50518677886))
+  passed **all 8 jobs**: Browser agent + live Chromium **591 passed** in
+  29.05 s; Frontend **520 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.22 s + OAuth **79 passed** in
+  32.75 s; backend integration **27 passed** in 3.29 s; Python 3.10/3.11/3.12
+  and lint jobs success. `Jambubrowser Audit` run
+  [50518677891](https://github.com/pmaero-byte/jambubrowser/actions/runs/50518677891)
+  success; `Live service integrations` run
+  [50518677962](https://github.com/pmaero-byte/jambubrowser/actions/runs/50518677962)
+  success with 3 env-gated skips (temporary draft PR
+  [#24](https://github.com/pmaero-byte/jambubrowser/pull/24) closed after
+  recording evidence).
 
 ### Added — Receipt archive retention/rotation and signed SIEM webhook push (19 December 2026)
 

@@ -3206,8 +3206,22 @@ live-service tests skip without repository secrets.
   tools in full profile; shipped default core = 12). Code-health baseline no
   regressions (database/routes split kept both under 1500 LOC); Ruff clean on
   changed/new Python files.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `99d9c9a`, temporary draft PR
+  [#24](https://github.com/pmaero-byte/jambubrowser/pull/24), closed after
+  recording evidence).**
+  - `test` run
+    [50518677886](https://github.com/pmaero-byte/jambubrowser/actions/runs/50518677886)
+    — **all 8 jobs success**: Browser agent + live Chromium **591 passed** in
+    29.05 s; Frontend **520 tests** / 53 files + typecheck/ESLint/build
+    success; Linux kernel egress **9 passed, 1 skipped** in 1.22 s + OAuth
+    **79 passed** in 32.75 s; backend integration **27 passed** in 3.29 s;
+    Python 3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50518677891](https://github.com/pmaero-byte/jambubrowser/actions/runs/50518677891)
+    — **success**.
+  - `Live service integrations` run
+    [50518677962](https://github.com/pmaero-byte/jambubrowser/actions/runs/50518677962)
+    — **success with 3 skipped** (secrets unset; expected).
 
 **Remaining limits.** Queue/retry state is local SQLite with a single
 in-process sweep loop (no distributed claim/lease or WORM/object-lock storage,
