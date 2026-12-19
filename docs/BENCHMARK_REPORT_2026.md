@@ -2993,8 +2993,22 @@ remain unset (live lane skips).
   Ruff clean on changed files. Docs updated: README, BROWSER_SESSIONS,
   EVIDENCE, MCP_REMOTE, DEVELOPER_GUIDE, LOCAL_AGENTS, generated
   MCP_TOOLS.md, CHANGELOG and this section.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `c08bfcf`, temporary draft PR
+  [#21](https://github.com/pmaero-byte/jambubrowser/pull/21), closed after
+  recording evidence).**
+  - `test` run
+    [50513376756](https://github.com/pmaero-byte/jambubrowser/actions/runs/50513376756)
+    — **all 8 jobs success**: Browser agent + live Chromium **584 passed** in
+    29.19 s; Frontend **515 tests in 51 files** + typecheck/ESLint/build
+    success; Linux kernel egress **9 passed, 1 skipped** in 1.43 s + OAuth
+    **79 passed** in 46.28 s; backend integration **27 passed** in 3.85 s;
+    Python 3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50513376824](https://github.com/pmaero-byte/jambubrowser/actions/runs/50513376824)
+    — **success**.
+  - `Live service integrations` run
+    [50513378019](https://github.com/pmaero-byte/jambubrowser/actions/runs/50513378019)
+    — **success with 3 skipped** (secrets unset; expected).
 
 **Remaining limits.** The default `core` profile intentionally hides the
 research/mesh/browser-testing tools unless `JAMBU_MCP_PROFILE=full` (or
