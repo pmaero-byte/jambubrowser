@@ -2925,8 +2925,22 @@ credentials remain unset so the live lane skips.
   `browser_task` benchmark (real Chromium): **20/20 core, 3/3 safety, 2/2
   probes**, 42,978 tokens, p50/p95 162/477 ms. Ruff clean on changed files;
   code-health baseline no regressions.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `022eb26`, temporary draft PR
+  [#20](https://github.com/pmaero-byte/jambubrowser/pull/20), closed after
+  recording evidence).**
+  - `test` run
+    [50511241102](https://github.com/pmaero-byte/jambubrowser/actions/runs/50511241102)
+    — **all 8 jobs success**: Browser agent + live Chromium **583 passed** in
+    31.02 s; Frontend **512 tests in 50 files** (vitest), `tsc`, ESLint 0
+    errors and build success; Linux kernel egress **9 passed, 1 skipped** in
+    1.87 s + OAuth **79 passed** in 42.82 s; backend integration **27 passed**
+    in 2.58 s; Python 3.10/3.12/3.11 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50511241076](https://github.com/pmaero-byte/jambubrowser/actions/runs/50511241076)
+    — **success**.
+  - `Live service integrations` run
+    [50511241059](https://github.com/pmaero-byte/jambubrowser/actions/runs/50511241059)
+    — **success with 3 skipped** (Redis/AWS KMS/CAPTCHA secrets unset; expected).
 
 **Remaining limits.** Signed approval mode is still opt-in
 (`JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1`), the desktop card requires the
