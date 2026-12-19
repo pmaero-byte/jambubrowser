@@ -27,6 +27,7 @@ tested without a browser.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import hashlib
 import inspect
@@ -114,6 +115,13 @@ _FLOW_BLOCKED_REASONS = frozenset({
     "unknown_ref", "invalid_target", "human_takeover", "upload_path_denied",
     "invalid_step", "target_required", "invalid_action", "egress_policy",
 })
+
+
+# Context-local so one async request's verified flow-step token cannot
+# pre-approve a concurrent request running against the same session.
+_PREAPPROVED_STEP: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "jambu_preapproved_step", default=False,
+)
 
 
 def _record_action_outcome(method):
@@ -493,7 +501,6 @@ class BrowserAgentSession:
         # scoped flag set while running a step already covered by a verified
         # flow-step token.
         self._consumed_approvals: dict[str, float] = {}
-        self._preapproved_step = False
 
     # -- helpers -------------------------------------------------------------
 
@@ -646,7 +653,7 @@ class BrowserAgentSession:
         url: str = "", extra: Optional[dict] = None,
     ) -> bool:
         """Resolve effective approval for one direct ``act``-style call."""
-        if self._preapproved_step:
+        if _PREAPPROVED_STEP.get():
             return True
         if approval_token or signed_approvals_required():
             operation = act_operation(
@@ -663,7 +670,7 @@ class BrowserAgentSession:
     def _resolve_step_approval(self, step: dict, approve: bool,
                                approval_token: str = "") -> bool:
         """Resolve approval for a declarative flow step (step-bound token)."""
-        if self._preapproved_step:
+        if _PREAPPROVED_STEP.get():
             return True
         action = str(step.get("action") or "step").strip().lower()
         if approval_token or signed_approvals_required():
@@ -2022,14 +2029,16 @@ class BrowserAgentSession:
                         )
                     elif signed_approvals_required():
                         wants_approve = False
+                    preapproved_token = None
                     try:
                         if step_token:
-                            self._preapproved_step = True
+                            preapproved_token = _PREAPPROVED_STEP.set(True)
                         summary, extra = await self._run_step(
                             dict(item), approve=wants_approve, observe=False,
                         )
                     finally:
-                        self._preapproved_step = False
+                        if preapproved_token is not None:
+                            _PREAPPROVED_STEP.reset(preapproved_token)
                     entry["detail"] = summary
                 entry["ok"] = True
                 if extra.get("uploaded"):
@@ -2353,14 +2362,16 @@ class BrowserAgentSession:
                     step_approve = False
                 else:
                     step_approve = bool(step.get("approve", approve))
+                preapproved_token = None
+                if step_token:
+                    preapproved_token = _PREAPPROVED_STEP.set(True)
                 try:
-                    if step_token:
-                        self._preapproved_step = True
                     detail, evidence = await self._run_step(
                         step, approve=step_approve, observe=observe,
                     )
                 finally:
-                    self._preapproved_step = False
+                    if preapproved_token is not None:
+                        _PREAPPROVED_STEP.reset(preapproved_token)
                 if len(self.steps) == receipts_before:
                     # Not every action family writes its own receipt (asserts,
                     # waits, downloads, …). Close that gap here so the chain
