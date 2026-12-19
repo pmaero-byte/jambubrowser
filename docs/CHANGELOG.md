@@ -45,6 +45,17 @@ All notable changes to Jambubrowser.
   regressions. Docs updated in `README.md`, `SECURITY.md`,
   `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`, `docs/MCP_REMOTE.md`,
   `docs/DEVELOPER_GUIDE.md` and `docs/BENCHMARK_REPORT_2026.md` §44.
+  Remote GitHub Actions at commit `fb5bcdd` (`test` run
+  [50514765539](https://github.com/pmaero-byte/jambubrowser/actions/runs/50514765539))
+  passed **all 8 jobs**: Browser agent + live Chromium **585 passed** in
+  30.73 s; Frontend **515 tests** + typecheck/lint/build success; kernel
+  egress **9 passed, 1 skipped** in 1.80 s + OAuth **79 passed** in 43.53 s;
+  backend integration **27 passed** in 3.03 s; Python 3.10/3.11/3.12 and
+  lint jobs success. `Jambubrowser Audit` run
+  [50514765524](https://github.com/pmaero-byte/jambubrowser/actions/runs/50514765524)
+  success; `Live service integrations` run
+  [50514765508](https://github.com/pmaero-byte/jambubrowser/actions/runs/50514765508)
+  success with 3 env-gated skips.
 
 ### Added — Receipts/evidence UI + anchoring flow and 12-tool core MCP default (19 December 2026)
 

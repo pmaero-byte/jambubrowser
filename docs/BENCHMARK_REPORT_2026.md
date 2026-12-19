@@ -3060,8 +3060,22 @@ without repository secrets.
   success. Ruff F821/F811 clean; code-health baseline no regressions. Docs
   updated: README, SECURITY, BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE,
   DEVELOPER_GUIDE, CHANGELOG and this section.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `fb5bcdd`, temporary draft PR
+  [#22](https://github.com/pmaero-byte/jambubrowser/pull/22), closed after
+  recording evidence).**
+  - `test` run
+    [50514765539](https://github.com/pmaero-byte/jambubrowser/actions/runs/50514765539)
+    — **all 8 jobs success**: Browser agent + live Chromium **585 passed** in
+    30.73 s; Frontend **515 tests** + typecheck/ESLint/build success; Linux
+    kernel egress **9 passed, 1 skipped** in 1.80 s + OAuth **79 passed** in
+    43.53 s; backend integration **27 passed** in 3.03 s; Python
+    3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50514765524](https://github.com/pmaero-byte/jambubrowser/actions/runs/50514765524)
+    — **success**.
+  - `Live service integrations` run
+    [50514765508](https://github.com/pmaero-byte/jambubrowser/actions/runs/50514765508)
+    — **success with 3 skipped** (secrets unset; expected).
 
 **Remaining limits.** Default signed approvals require
 `JAMBU_BROWSER_APPROVAL_SECRET`/`_FILE` and `JAMBU_ADMIN_API_KEY`; without
