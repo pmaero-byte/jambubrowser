@@ -3435,8 +3435,22 @@ repository secrets.
   files, `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs
   generator wrote `docs/MCP_TOOLS.md` (60 tools full); code-health baseline no
   regressions; Ruff clean on new/changed logic files.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `e0d80ee`, temporary draft PR
+  [#27](https://github.com/pmaero-byte/jambubrowser/pull/27), closed after
+  recording evidence).**
+  - `test` run
+    [50523632161](https://github.com/pmaero-byte/jambubrowser/actions/runs/50523632161)
+    — **all 8 jobs success**: Browser agent + live Chromium **594 passed** in
+    28.12 s; Frontend **522 tests** / 53 files + typecheck/ESLint/build
+    success; Linux kernel egress **9 passed, 1 skipped** in 1.36 s + OAuth
+    **79 passed** in 33.77 s; backend integration **27 passed** in 2.32 s;
+    Python 3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50523632150](https://github.com/pmaero-byte/jambubrowser/actions/runs/50523632150)
+    — **success**.
+  - `Live service integrations` run
+    [50523632165](https://github.com/pmaero-byte/jambubrowser/actions/runs/50523632165)
+    — **success with 3 skipped** (secrets unset; expected).
 
 **Remaining limits.** The JWKS/Ed25519/S3 paths were verified with local
 files, generated keys and a fake S3 client; no live external IdP, AWS/S3

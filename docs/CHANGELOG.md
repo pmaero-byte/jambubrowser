@@ -56,8 +56,19 @@ All notable changes to Jambubrowser.
   code-health baseline no regressions; Ruff clean on new/changed logic files.
   Docs updated README, SECURITY, BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE,
   DEVELOPER_GUIDE and `docs/BENCHMARK_REPORT_2026.md` §49.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions at commit `e0d80ee` (`test` run
+  [50523632161](https://github.com/pmaero-byte/jambubrowser/actions/runs/50523632161))
+  passed **all 8 jobs**: Browser agent + live Chromium **594 passed** in
+  28.12 s; Frontend **522 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.36 s + OAuth **79 passed** in
+  33.77 s; backend integration **27 passed** in 2.32 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50523632150](https://github.com/pmaero-byte/jambubrowser/actions/runs/50523632150)
+  success; `Live service integrations` run
+  [50523632165](https://github.com/pmaero-byte/jambubrowser/actions/runs/50523632165)
+  success with 3 env-gated skips (temporary draft PR
+  [#27](https://github.com/pmaero-byte/jambubrowser/pull/27) closed after
+  recording evidence).
 
 ### Added — WORM-compatible immutable ledger and signed actor authentication for mandates (19 December 2026)
 
