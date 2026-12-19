@@ -6,12 +6,12 @@ runs. The tools themselves live in the family modules, one per domain, because
 60 tools plus their renderers did not fit in a file anyone could read.
 
 Tool profiles (``JAMBU_MCP_PROFILE``):
-- ``full`` (default for stdio installs) — every tool.
-- ``curated`` — drops arbitrary-execution tools. Remote deployments
-  (`backend/mcp_http.py`) should use this.
-- ``core`` — the 12-tool minimum surface for external agents: open/snapshot/
-  act/act_batch/navigate/receipts/evidence/close + browser_task, test_flow/
-  test_plan and health.
+- ``core`` (default) — the 12-tool minimum surface for external agents:
+  open/snapshot/act/act_batch/navigate/receipts/evidence/close + browser_task,
+  test_flow/test_plan and health.
+- ``full`` — every tool, opt-in for operator workflows that need the complete
+  research/mesh/browser surface.
+- ``curated`` — drops arbitrary-execution tools (``execute_tool``).
 - ``developer`` — only the high-level browser-testing verbs, so an agent
   choosing among tools pays the smallest possible selection cost.
 """
@@ -102,7 +102,7 @@ def apply_tool_profile(profile: str) -> list[str]:
     return []
 
 
-apply_tool_profile(os.environ.get("JAMBU_MCP_PROFILE", "full"))
+apply_tool_profile(os.environ.get("JAMBU_MCP_PROFILE", "core"))
 
 
 if __name__ == "__main__":

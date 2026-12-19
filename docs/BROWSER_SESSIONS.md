@@ -22,6 +22,8 @@ GET  /browser/sessions/{id}/approvals/pending      # last blocked action summary
 POST /browser/sessions/{id}/approvals/pending      # admin-key token for that exact blocked action
 GET  /browser/sessions/{id}/receipts                  # full chain from genesis + chain_valid + Merkle root
 POST /browser/sessions/{id}/evidence                  # signed bundle (chain replayed by verifier; MCP browser_session_evidence)
+GET  /browser/sessions/{id}/evidence                  # latest signed bundle + verification/anchor fields
+POST /browser/sessions/{id}/evidence/anchor           # anchor payload_hash via MeshPay (Solana or labelled mock)
 POST /browser/sessions/{id}/webmcp/call               # optional approval_token (kind=webmcp)
 DELETE /browser/sessions/{id}
 ```
@@ -132,6 +134,14 @@ these refusals: it shows the raw action/target/page and digest, collects the
 operator admin key (`X-Admin-Api-Key`, kept in memory only), requests a
 one-time token from `POST /approvals/pending`, and retries the exact
 `act-by-ref` action (type+Enter is one action and one token).
+
+The pane also has a **Receipts** tab (`SessionReceiptsPanel.tsx`): it shows
+the full chain status/genesis/head/Merkle root and recent steps, signs an
+Ed25519 evidence bundle (`POST /evidence`), and anchors the payload hash
+(`POST /evidence/anchor`). Anchors on the default MeshPay mock transport are
+labelled "offline mock (no external chain transaction)"; configuring
+`JAMBU_MESHPAY_CLUSTER` + `JAMBU_MESHPAY_KEYPAIR` uses the Solana memo program
+and shows the explorer link.
 
 ## Live verification (real Playwright, real example.com)
 

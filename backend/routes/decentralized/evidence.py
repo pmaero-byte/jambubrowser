@@ -8,8 +8,6 @@ module (Solana memo program or the labelled mock transport).
 """
 from __future__ import annotations
 
-from typing import Optional
-
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -20,7 +18,6 @@ from backend.decentralized.evidence import (
     get_bundle,
     list_bundles,
     load_or_create_key,
-    record_anchor,
     save_bundle,
     verify_bundle,
     x402_receipts_bundle,
@@ -71,7 +68,7 @@ async def evidence_dcm_settlement(limit: int = 200):
         raise HTTPException(
             status_code=502,
             detail=(
-                f"DCM node unreachable — start it with 'cd decentracode/backend && npm start'"
+                "DCM node unreachable — start it with 'cd decentracode/backend && npm start'"
                 if e.status_code == 0 else f"DCM error: {e.detail}"
             ),
         )
@@ -118,36 +115,13 @@ class AnchorRequest(BaseModel):
 @router.post("/anchor")
 async def evidence_anchor(req: AnchorRequest):
     """Anchor a bundle's payload hash (Solana memo / labelled mock)."""
-    bundle = get_bundle(req.bundle_id)
-    if bundle is None:
-        raise HTTPException(status_code=404, detail="bundle not found")
-    if bundle.get("anchor_signature"):
-        raise HTTPException(
-            status_code=409,
-            detail="bundle already anchored",
-        )
+    from backend.decentralized.evidence import EvidenceAnchorError, anchor_saved_bundle
 
-    from backend.decentralized.meshpay import MeshPayConfig, anchor_root, explorer_url
-
-    cfg = MeshPayConfig.from_env()
     try:
-        record = await anchor_root(
-            root=bundle["payload_hash"],
-            epoch=bundle["id"],
-            receipts=1,
-            cluster=cfg.cluster,
-            rpc_url=cfg.rpc_url,
-            keypair_path=cfg.keypair or None,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"anchor failed: {e}")
-
-    record_anchor(bundle["id"], record)
-    return {
-        "bundle_id": bundle["id"],
-        "payload_hash": bundle["payload_hash"],
-        "signature": record.signature,
-        "cluster": record.cluster,
-        "transport": record.transport,
-        "explorer_url": explorer_url(record.signature, record.cluster),
-    }
+        return await anchor_saved_bundle(req.bundle_id)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="bundle not found")
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail="bundle already anchored")
+    except EvidenceAnchorError as exc:
+        raise HTTPException(status_code=502, detail=f"anchor failed: {exc}")

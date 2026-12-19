@@ -119,11 +119,15 @@ curl -s -X POST localhost:8001/evidence/anchor \
 
 1. **Key custody is file-based** (0600 file or env var). Production should
    move it to the vault/KMS; revocation is not implemented.
-2. **Browser-session evidence is now exposed over MCP** as
-   `browser_session_evidence(session_id, include_payload=false)`, alongside
-   `GET /browser/sessions/{id}/receipts` with `chain_valid` and
-   `POST /browser/sessions/{id}/evidence`. The log itself is in memory until
-   exported/signed; there is no external timestamp anchor or receipts UI yet.
+2. **Browser-session evidence is exposed over REST and MCP**
+   (`browser_session_evidence(session_id, include_payload=false, anchor=false)`,
+   `GET /browser/sessions/{id}/receipts`, `GET/POST /evidence`,
+   `POST /evidence/anchor`). The Agent Browser pane has a Receipts tab to
+   inspect the chain, sign the bundle and anchor its payload hash. The log
+   itself is in memory until exported/signed; anchoring uses Solana memo when
+   `JAMBU_MESHPAY_CLUSTER` + keypair are configured, otherwise an explicitly
+   labelled offline mock record (no external chain transaction), and there is
+   no SIEM stream yet.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

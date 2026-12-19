@@ -12,9 +12,11 @@ import {
   Save,
   ScanSearch,
   Send,
+  ShieldCheck,
   Trash2,
 } from "lucide-react";
 import { createWebSocket, localFetch, localFetchStream } from "../../utils/api";
+import { SessionReceiptsPanel } from "./SessionReceiptsPanel";
 import {
   type AxNode,
   type PendingApproval,
@@ -84,6 +86,7 @@ export function AgentBrowserPane() {
   >(null);
   const [adminKey, setAdminKey] = useState("");
   const [approvalBusy, setApprovalBusy] = useState(false);
+  const [rightTab, setRightTab] = useState<"ax" | "receipts">("ax");
 
   const wsRef = useRef<WebSocket | null>(null);
   const sseAbortRef = useRef<AbortController | null>(null);
@@ -811,14 +814,45 @@ export function AgentBrowserPane() {
 
         {/* agent view */}
         <div className="flex w-[340px] shrink-0 flex-col border-l border-border">
-          <div className="flex items-center gap-2 border-b border-border bg-card/30 px-3 py-2">
-            <ScanSearch size={13} className="text-muted-foreground" />
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Agent view · AX tree
+          <div className="flex items-center gap-1.5 border-b border-border bg-card/30 px-3 py-2">
+            <button
+              type="button"
+              aria-pressed={rightTab === "ax"}
+              onClick={() => setRightTab("ax")}
+              className={`rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
+                rightTab === "ax"
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <ScanSearch size={12} className="mr-1 inline" />
+              AX tree
+            </button>
+            <button
+              type="button"
+              aria-pressed={rightTab === "receipts"}
+              onClick={() => setRightTab("receipts")}
+              className={`rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${
+                rightTab === "receipts"
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <ShieldCheck size={12} className="mr-1 inline" />
+              Receipts
+            </button>
+            <span className="ml-auto text-[10px] text-muted-foreground">
+              {rightTab === "ax" ? `${axNodes.length} refs` : "evidence"}
             </span>
-            <span className="ml-auto text-[10px] text-muted-foreground">{axNodes.length} refs</span>
           </div>
 
+          <div
+            className={
+              rightTab === "ax"
+                ? "flex min-h-0 flex-1 flex-col"
+                : "hidden"
+            }
+          >
           {gaps && !gaps.error && (
             <div className="border-b border-border bg-card/20 px-3 py-2">
               <div className="flex items-center justify-between gap-2">
@@ -932,6 +966,13 @@ export function AgentBrowserPane() {
               Rows select a ref; the icon clicks it. Type + ⏎ submits.
             </p>
           </div>
+          </div>
+
+          {rightTab === "receipts" && (
+            <div className="min-h-0 flex-1 overflow-auto">
+              <SessionReceiptsPanel sessionId={sessionId} />
+            </div>
+          )}
         </div>
       </div>
 

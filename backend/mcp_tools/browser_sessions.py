@@ -440,16 +440,20 @@ async def browser_session_receipts(session_id: str,
 
 
 async def browser_session_evidence(session_id: str,
-                                   include_payload: bool = False) -> str:
+                                   include_payload: bool = False,
+                                   anchor: bool = False) -> str:
     """
     Sign a session's full append-only receipt chain into an Ed25519 evidence
     bundle and verify it (signature, payload hash, chain from genesis and
     Merkle root). The bundle is saved by the engine; use the standalone
-    verifier for an independent check.
+    verifier for an independent check. Set ``anchor=true`` to also anchor the
+    payload hash through MeshPay (Solana memo if configured, otherwise an
+    explicitly labelled offline mock record).
 
     Args:
         session_id: Session id
         include_payload: Include the full signed bundle JSON in the reply
+        anchor: Also anchor the payload hash after signing
     """
     import json as _json
 
@@ -466,6 +470,28 @@ async def browser_session_evidence(session_id: str,
     except Exception as exc:  # malformed bundle must not crash the renderer
         verdict = {"valid": False, "reason": f"{type(exc).__name__}: {exc}"}
     subject = result.get("subject") if isinstance(result.get("subject"), dict) else {}
+    anchor_result = None
+    if anchor:
+        anchored = await _shared.call_engine(
+            "POST", f"/browser/sessions/{session_id}/evidence/anchor", {},
+            timeout=120.0,
+        )
+        if "error" in anchored:
+            await_anchor_error = f"Anchor failed: {anchored['error']}"
+        else:
+            await_anchor_error = ""
+            anchor_result = anchored
+            if anchored.get("bundle"):
+                result = anchored["bundle"]
+                try:
+                    verdict = verify_bundle(result)
+                except Exception as exc:
+                    verdict = {
+                        "valid": False,
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    }
+    else:
+        await_anchor_error = ""
     lines = [
         f"# Browser session evidence — id={result.get('id', '?')}",
         f"kind: {result.get('kind', '?')} · algorithm: {result.get('algorithm', '?')}",
@@ -481,6 +507,23 @@ async def browser_session_evidence(session_id: str,
         + (f" ({verdict.get('reason')})" if verdict.get("reason") else ""),
         "independent check: `python scripts/verify_evidence_bundle.py bundle.json`",
     ]
+    if anchor_result:
+        lines.extend([
+            f"anchor: transport={anchor_result.get('transport')} "
+            f"cluster={anchor_result.get('cluster')} "
+            f"bundle={anchor_result.get('bundle_id')}",
+            f"anchor signature: `{anchor_result.get('signature')}`",
+            f"payload_hash: `{anchor_result.get('payload_hash')}`",
+        ])
+        if anchor_result.get("explorer_url"):
+            lines.append(f"explorer: {anchor_result['explorer_url']}")
+        elif anchor_result.get("transport") == "mock":
+            lines.append(
+                "note: offline mock anchor (no external chain transaction); "
+                "configure JAMBU_MESHPAY_CLUSTER/RPC/keypair for Solana"
+            )
+    elif await_anchor_error:
+        lines.append(await_anchor_error)
     if include_payload:
         lines.append("\n```json\n" + _json.dumps(result, indent=1) + "\n```")
     else:

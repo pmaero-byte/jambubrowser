@@ -2952,3 +2952,57 @@ Evidence bundles can be created over REST/MCP but there is still no external
 timestamp/SIEM anchor or receipts UI. Real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance, and live-service secrets
 remain unset (live lane skips).
+
+## 43. Receipts/evidence UI + anchoring flow and default 12-tool core MCP profile (19 December 2026)
+
+**What was added.**
+
+- **Evidence + anchoring backend flow.** `anchor_saved_bundle()` is now shared
+  by the existing `/evidence/anchor` route (same 404/409/502/response contract)
+  and new browser-session routes: `GET /browser/sessions/{id}/evidence`
+  returns the latest signed bundle with verification + anchor fields, and
+  `POST /browser/sessions/{id}/evidence/anchor` anchors the latest (or
+  requested) bundle after verifying it belongs to that session (403 mismatch,
+  409 already anchored, 404 no evidence, 502 transport failure). Signing
+  records `last_evidence_bundle_id` and returns `verification`.
+  `browser_session_evidence(..., anchor=true)` signs then anchors over MCP.
+  Anchoring uses MeshPay's configured transport: Solana memo when
+  `JAMBU_MESHPAY_CLUSTER` + keypair (and `solders`) are configured; otherwise
+  the offline mock transport (`transport="mock"`, no explorer URL), honestly
+  labelled as not an external chain transaction.
+- **Receipts & evidence UI.** New `SessionReceiptsPanel.tsx` mounted under an
+  AX tree / Receipts tab in the Agent Browser pane: shows chain valid status,
+  genesis/head/Merkle root, latest receipt steps, signs Ed25519 bundles,
+  anchors payload hashes, renders transport/cluster/signature and external
+  Solana explorer link, and labels mock anchors clearly. Vitest covers the
+  sign→anchor mock flow and Solana explorer rendering.
+- **Default core profile.** `JAMBU_MCP_PROFILE` now defaults to `core`
+  (12 tools) in `mcp_server.py`, `mcp_http.active_profile()` and the
+  `bin/jambubrowser-mcp` launcher; unknown values fail closed to `core`.
+  `full` (60 tools), `curated` (59) and `developer` (8) remain explicit
+  opt-ins. `tools/mcp/generate_docs.py` explicitly requests `full` so
+  `docs/MCP_TOOLS.md` documents the complete registry. `tests/conftest.py`
+  opts legacy suites into `full`; new reload/server-card tests pin
+  unset→core (12 tools), active card profile, and unknown→core, while existing
+  full/curated/developer suites remain green.
+- **Local evidence.** Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3287 passed, 18 skipped, 0 failed** in 140.90 s. Frontend:
+  **515 passed** in 51 files, `tsc --noEmit` clean, ESLint 0 errors, Vite
+  build success. `tests/test_code_health.py` + `tools/code_health.py
+  --baseline docs/code_health_baseline.json` pass (silent except removed).
+  Ruff clean on changed files. Docs updated: README, BROWSER_SESSIONS,
+  EVIDENCE, MCP_REMOTE, DEVELOPER_GUIDE, LOCAL_AGENTS, generated
+  MCP_TOOLS.md, CHANGELOG and this section.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** The default `core` profile intentionally hides the
+research/mesh/browser-testing tools unless `JAMBU_MCP_PROFILE=full` (or
+`curated`/`developer`) is set; compatibility is covered by profile/card tests
+and not a live migration of third-party clients. Anchoring defaults to the
+offline mock transport: a real external Solana transaction requires
+`JAMBU_MESHPAY_CLUSTER` + funded keypair + `solders` and was not executed
+live. There is still no SIEM/receipts archive export or team mandate UI.
+Signed approvals remain opt-in; real-model `browser_task` pass@1 remains
+blocked by provider HTTP 402 insufficient balance and live-service tests skip
+without repository secrets.

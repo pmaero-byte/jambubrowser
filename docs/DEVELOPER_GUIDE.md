@@ -239,7 +239,7 @@ SEARXNG_URL=http://localhost:8888/search
 # Pending flow: refusal returns session_id + pending_approval; GET /browser/sessions/$SID/approvals/pending
 #               then POST .../approvals/pending (same admin header) issues a token for that exact action;
 #               desktop Agent Browser pane shows the per-action approval card for this flow.
-# MCP tool profile: JAMBU_MCP_PROFILE=core gives the 12-tool external-agent surface (full default 60 tools).
+# MCP tool profile: JAMBU_MCP_PROFILE=core (default) gives the 12-tool external-agent surface (full=60, curated=59).
 
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis

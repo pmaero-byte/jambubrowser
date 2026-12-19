@@ -172,7 +172,7 @@ class TestToolProfile:
             names = {t.name for t in full.mcp._tool_manager.list_tools()}
             assert "execute_tool" in names
             assert len(names) == 60
-            os.environ.pop("JAMBU_MCP_PROFILE", None)
+            os.environ["JAMBU_MCP_PROFILE"] = "full"
 
     def test_developer_profile_keeps_only_high_level_tools(self):
         try:
@@ -185,7 +185,7 @@ class TestToolProfile:
             assert len(names) == 8
         finally:
             self._reload("full")
-            os.environ.pop("JAMBU_MCP_PROFILE", None)
+            os.environ["JAMBU_MCP_PROFILE"] = "full"
 
     def test_core_profile_is_twelve_tools_and_restores(self):
         try:
@@ -200,7 +200,27 @@ class TestToolProfile:
         finally:
             full = self._reload("full")
             assert len(full.mcp._tool_manager.list_tools()) == 60
-            os.environ.pop("JAMBU_MCP_PROFILE", None)
+            os.environ["JAMBU_MCP_PROFILE"] = "full"
+
+    def test_unset_profile_defaults_to_core_and_card_reports_it(self, monkeypatch):
+        monkeypatch.delenv("JAMBU_MCP_PROFILE", raising=False)
+        try:
+            default = importlib.reload(__import__("backend.mcp_server", fromlist=["mcp"]))
+            names = {t.name for t in default.mcp._tool_manager.list_tools()}
+            assert names == default.CORE_TOOLS
+            assert len(names) == 12
+            from backend.mcp_http import active_profile, server_card
+
+            assert active_profile() == "core"
+            card = server_card()
+            assert card["tools"]["count"] == 12
+            assert card["profiles"]["active"] == "core"
+            assert "core" in card["profiles"]["available"]
+            monkeypatch.setenv("JAMBU_MCP_PROFILE", "typo-unknown")
+            assert active_profile() == "core"
+        finally:
+            os.environ["JAMBU_MCP_PROFILE"] = "full"
+            importlib.reload(__import__("backend.mcp_server", fromlist=["mcp"]))
 
 
 class TestRegistryManifest:

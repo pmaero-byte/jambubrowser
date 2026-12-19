@@ -900,10 +900,18 @@ async def set_takeover(session_id: str, req: TakeoverRequest):
     return {"session_id": session_id, "human_takeover": session.human_takeover}
 
 
+class SessionEvidenceAnchorRequest(BaseModel):
+    bundle_id: Optional[int] = None
+
+
 @router.post("/{session_id}/evidence")
 async def session_evidence(session_id: str):
     """Sign the session's receipt log into a verifiable evidence bundle."""
-    from backend.decentralized.evidence import build_bundle, save_bundle
+    from backend.decentralized.evidence import (
+        build_bundle,
+        save_bundle,
+        verify_bundle,
+    )
 
     session = _get(session_id)
     receipt_log = session.receipts()
@@ -926,7 +934,85 @@ async def session_evidence(session_id: str):
         },
         receipt_log,
     )
-    return save_bundle(bundle)
+    saved = save_bundle(bundle)
+    session.last_evidence_bundle_id = saved["id"]
+    saved["verification"] = verify_bundle(saved)
+    return saved
+
+
+@router.get("/{session_id}/evidence")
+async def latest_session_evidence(session_id: str):
+    """Return the latest signed evidence bundle for this session, if any."""
+    from backend.decentralized.evidence import get_bundle, verify_bundle
+
+    session = _get(session_id)
+    bundle_id = getattr(session, "last_evidence_bundle_id", None)
+    if bundle_id is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"reason": "no_evidence",
+                    "message": "no evidence bundle signed for this session yet"},
+        )
+    bundle = get_bundle(bundle_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="bundle not found")
+    bundle["verification"] = verify_bundle(bundle)
+    return bundle
+
+
+@router.post("/{session_id}/evidence/anchor")
+async def anchor_session_evidence(
+    session_id: str, req: Optional[SessionEvidenceAnchorRequest] = None,
+):
+    """Anchor the session's latest (or explicit) evidence payload hash.
+
+    Uses MeshPay's configured transport: Solana memo when a cluster/keypair
+    is configured, otherwise a labelled offline mock record.
+    """
+    from backend.decentralized.evidence import (
+        EvidenceAnchorError,
+        anchor_saved_bundle,
+        get_bundle,
+        verify_bundle,
+    )
+
+    session = _get(session_id)
+    bundle_id = req.bundle_id if req is not None else None
+    if bundle_id is None:
+        bundle_id = getattr(session, "last_evidence_bundle_id", None)
+    if bundle_id is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"reason": "no_evidence",
+                    "message": "sign an evidence bundle before anchoring"},
+        )
+    bundle = get_bundle(bundle_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="bundle not found")
+    subject = bundle.get("subject") if isinstance(bundle.get("subject"), dict) else {}
+    owner = subject.get("session_id")
+    if owner != session.id:
+        raise HTTPException(
+            status_code=403,
+            detail={"reason": "evidence_session_mismatch",
+                    "message": "bundle belongs to a different browser session"},
+        )
+    try:
+        anchor = await anchor_saved_bundle(bundle_id)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="bundle not found")
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail="bundle already anchored")
+    except EvidenceAnchorError as exc:
+        raise HTTPException(status_code=502, detail=f"anchor failed: {exc}")
+    updated = get_bundle(bundle_id)
+    if updated is not None:
+        updated["verification"] = verify_bundle(updated)
+    return {
+        **anchor,
+        "anchored": True,
+        "bundle": updated,
+    }
 
 
 

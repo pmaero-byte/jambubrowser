@@ -336,6 +336,48 @@ def record_anchor(bundle_id: int, record) -> None:
         conn.commit()
 
 
+class EvidenceAnchorError(RuntimeError):
+    """Anchoring a saved bundle failed (transport/keypair/RPC error)."""
+
+
+async def anchor_saved_bundle(bundle_id: int) -> dict:
+    """Anchor a saved bundle's payload hash and persist the anchor record.
+
+    Raises ``LookupError`` (missing bundle), ``FileExistsError`` (already
+    anchored) or :class:`EvidenceAnchorError` (transport failure). The record's
+    ``transport`` is ``mock`` only when MeshPay is configured for mock; a
+    Solana request never silently downgrades.
+    """
+    bundle = get_bundle(bundle_id)
+    if bundle is None:
+        raise LookupError(f"bundle not found: {bundle_id}")
+    if bundle.get("anchor_signature"):
+        raise FileExistsError("bundle already anchored")
+    from backend.decentralized.meshpay import MeshPayConfig, anchor_root, explorer_url
+
+    cfg = MeshPayConfig.from_env()
+    try:
+        record = await anchor_root(
+            root=bundle["payload_hash"],
+            epoch=bundle["id"],
+            receipts=1,
+            cluster=cfg.cluster,
+            rpc_url=cfg.rpc_url,
+            keypair_path=cfg.keypair or None,
+        )
+    except Exception as exc:
+        raise EvidenceAnchorError(str(exc)) from exc
+    record_anchor(bundle["id"], record)
+    return {
+        "bundle_id": bundle["id"],
+        "payload_hash": bundle["payload_hash"],
+        "signature": record.signature,
+        "cluster": record.cluster,
+        "transport": record.transport,
+        "explorer_url": explorer_url(record.signature, record.cluster),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Bundle sources
 # ---------------------------------------------------------------------------

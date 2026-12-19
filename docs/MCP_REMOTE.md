@@ -1,9 +1,11 @@
 # Remote MCP — Streamable HTTP, MCP 2026-07-28 and OAuth 2.1 binding
 
 `backend/mcp_server.py` is the stdio server for local installs (Claude
-Desktop, Cursor). `backend/mcp_http.py` exposes the same **60 tools** over
+Desktop, Cursor). `backend/mcp_http.py` exposes the same registry over
 **Streamable HTTP** with token/OAuth auth, plus cacheable MCP resources, the
-official Tasks extension and the **2026-07-28 protocol revision**.
+official Tasks extension and the **2026-07-28 protocol revision**. The default
+`JAMBU_MCP_PROFILE=core` serves the 12-tool agent surface; a process started
+with `JAMBU_MCP_PROFILE=full` exposes all **60 tools**.
 
 Two protocol eras are served on the same endpoint:
 
@@ -139,7 +141,8 @@ through the existing session rails:
   receipt detail).
 - MCP tool `browser_session_webmcp(session_id, action="list"|"call", name,
   arguments, approve)` renders the tool catalog or call result for an agent.
-  `tools/list` now contains **60 tools** (curated 59, core 12, developer 8).
+  `tools/list` contains **60 tools** in the `full` profile (default `core` 12,
+  curated 59, developer 8).
 - Browser-session authority and evidence: `browser_session_act` accepts
   `approval_token` for optional signed one-time operator approvals
   (`JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1` disables the boolean `approve`
@@ -148,7 +151,12 @@ through the existing session rails:
   accepts `full=true` and renders `chain_valid`, `verified_from_genesis`,
   genesis/head and Merkle root; the chain is append-only from genesis and the
   standalone evidence verifier replays every hash/link/anchor.
-  `browser_session_evidence` signs and verifies the bundle over MCP;
+  `browser_session_evidence` signs and verifies the bundle over MCP (with
+  optional `anchor=true` to anchor the payload hash through MeshPay's
+  configured transport); `GET /browser/sessions/{id}/evidence` returns the
+  latest signed bundle and `POST /browser/sessions/{id}/evidence/anchor`
+  anchors it (Solana memo when configured, else an explicitly labelled mock
+  record);
   `GET/POST /browser/sessions/{id}/approvals/pending` expose/tokenize the exact
   last blocked action (the Agent Browser pane renders it as an approval card),
   `browser_task` keeps the session open on approval refusal and can resume with
@@ -814,7 +822,7 @@ optional upstream OIDC federation):
 | Variable | Purpose |
 |---|---|
 | `JAMBU_MCP_TOKEN` | Static bearer token (unrestricted); also used as stdio/testing credential |
-| `JAMBU_MCP_PROFILE` | `full` (default), `curated`, `core` (12 tools), `developer` |
+| `JAMBU_MCP_PROFILE` | `core` (default; 12 tools), `full` (all 60), `curated` (59), `developer` (8) |
 | `JAMBU_MCP_PUBLIC_URL` | Public origin (Server Card URLs, OAuth metadata, default resource URI) |
 | `JAMBU_MCP_RESOURCE_URI` | Canonical OAuth resource/audience URI (default `<public-url>/mcp`) |
 | `JAMBU_MCP_ISSUER` / `JAMBU_MCP_AUTH_SERVER` | Companion authorization server issuer identifier |
@@ -981,27 +989,28 @@ with body `params._meta`:
 
 ## Tool profiles
 
-`JAMBU_MCP_PROFILE` (default `full`):
+`JAMBU_MCP_PROFILE` (default `core`):
 
-- `full` — all 60 tools.
-- `curated` — 59 tools; drops `execute_tool` (arbitrary saved-tool
-  execution) so remote callers must opt in explicitly to that capability.
-  Curated also keeps the surface compact for better tool selection.
-- `core` — 12 tools; the stable external-agent contract:
+- `core` — 12 tools; the stable default external-agent contract:
   `browser_session_open`, `browser_session_snapshot`, `browser_session_act`,
   `browser_session_act_batch`, `browser_session_navigate`,
   `browser_session_receipts`, `browser_session_evidence`,
   `browser_session_close`, `browser_task`, `browser_test_flow`,
   `browser_test_plan`, `check_engine_health`.
+- `full` — all 60 tools (operator opt-in for the complete research/mesh/browser
+  surface).
+- `curated` — 59 tools; drops `execute_tool` (arbitrary saved-tool
+  execution) so remote callers must opt in explicitly to that capability.
 - `developer` — 8 tools; keeps only the high-level browser-testing verbs
   (`browser_task`, `browser_test_*`, `browser_session_run`,
   `browser_export_playwright`, `browser_import_playwright`,
   `check_engine_health`) so an agent pays the smallest selection cost.
 
-The exact membership lives in `CURATED_EXCLUDES` / `CORE_TOOLS` /
-`DEVELOPER_TOOLS` in `backend/mcp_server.py` (the profile filter; the tools
-themselves are in `backend/mcp_tools/`); `tests/test_mcp_docs_generator.py`
-keeps the counts above in sync with the registry.
+Unknown profile values fail closed to `core`. The exact membership lives in
+`CURATED_EXCLUDES` / `CORE_TOOLS` / `DEVELOPER_TOOLS` in
+`backend/mcp_server.py` (the profile filter; the tools themselves are in
+`backend/mcp_tools/`); `tests/test_mcp_docs_generator.py` keeps the counts
+above in sync with the registry.
 
 ## Discovery / registry
 

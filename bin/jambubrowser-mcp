@@ -22,7 +22,7 @@
 #   JAMBU_ENGINE_URL     reuse a running engine (e.g. the macOS app's)
 #   JAMBU_API_KEY        engine API key forwarded as Bearer to guarded
 #                        routes (needed when JAMBU_WEBDATA_AUTH=required)
-#   JAMBU_MCP_PROFILE    full (default) | curated | developer
+#   JAMBU_MCP_PROFILE    core (default) | full | curated | developer
 #   JAMBU_DB_PATH        engine DB (launcher default: ~/.jambubrowser/rag_data.db)
 #   JAMBU_VAULT_KEY      vault key (else the engine prompts/fails closed)
 #   JAMBU_LLM_PROVIDER   auto|ollama|mlx|anthropic|openai|minimax|mock (default auto)
@@ -125,5 +125,5 @@ fi
 export JAMBU_ENGINE_URL="$ENGINE_URL"
 
 # --- hand stdio to the MCP server -------------------------------------------
-log "serving ${JAMBU_MCP_PROFILE:-full} profile; engine=$ENGINE_URL"
+log "serving ${JAMBU_MCP_PROFILE:-core} profile; engine=$ENGINE_URL"
 exec "$PYTHON" -m backend.mcp_server

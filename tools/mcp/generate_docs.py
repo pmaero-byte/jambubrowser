@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import os
 import sys
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -42,6 +43,9 @@ def _import_mcp_server():
     # root — add the root so `backend` resolves no matter how we're invoked.
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
+    # The generator documents the complete registry (the runtime default
+    # profile is `core`; full is explicitly requested here).
+    os.environ.setdefault("JAMBU_MCP_PROFILE", "full")
     from backend import mcp_server  # noqa: F401
     return mcp_server
 

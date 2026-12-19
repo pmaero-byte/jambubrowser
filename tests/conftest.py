@@ -25,6 +25,9 @@ os.environ.setdefault("JAMBU_SKIP_NETWORK_TESTS", "1")
 # URLs and mock transports, so they opt into the online mode explicitly; the
 # egress policy has its own tests that reset the mode and assert the default.
 os.environ.setdefault("JAMBU_EGRESS_MODE", "online")
+# Tests exercise the complete MCP tool registry; the shipped default profile is
+# `core` and is covered explicitly by profile-reload/subprocess tests.
+os.environ.setdefault("JAMBU_MCP_PROFILE", "full")
 
 
 @pytest.fixture(autouse=True)

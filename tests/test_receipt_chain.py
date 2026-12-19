@@ -250,3 +250,26 @@ def test_mcp_evidence_tool_signs_verifies_and_renders_bundle(monkeypatch):
     full = _run(browser_session_evidence("bs-chain", include_payload=True))
     assert '"kind": "browser_session"' in full
     assert "include_payload=true" not in full
+
+    async def fake_anchor(method, path, data=None, timeout=None):
+        calls.append((method, path, data))
+        if path.endswith("/evidence"):
+            return bundle
+        return {
+            "bundle_id": 42,
+            "payload_hash": bundle["payload_hash"],
+            "signature": "mock:anchor-sig",
+            "cluster": "mock",
+            "transport": "mock",
+            "explorer_url": "",
+            "anchored": True,
+            "bundle": {**bundle, "anchored": True,
+                       "anchor_signature": "mock:anchor-sig"},
+        }
+
+    calls.clear()
+    monkeypatch.setattr(_shared, "call_engine", fake_anchor)
+    anchored = _run(browser_session_evidence("bs-chain", anchor=True))
+    assert calls[-1][1] == "/browser/sessions/bs-chain/evidence/anchor"
+    assert "anchor: transport=mock cluster=mock" in anchored
+    assert "offline mock anchor" in anchored

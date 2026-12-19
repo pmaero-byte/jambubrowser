@@ -4,6 +4,52 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Receipts/evidence UI + anchoring flow and 12-tool core MCP default (19 December 2026)
+
+- **Browser-session evidence + anchoring flow
+  (`backend/decentralized/evidence.py`, `backend/routes/browser_sessions.py`,
+  `backend/mcp_tools/browser_sessions.py`).** Extracted
+  `anchor_saved_bundle()` (shared by `/evidence/anchor` without changing its
+  responses) and added `GET /browser/sessions/{id}/evidence` (latest signed
+  bundle + verification/anchor fields) and
+  `POST /browser/sessions/{id}/evidence/anchor` (anchors the latest or named
+  bundle after checking session ownership; 403 mismatch, 409 already anchored,
+  404 no evidence, 502 transport failure). `POST /browser/sessions/{id}/evidence`
+  now records the latest bundle id and returns verification; MCP
+  `browser_session_evidence(..., anchor=true)` signs then anchors. Anchoring
+  uses MeshPay's configured transport: Solana memo when
+  `JAMBU_MESHPAY_CLUSTER` + keypair are configured, otherwise an explicitly
+  labelled offline mock record (`transport="mock"`, no explorer URL).
+- **Receipts & evidence UI tab
+  (`browser-app/src/components/agentbrowser/SessionReceiptsPanel.tsx`,
+  `AgentBrowserPane.tsx`).** The Agent Browser pane now has AX tree / Receipts
+  tabs. The Receipts tab shows chain valid/invalid, genesis/head/Merkle root,
+  step receipts (latest 20), signs an Ed25519 bundle, anchors its payload hash,
+  renders transport/cluster/signature/explorer link, and clearly labels mock
+  anchors as offline (no external chain transaction). Component tests cover
+  sign → anchor mock flow and Solana explorer link rendering.
+- **12-tool core MCP profile is now the default
+  (`backend/mcp_server.py`, `backend/mcp_http.py`, `bin/jambubrowser-mcp`,
+  `tools/mcp/generate_docs.py`).** Unset `JAMBU_MCP_PROFILE` now serves the
+  12-tool `core` surface (open/snapshot/act/act_batch/navigate/receipts/
+  evidence/close + browser_task/test_flow/test_plan/health); unknown profile
+  names fail closed to `core`. `full` (60 tools), `curated` (59) and
+  `developer` (8) remain explicit opt-ins; the docs generator explicitly
+  requests `full` so `docs/MCP_TOOLS.md` documents the complete registry.
+  Tests set the full profile in `tests/conftest.py` for legacy suites and add
+  default-profile compatibility tests (`unset -> core`, server card active
+  `core`, 12 tools) plus existing full/curated/developer reload suites.
+- **Tests + local evidence.** New `SessionReceiptsPanel.test.tsx` (2 tests) +
+  `sessionUtils.test.ts` (19); full frontend **515 passed** / 51 files,
+  `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Backend adds
+  session evidence latest/anchor tests, MCP anchor-path coverage, and default
+  core profile/card tests: full suite (excl. live e2e/real-LLM/search/socks)
+  **3287 passed, 18 skipped, 0 failed** in 140.90 s. Ruff clean on changed
+  files; code-health baseline no regressions (fixed one silent except). Docs
+  updated in `README.md`, `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`,
+  `docs/MCP_REMOTE.md`, `docs/DEVELOPER_GUIDE.md`, `docs/LOCAL_AGENTS.md`,
+  `docs/MCP_TOOLS.md` (regenerated) and `docs/BENCHMARK_REPORT_2026.md` §43.
+
 ### Added — Approval pending/UI/resume flow, MCP evidence tool, WebMCP tokens, and 12-tool core profile (19 December 2026)
 
 - **Pending approval API + Agent Browser approval card

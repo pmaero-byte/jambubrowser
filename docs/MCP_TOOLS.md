@@ -229,7 +229,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_evidence(session_id: str, include_payload: bool = False)
+browser_session_evidence(session_id: str, include_payload: bool = False, anchor: bool = False)
 ```
 
 **Description**
@@ -237,11 +237,14 @@ browser_session_evidence(session_id: str, include_payload: bool = False)
 Sign a session's full append-only receipt chain into an Ed25519 evidence
 bundle and verify it (signature, payload hash, chain from genesis and
 Merkle root). The bundle is saved by the engine; use the standalone
-verifier for an independent check.
+verifier for an independent check. Set ``anchor=true`` to also anchor the
+payload hash through MeshPay (Solana memo if configured, otherwise an
+explicitly labelled offline mock record).
 
 Args:
     session_id: Session id
     include_payload: Include the full signed bundle JSON in the reply
+    anchor: Also anchor the payload hash after signing
 
 ### `browser_session_fallback`
 

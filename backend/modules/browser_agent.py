@@ -521,6 +521,7 @@ class BrowserAgentSession:
         # kept server-side so /approvals/pending can issue a bound token.
         self.pending_approval: Optional[dict] = None
         self._pending_operation: Optional[dict] = None
+        self.last_evidence_bundle_id: Optional[int] = None
 
     # -- helpers -------------------------------------------------------------
 

@@ -91,18 +91,18 @@ DEFAULT_DESCRIPTION = (
 # ---------------------------------------------------------------------------
 
 def active_profile() -> str:
-    """``JAMBU_MCP_PROFILE`` = full (default) | curated | core | developer.
+    """``JAMBU_MCP_PROFILE`` = core (default) | full | curated | developer.
 
-    Curated keeps the surface compact for better tool selection and drops
-    the arbitrary-execution tool (``execute_tool``), which remote callers
-    should opt into explicitly via ``full``. ``core`` is the 12-tool minimum
-    surface for agents that want a tiny stable contract; ``developer`` is the
-    8-tool flow-authoring/execution surface.
+    ``core`` is the 12-tool minimum surface for agents (the safe default).
+    ``curated`` drops ``execute_tool`` from the full surface; ``full`` exposes
+    all 60 tools for operator workflows that explicitly opt in; ``developer``
+    is the 8-tool flow-authoring/execution surface. Unknown values fail
+    closed to ``core``.
     """
-    profile = (os.environ.get("JAMBU_MCP_PROFILE") or "full").strip().lower()
+    profile = (os.environ.get("JAMBU_MCP_PROFILE") or "core").strip().lower()
     if profile in ("full", "curated", "core", "developer"):
         return profile
-    return "full"
+    return "core"
 
 
 # ---------------------------------------------------------------------------

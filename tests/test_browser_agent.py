@@ -487,6 +487,66 @@ class TestRoutes:
         closed = client.delete(f"/browser/sessions/{sid}")
         assert closed.status_code == 200
 
+    def test_browser_session_evidence_latest_and_anchor_flow(
+        self, client, monkeypatch,
+    ):
+        monkeypatch.setenv("JAMBU_EVIDENCE_KEY", "44" * 32)
+        monkeypatch.delenv("JAMBU_MESHPAY_CLUSTER", raising=False)
+        session = self._install_session(monkeypatch)
+        seed_elements(session.page)
+        sid = session.id
+        assert client.get(f"/browser/sessions/{sid}/evidence").status_code == 404
+        assert client.post(f"/browser/sessions/{sid}/evidence/anchor").status_code == 404
+
+        client.get(f"/browser/sessions/{sid}/snapshot")
+        signed = client.post(f"/browser/sessions/{sid}/evidence")
+        assert signed.status_code == 200, signed.text
+        bundle = signed.json()
+        assert bundle["kind"] == "browser_session"
+        assert bundle["verification"]["valid"] is True
+        assert bundle["verification"]["checks"]["receipt_chain"] is True
+        bid = bundle["id"]
+        latest = client.get(f"/browser/sessions/{sid}/evidence")
+        assert latest.status_code == 200
+        assert latest.json()["id"] == bid
+        assert latest.json()["verification"]["valid"] is True
+
+        anchored = client.post(
+            f"/browser/sessions/{sid}/evidence/anchor",
+            json={"bundle_id": bid},
+        )
+        assert anchored.status_code == 200, anchored.text
+        body = anchored.json()
+        assert body["anchored"] is True
+        assert body["transport"] == "mock" and body["cluster"] == "mock"
+        assert body["signature"].startswith("mock:")
+        assert body["explorer_url"] == ""
+        assert body["bundle"]["anchored"] is True
+        assert body["bundle"]["verification"]["valid"] is True
+        assert body["bundle"]["anchor_signature"] == body["signature"]
+
+        again = client.post(
+            f"/browser/sessions/{sid}/evidence/anchor",
+            json={"bundle_id": bid},
+        )
+        assert again.status_code == 409
+
+        # A bundle from a different session cannot be anchored through this rail.
+        session.page.clicks.clear()
+        client.post(f"/browser/sessions/{sid}/navigate", json={"url": "https://example.com/"})
+        fresh = client.post(f"/browser/sessions/{sid}/evidence").json()
+        from backend.modules import browser_agent as ba
+
+        other = self._install_session(monkeypatch)
+        other.id = "bs-other"
+        ba.get_browser_agent_service()._sessions[other.id] = other
+        matched = client.post(
+            f"/browser/sessions/{other.id}/evidence/anchor",
+            json={"bundle_id": fresh["id"]},
+        )
+        assert matched.status_code == 403
+        assert matched.json()["detail"]["reason"] == "evidence_session_mismatch"
+
     def test_unknown_session_is_404(self, client):
         assert client.get("/browser/sessions/nope").status_code == 404
         assert client.get("/browser/sessions/nope/snapshot").status_code == 404
