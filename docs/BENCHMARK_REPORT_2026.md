@@ -3570,8 +3570,23 @@ balance.
   `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs generator
   rewrote `docs/MCP_TOOLS.md` (60 tools, titles/annotations); code-health
   baseline no regressions; Ruff clean on new/changed logic files.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `61edff8`, temporary draft PR
+  [#29](https://github.com/pmaero-byte/jambubrowser/pull/29), closed after
+  recording evidence).**
+  - `test` run
+    [50548437483](https://github.com/pmaero-byte/jambubrowser/actions/runs/50548437483)
+    — **all 8 jobs success**: Browser agent + live Chromium **594 passed** in
+    31.30 s; Frontend **522 tests** / 53 files + typecheck/ESLint/build
+    success; Linux kernel egress **9 passed, 1 skipped** in 1.62 s + OAuth
+    **79 passed** in 40.38 s; backend integration **27 passed** in 2.84 s;
+    Python 3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50548437493](https://github.com/pmaero-byte/jambubrowser/actions/runs/50548437493)
+    — **success**.
+  - `Live service integrations` run
+    [50548437521](https://github.com/pmaero-byte/jambubrowser/actions/runs/50548437521)
+    — **success with 5 env-gated skips** (external JWKS/S3/Redis/KMS/CAPTCHA
+    secrets unset).
 
 **Remaining limits.** Tool annotations are hints only (clients may ignore
 them; engine enforcement remains allowlists/approvals/mandates); a few

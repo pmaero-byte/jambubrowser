@@ -44,8 +44,19 @@ All notable changes to Jambubrowser.
   (60 tools; titles + annotations); code-health baseline no regressions; Ruff
   clean on new/changed files. Docs updated README, SECURITY, BROWSER_SESSIONS,
   MCP_REMOTE and `docs/BENCHMARK_REPORT_2026.md` §51.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions at commit `61edff8` (`test` run
+  [50548437483](https://github.com/pmaero-byte/jambubrowser/actions/runs/50548437483))
+  passed **all 8 jobs**: Browser agent + live Chromium **594 passed** in
+  31.30 s; Frontend **522 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.62 s + OAuth **79 passed** in
+  40.38 s; backend integration **27 passed** in 2.84 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50548437493](https://github.com/pmaero-byte/jambubrowser/actions/runs/50548437493)
+  success; `Live service integrations` run
+  [50548437521](https://github.com/pmaero-byte/jambubrowser/actions/runs/50548437521)
+  success with 5 env-gated skips (temporary draft PR
+  [#29](https://github.com/pmaero-byte/jambubrowser/pull/29) closed after
+  recording evidence).
 
 ### Added — Persistent Ed25519 key/JWKS cache and env-gated live JWKS/S3 lane (20 December 2026)
 
