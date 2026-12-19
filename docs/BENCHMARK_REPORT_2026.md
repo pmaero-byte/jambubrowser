@@ -3463,3 +3463,58 @@ mock transport; live Solana needs `JAMBU_MESHPAY_CLUSTER` + funded keypair +
 `solders`. Real-model `browser_task` pass@1 remains blocked by provider HTTP
 402 insufficient balance; live Redis/AWS KMS/CAPTCHA tests skip without
 repository secrets.
+
+## 50. Persistent Ed25519 key/JWKS cache and env-gated live JWKS/S3 lane (20 December 2026)
+
+**What was added.**
+
+- **Persistent/shared Ed25519 key registry.** `provision_ed25519_actor_key()`
+  generates a missing per-user Ed25519 keypair and writes it into the shared
+  `JAMBU_MANDATE_ACTOR_KEYS_FILE` atomically (sibling lock file, temp file +
+  fsync + replace, mode 0600), preserving other entries; repeat calls are
+  idempotent and return public metadata. New admin-key route
+  `POST /browser/mandates/actor-keys` (409 outside `ed25519` mode, 422 invalid
+  email) provisions keys for processes sharing the file; responses never
+  include private keys.
+- **Persistent/shared JWKS cache.** `JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE`
+  persists URL JWKS entries `{url: {expires_at, jwks}}` with atomic 0600
+  writes. `load_jwks()` checks memory cache, then shared file cache, then
+  fetches; a simulated fresh process (cleared memory cache, network fetch
+  forbidden) verifies tokens from the file cache, and expired entries trigger
+  refetch/rewrite. Status exposes `keys_file`/`jwks_cache_file`.
+- **Env-gated live integration lane.** `tests/test_live_integrations.py` grows
+  from 3 to 5 tests; `.github/workflows/live-services.yml` passes new secrets/
+  vars:
+  - `test_live_jwks_idp_verification` (`JAMBU_LIVE_JWKS_URL`, optional issuer/
+    audience/algorithms/actor token): fetches real JWKS, verifies cache-file
+    persistence (0600) across cleared memory cache with network disabled, and
+    validates optional IdP token claims.
+  - `test_live_s3_object_lock_worm` (`JAMBU_LIVE_S3_WORM_BUCKET`, optional
+    prefix/region/endpoint/Object-Lock mode/retention + AWS creds + boto3):
+    writes real archive + attempt records through the S3 adapter and checks
+    ObjectLockMode/RetainUntilDate/metadata/checksum, WORM verification/status,
+    idempotent re-seal and conflict refusal.
+  Both skip cleanly with clear env-gate reasons when unconfigured.
+- **Tests + local evidence.** Expanded `tests/test_mandate_actor_auth.py` to
+  6 tests (persistent Ed25519 key file sharing/locking/idempotence/0600/route;
+  persistent JWKS file cache across cleared memory/expired refetch). Full
+  backend suite (excl. live e2e / real-LLM / search / socks): **3322 passed,
+  20 skipped, 0 failed** in 115.91 s (local skips include the 5 env-gated live
+  tests). Frontend **522 passed** in 53 files, `tsc --noEmit` clean, ESLint
+  0 errors, Vite build success. Docs generator wrote `docs/MCP_TOOLS.md` (60
+  tools full); code-health baseline no regressions; Ruff clean on new/changed
+  files. Live test code paths were additionally exercised locally: JWKS test
+  against a local HTTP JWKS server (1 passed) and S3 test against an in-memory
+  fake boto3 client (passed, 2 objects).
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Live JWKS/S3 tests require operator-supplied external
+endpoint/Object-Lock bucket/credentials and were not run against a real IdP or
+AWS account here; the S3 live test leaves immutable objects under a unique
+prefix for the configured retention period (use a dedicated bucket/lifecycle).
+Live Redis/AWS KMS/CAPTCHA tests remain env-gated and skipped without secrets.
+External anchoring still defaults to the mock transport; live Solana needs
+`JAMBU_MESHPAY_CLUSTER` + funded keypair + `solders`. Real-model
+`browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
+balance.

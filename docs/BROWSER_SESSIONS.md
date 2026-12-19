@@ -43,6 +43,7 @@ GET  /browser/receipts/worm/records?record_type=&limit= # immutable WORM archive
 POST /browser/receipts/worm/archives/{id}              # seal existing archive snapshot to WORM (idempotent)
 GET  /browser/mandates/actor-auth/status               # actor-auth mode/secret readiness/header (no secret)
 POST /browser/mandates/actor-tokens                    # mint signed actor token (admin key protected)
+POST /browser/mandates/actor-keys                      # provision persistent per-user Ed25519 key (admin key; ed25519 mode)
 GET/POST /browser/mandates                             # list / create capability-scoped team mandates (POST admin key)
 GET  /browser/mandates/{id}                            # mandate + live status/remaining actions + members
 POST /browser/mandates/{id}/revoke                     # revoke immediately (admin key or member role with revoke)
@@ -264,8 +265,10 @@ member with `revoke`. Actor authentication modes via
   user's private key (422 `mandate_actor_key_not_found` if unknown, 503 if no
   private key).
 - `jwks`: IdP-issued JWT tokens verified against
-  `JAMBU_MANDATE_ACTOR_JWKS_FILE`/`_JSON`/`_URL` (URL cache
-  `JAMBU_MANDATE_ACTOR_JWKS_CACHE_SECONDS` default 300), issuer
+  `JAMBU_MANDATE_ACTOR_JWKS_FILE`/`_JSON`/`_URL` (URL memory cache
+  `JAMBU_MANDATE_ACTOR_JWKS_CACHE_SECONDS` default 300 plus optional shared
+  persistent cache file `JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE`, 0600 atomic
+  replace, reused across processes/restarts), issuer
   `JAMBU_MANDATE_ACTOR_JWKS_ISSUER`, audience `JAMBU_MANDATE_ACTOR_JWKS_AUDIENCE`
   (default `jambu-mandate-actor`), algorithms
   `JAMBU_MANDATE_ACTOR_JWKS_ALGORITHMS` (default `RS256,ES256,EdDSA`); local

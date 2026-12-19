@@ -176,3 +176,159 @@ def test_live_captcha_siteverify_endpoint(monkeypatch):
     ).strip()
     if valid_token:
         assert cap.verify_captcha(verifier, valid_token) is True
+
+
+def test_live_jwks_idp_verification(monkeypatch, tmp_path):
+    """Fetch a real OIDC/JWKS document, verify cache persistence and token."""
+    url = (os.environ.get("JAMBU_LIVE_JWKS_URL") or "").strip()
+    if not url:
+        pytest.skip("set JAMBU_LIVE_JWKS_URL to a live OIDC/JWKS endpoint")
+    from backend.core import mandate_actor_auth as auth
+
+    issuer = (os.environ.get("JAMBU_LIVE_JWKS_ISSUER") or "").strip()
+    audience = (os.environ.get("JAMBU_LIVE_JWKS_AUDIENCE") or "").strip()
+    algorithms = (os.environ.get("JAMBU_LIVE_JWKS_ALGORITHMS") or "").strip()
+    token = (os.environ.get("JAMBU_LIVE_ACTOR_TOKEN") or "").strip()
+    cache_file = tmp_path / "live-jwks-cache.json"
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_AUTH", "jwks")
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_URL", url)
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE", str(cache_file))
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_JWKS_FILE", raising=False)
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_JWKS_JSON", raising=False)
+    if issuer:
+        monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_ISSUER", issuer)
+    if audience:
+        monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_AUDIENCE", audience)
+    else:
+        monkeypatch.delenv("JAMBU_MANDATE_ACTOR_JWKS_AUDIENCE", raising=False)
+    if algorithms:
+        monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_ALGORITHMS", algorithms)
+    auth._JWKS_CACHE.clear()
+    document = auth.load_jwks()
+    assert isinstance(document.get("keys"), list) and document["keys"]
+    assert any(isinstance(k, dict) and k.get("kty") for k in document["keys"])
+    assert cache_file.is_file()
+    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert url in cached and cached[url]["jwks"]["keys"]
+    assert cached[url]["expires_at"] > 0
+    if hasattr(os, "stat"):
+        assert os.stat(cache_file).st_mode & 0o077 == 0
+
+    # Simulate a fresh process: clear memory cache and forbid network; the
+    # persistent file cache must satisfy the next load.
+    auth._JWKS_CACHE.clear()
+
+    def fail_fetch(target):
+        raise AssertionError(f"expected persistent cache hit for {target}")
+
+    monkeypatch.setattr(auth, "_fetch_jwks_url", fail_fetch)
+    assert auth.load_jwks()["keys"] == document["keys"]
+
+    if token:
+        claims = auth.resolve_actor_claims(actor_token=token)
+        assert claims["mode"] == "jwks"
+        assert claims["actor"]
+
+
+def test_live_s3_object_lock_worm(tmp_path, monkeypatch):
+    """Write immutable archive/attempt records to a real S3 Object-Lock bucket."""
+    bucket = (os.environ.get("JAMBU_LIVE_S3_WORM_BUCKET") or "").strip()
+    if not bucket:
+        pytest.skip("set JAMBU_LIVE_S3_WORM_BUCKET to an Object-Lock-enabled S3 bucket")
+    try:
+        import boto3
+    except ImportError:
+        pytest.skip("install optional boto3 package to run live S3 WORM tests")
+    from backend.core import database
+    from backend.core import receipts_archive as archive
+    from backend.core import receipts_webhook as rw
+    from backend.core import receipts_worm as worm
+
+    base_prefix = (os.environ.get("JAMBU_LIVE_S3_WORM_PREFIX") or "jambu-live-worm").strip()
+    prefix = f"{base_prefix.strip('/')}/run-{uuid.uuid4().hex[:12]}"
+    region = (
+        os.environ.get("JAMBU_LIVE_S3_WORM_REGION")
+        or os.environ.get("AWS_REGION")
+        or os.environ.get("AWS_DEFAULT_REGION") or ""
+    ).strip()
+    endpoint = (
+        os.environ.get("JAMBU_LIVE_S3_WORM_ENDPOINT_URL")
+        or os.environ.get("AWS_ENDPOINT_URL") or ""
+    ).strip()
+    mode = (
+        os.environ.get("JAMBU_LIVE_S3_WORM_OBJECT_LOCK_MODE") or "GOVERNANCE"
+    ).strip().upper()
+    retention_days = (
+        os.environ.get("JAMBU_LIVE_S3_WORM_RETENTION_DAYS") or "1"
+    ).strip()
+    monkeypatch.setenv("JAMBU_RECEIPTS_WORM_BACKEND", "s3")
+    monkeypatch.setenv("JAMBU_RECEIPTS_WORM_S3_BUCKET", bucket)
+    monkeypatch.setenv("JAMBU_RECEIPTS_WORM_S3_PREFIX", prefix)
+    monkeypatch.setenv("JAMBU_RECEIPTS_WORM_S3_OBJECT_LOCK_MODE", mode)
+    monkeypatch.setenv("JAMBU_RECEIPTS_WORM_S3_RETENTION_DAYS", retention_days)
+    monkeypatch.setenv("JAMBU_RECEIPTS_WORM_REQUIRED", "1")
+    if region:
+        monkeypatch.setenv("JAMBU_RECEIPTS_WORM_S3_REGION", region)
+    else:
+        monkeypatch.delenv("JAMBU_RECEIPTS_WORM_S3_REGION", raising=False)
+    if endpoint:
+        monkeypatch.setenv("JAMBU_RECEIPTS_WORM_S3_ENDPOINT_URL", endpoint)
+    else:
+        monkeypatch.delenv("JAMBU_RECEIPTS_WORM_S3_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("JAMBU_RECEIPTS_WORM_S3_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("JAMBU_RECEIPTS_WORM_S3_SECRET_ACCESS_KEY", raising=False)
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "live-s3-worm.db"))
+
+    receipts = {
+        "session_id": "bs-live-s3-worm", "count": 1,
+        "steps": [{
+            "seq": 1, "ts": 1700000000.0, "action": "navigate",
+            "outcome": "ok", "url": "https://example.com/", "ref": None,
+            "detail": "", "prev_hash": None, "step_hash": "a" * 64,
+        }],
+        "chain_valid": True, "verified_from_genesis": True,
+        "chain_genesis": "a" * 64, "chain_head": "a" * 64,
+        "merkle_root": "a" * 64,
+    }
+    meta = archive.archive_receipts("bs-live-s3-worm", receipts)
+    aid = meta["id"]
+    attempt = rw.record_webhook_attempt(
+        aid, status="failed", http_status=500, error="live lane check",
+        worker_id="live-s3-test",
+    )
+    archive_key = f"{prefix}/archives/archive-{aid}.json"
+    attempt_key = f"{prefix}/attempts/attempt-{attempt['id']}.json"
+    client_kwargs = {}
+    if region:
+        client_kwargs["region_name"] = region
+    if endpoint:
+        client_kwargs["endpoint_url"] = endpoint
+    client = boto3.client("s3", **client_kwargs)
+    head = client.head_object(
+        Bucket=bucket, Key=archive_key, ChecksumMode="ENABLED",
+    )
+    assert head.get("ObjectLockMode") == mode
+    retain_until = head.get("ObjectLockRetainUntilDate")
+    assert retain_until is not None
+    assert head.get("Metadata", {}).get("jambu-worm-schema") == worm.WORM_SCHEMA
+    assert head.get("ContentLength", 0) > 0
+    verified_archive = worm.verify_worm_object(client, bucket, archive_key)
+    assert verified_archive["ok"] is True
+    assert verified_archive["record_type"] == "archive"
+    verified_attempt = worm.verify_worm_object(client, bucket, attempt_key)
+    assert verified_attempt["ok"] is True
+    assert verified_attempt["record_type"] == "webhook_attempt"
+
+    status = worm.worm_status()
+    assert status["enabled"] is True and status["backend"] == "s3"
+    assert status["verified"] is True and status["invalid"] == 0
+    assert status["archives"] >= 1 and status["attempts"] >= 1
+    assert status["bucket"] == bucket and status["object_lock_mode"] == mode
+
+    # Identical re-seal is idempotent; conflicting content is refused.
+    again = worm.write_archive_record(archive.get_receipt_archive(aid))
+    assert again is not None and again["created"] is False
+    changed = archive.get_receipt_archive(aid)
+    changed["step_count"] = 99
+    with pytest.raises(worm.WormError, match="different content"):
+        worm.write_archive_record(changed)

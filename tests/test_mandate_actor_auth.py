@@ -517,3 +517,165 @@ def test_jwks_idp_actor_tokens_file_url_cache_and_route_status(
         )
         assert refused.status_code == 503
         assert refused.json()["detail"]["reason"] == "mandate_actor_unavailable"
+
+
+def test_persistent_ed25519_key_provisioning_and_route(tmp_path, monkeypatch):
+    import json
+    import stat
+
+    keys_file = tmp_path / "shared-actor-keys.json"
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_AUTH", "ed25519")
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_KEYS_JSON", raising=False)
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_KEYS_FILE", str(keys_file))
+
+    first = auth.provision_ed25519_actor_key("Alice@Example.com")
+    assert first["created"] is True
+    assert first["email"] == "alice@example.com"
+    assert first["kid"] == "alice@example.com-ed25519"
+    assert len(bytes.fromhex(first["public_key"])) == 32
+    assert keys_file.is_file()
+    assert stat.S_IMODE(keys_file.stat().st_mode) == 0o600
+    stored = json.loads(keys_file.read_text(encoding="utf-8"))
+    assert len(stored["keys"]) == 1
+    assert stored["keys"][0]["email"] == "alice@example.com"
+    assert len(bytes.fromhex(stored["keys"][0]["private_key"])) == 32
+
+    # Idempotent across calls/processes reading the shared file.
+    second = auth.provision_ed25519_actor_key("alice@example.com")
+    assert second["created"] is False
+    assert second["public_key"] == first["public_key"]
+    bob = auth.provision_ed25519_actor_key(
+        "bob@example.com", kid="bob-custom",
+    )
+    assert bob["created"] is True and bob["kid"] == "bob-custom"
+    stored = json.loads(keys_file.read_text(encoding="utf-8"))
+    assert {k["email"] for k in stored["keys"]} == {
+        "alice@example.com", "bob@example.com",
+    }
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.provision_ed25519_actor_key("carol@example.com", kid="bob-custom")
+    assert exc.value.reason == "mandate_actor_invalid"
+
+    # Tokens minted against the persisted file verify immediately.
+    issued = auth.issue_actor_token_for_mode("alice@example.com", ttl_seconds=60)
+    claims = auth.resolve_actor_claims(actor_token=issued["token"])
+    assert claims["actor"] == "alice@example.com"
+    status = auth.actor_auth_status()
+    assert status["key_count"] == 2 and status["mintable_count"] == 2
+    assert status["keys_file"] == str(keys_file)
+
+    # No file path configured -> fail closed for persistent provisioning.
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_KEYS_FILE", raising=False)
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_KEYS_JSON", raising=False)
+    with pytest.raises(auth.ActorAuthError) as exc:
+        auth.provision_ed25519_actor_key("dave@example.com")
+    assert exc.value.reason == "mandate_actor_unavailable"
+
+    # Admin-protected route provisions keys and returns no private material.
+    from fastapi.testclient import TestClient
+
+    from backend.core import database
+    from backend.engine import app
+
+    monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "key-prov.db"))
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_KEYS_FILE", str(keys_file))
+    monkeypatch.setenv("JAMBU_ADMIN_API_KEY", "key-admin")
+    admin = {"X-Admin-Api-Key": "key-admin"}
+    with TestClient(app) as client:
+        denied = client.post(
+            "/browser/mandates/actor-keys",
+            json={"email": "dave@example.com"},
+        )
+        assert denied.status_code == 403
+        provisioned = client.post(
+            "/browser/mandates/actor-keys",
+            headers=admin,
+            json={"email": "Dave@Example.com"},
+        )
+        assert provisioned.status_code == 200, provisioned.text
+        body = provisioned.json()
+        assert body["created"] is True
+        assert body["email"] == "dave@example.com"
+        assert "private_key" not in body
+        again = client.post(
+            "/browser/mandates/actor-keys",
+            headers=admin,
+            json={"email": "dave@example.com"},
+        )
+        assert again.status_code == 200
+        assert again.json()["created"] is False
+        # Switching mode makes key provisioning fail closed with 409.
+        monkeypatch.setenv("JAMBU_MANDATE_ACTOR_AUTH", "signed")
+        mismatch = client.post(
+            "/browser/mandates/actor-keys",
+            headers=admin,
+            json={"email": "eve@example.com"},
+        )
+        assert mismatch.status_code == 409
+        assert mismatch.json()["detail"]["reason"] == "mandate_actor_mode_mismatch"
+
+
+def test_persistent_jwks_cache_file_shared_between_calls(tmp_path, monkeypatch):
+    import json
+    import stat
+    import time
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
+    jwk.update({"kid": "idp-cache-1", "use": "sig", "alg": "RS256"})
+    jwks_doc = {"keys": [jwk]}
+    cache_file = tmp_path / "jwks-cache.json"
+    url = "https://idp.example.test/jwks.json"
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_AUTH", "jwks")
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_URL", url)
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_JWKS_FILE", raising=False)
+    monkeypatch.delenv("JAMBU_MANDATE_ACTOR_JWKS_JSON", raising=False)
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE", str(cache_file))
+    monkeypatch.setenv("JAMBU_MANDATE_ACTOR_JWKS_CACHE_SECONDS", "300")
+    auth._JWKS_CACHE.clear()
+    calls: list[str] = []
+
+    def fake_fetch(target):
+        calls.append(target)
+        return jwks_doc
+
+    monkeypatch.setattr(auth, "_fetch_jwks_url", fake_fetch)
+    now = int(time.time())
+    token = jwt.encode(
+        {"sub": "alice@example.com", "aud": auth.AUDIENCE,
+         "iat": now, "exp": now + 3600},
+        private_key, algorithm="RS256", headers={"kid": "idp-cache-1"},
+    )
+    first = auth.resolve_actor_claims(actor_token=token)
+    assert first["actor"] == "alice@example.com"
+    assert calls == [url]
+    assert cache_file.is_file()
+    assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
+    stored = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert url in stored and stored[url]["jwks"]["keys"][0]["kid"] == "idp-cache-1"
+    assert stored[url]["expires_at"] > 0
+
+    # Simulate a second process: clear in-memory cache and make network fail;
+    # the persistent file cache must still verify the token.
+    auth._JWKS_CACHE.clear()
+
+    def fail_fetch(target):
+        raise AssertionError(f"network fetch should not happen: {target}")
+
+    monkeypatch.setattr(auth, "_fetch_jwks_url", fail_fetch)
+    second = auth.resolve_actor_claims(actor_token=token)
+    assert second["actor"] == "alice@example.com"
+
+    # Expiring the file cache forces a refetch and rewrites the cache file.
+    stored[url]["expires_at"] = 1.0
+    cache_file.write_text(json.dumps(stored), encoding="utf-8")
+    auth._JWKS_CACHE.clear()
+    monkeypatch.setattr(auth, "_fetch_jwks_url", fake_fetch)
+    third = auth.resolve_actor_claims(actor_token=token)
+    assert third["actor"] == "alice@example.com"
+    assert len(calls) == 2
+    status = auth.actor_auth_status()
+    assert status["jwks_cache_file"] == str(cache_file)

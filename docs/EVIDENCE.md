@@ -155,8 +155,10 @@ curl -s -X POST localhost:8001/evidence/anchor \
    `JAMBU_RECEIPTS_WORM_REQUIRED=1` fail-closed rollback, and SQLite
    retention deletion never removes WORM copies. There is no automatic cloud
    lifecycle configuration or external replicated queue/attempt database
-   built in; the S3 path requires `boto3` and credentials (live S3 not
-   exercised without them).
+   built in; the S3 path requires `boto3` and credentials and is covered by
+   an env-gated live test (`tests/test_live_integrations.py`,
+   `JAMBU_LIVE_S3_WORM_BUCKET`) in `.github/workflows/live-services.yml`
+   which skips until a real Object-Lock bucket is supplied.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

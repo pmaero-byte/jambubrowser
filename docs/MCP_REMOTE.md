@@ -806,8 +806,9 @@ optional upstream OIDC federation):
   OIDC start interstitial and optional consent, but not token/revoke/JWKS
   endpoints).
   An env-gated live-service test lane (`tests/test_live_integrations.py` +
-  `.github/workflows/live-services.yml`) skips unless live Redis/AWS KMS/CAPTCHA
-  secrets are configured.
+  `.github/workflows/live-services.yml`) skips unless live Redis/AWS KMS/CAPTCHA,
+  external JWKS/IdP (`JAMBU_LIVE_JWKS_URL`) and S3 Object-Lock WORM
+  (`JAMBU_LIVE_S3_WORM_BUCKET`) secrets/vars are configured.
   Master-key rotation is an explicit CLI step rather than automatic background
   re-encryption. Passkeys support
   username-first, discoverable/username-less and conditional-UI login;
@@ -1195,14 +1196,20 @@ the tool names.
   CAPTCHA `remoteip`, signed CAPTCHA-verified bypass skips origin verification,
   invalid/expired/wrong-captcha signatures fail closed, and non-bypass mode
   still requires origin tokens; `status.edge_headers` never leaks secrets.
-  `tests/test_live_integrations.py` (3 tests) skips unless
-  `JAMBU_LIVE_REDIS_URL`, a symmetric `JAMBU_LIVE_AWS_KMS_KEY_ID` + boto3
-  (optional AWS env/endpoint), and `JAMBU_LIVE_CAPTCHA_PROVIDER`/`SITE_KEY`/
-  `SECRET` (+ optional `..._VALID_TOKEN` and response-policy env) are set;
-  when enabled it exercises live Redis check/claim_once, live AWS KMS RSA
+  `tests/test_live_integrations.py` (5 tests) skips unless each live target is
+  configured: `JAMBU_LIVE_REDIS_URL`; a symmetric `JAMBU_LIVE_AWS_KMS_KEY_ID`
+  + boto3 (optional AWS env/endpoint); `JAMBU_LIVE_CAPTCHA_PROVIDER`/`SITE_KEY`/
+  `SECRET` (+ optional `..._VALID_TOKEN` and response-policy env);
+  `JAMBU_LIVE_JWKS_URL` (+ optional `ISSUER`/`AUDIENCE`/`ALGORITHMS`/
+  `ACTOR_TOKEN`, verifies fetch + persistent cache file reuse across
+  simulated restarts and optional token claims); and `JAMBU_LIVE_S3_WORM_BUCKET`
+  (+ optional prefix/region/endpoint/Object-Lock mode/retention, verifies
+  ObjectLockMode/RetainUntilDate/checksum/metadata, archive+attempt records,
+  WORM verification/status, idempotent re-seal and conflict refusal). When
+  enabled it exercises live Redis check/claim_once, live AWS KMS RSA
   key create/sign + symmetric encrypt/decrypt/context mismatch (best-effort
-  7-day key deletion), and live CAPTCHA siteverify invalid-token rejection
-  (plus valid token when provided). `.github/workflows/live-services.yml` runs
+  7-day key deletion), live CAPTCHA siteverify invalid-token rejection (plus
+  valid token when provided), external JWKS and real S3 Object Lock. `.github/workflows/live-services.yml` runs
   this lane on PR/dispatch with `--noconftest` (and backend-core deps) plus
   secrets/vars and skips tests when unset.
   `tests/test_mcp_oauth_email_abuse.py` (8 tests) covers per-IP

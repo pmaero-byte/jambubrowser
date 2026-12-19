@@ -4,6 +4,53 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Persistent Ed25519 key/JWKS cache and env-gated live JWKS/S3 lane (20 December 2026)
+
+- **Persistent/shared Ed25519 keys (`backend/core/mandate_actor_auth.py`,
+  `backend/routes/browser_control.py`).** New
+  `provision_ed25519_actor_key()` creates a per-user Ed25519 keypair when
+  missing, preserving other entries in the shared
+  `JAMBU_MANDATE_ACTOR_KEYS_FILE` registry via a sibling lock file + atomic
+  0600 temp/replace write; repeated calls are idempotent and return metadata
+  without private material. New admin-key route
+  `POST /browser/mandates/actor-keys` (409 outside `ed25519` mode) provisions
+  keys for operators/processes sharing the registry.
+- **Persistent/shared JWKS cache (`backend/core/mandate_actor_auth.py`).**
+  `JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE` stores URL JWKS documents with
+  `expires_at` using atomic 0600 writes; `load_jwks()` checks memory then the
+  shared file cache before fetching, and a new process/cleared memory cache
+  reuses the file until expiry. Status includes `jwks_cache_file` and
+  `keys_file`.
+- **Env-gated live JWKS/IdP + S3 Object-Lock WORM lane
+  (`tests/test_live_integrations.py`, `.github/workflows/live-services.yml`).**
+  Added two env-gated tests (lane now 5 tests):
+  - `test_live_jwks_idp_verification`: requires `JAMBU_LIVE_JWKS_URL` (+ optional
+    `JAMBU_LIVE_JWKS_ISSUER/AUDIENCE/ALGORITHMS`, `JAMBU_LIVE_ACTOR_TOKEN`);
+    fetches real JWKS, verifies persistent cache file (0600) across cleared
+    memory cache with network forbidden, and validates optional token claims.
+  - `test_live_s3_object_lock_worm`: requires `JAMBU_LIVE_S3_WORM_BUCKET`
+    (+ optional prefix/region/endpoint/Object-Lock mode/retention + AWS creds +
+    boto3); writes real archive + attempt records via the S3 adapter and checks
+    `ObjectLockMode`/`ObjectLockRetainUntilDate`/metadata/checksum,
+    WORM verification/status, idempotent re-seal and conflict refusal.
+  Workflow passes corresponding secrets/vars to the existing `--noconftest`
+  live lane; tests skip cleanly when unset.
+- **Tests + local evidence.** Expanded `tests/test_mandate_actor_auth.py`
+  (6 tests: persistent Ed25519 provisioning/idempotence/atomic 0600/route,
+  JWKS persistent file cache across simulated restarts/expiry refetch).
+  `tests/test_live_integrations.py` `--noconftest`: **5 skipped** locally
+  (env unset); JWKS live test path verified against a local HTTP JWKS server
+  (1 passed) and S3 live test path exercised with an in-memory fake boto3
+  client. Full backend suite (excl. live e2e / real-LLM / search / socks):
+  **3322 passed, 20 skipped, 0 failed** in 115.91 s. Frontend **522 passed** /
+  53 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs
+  generator wrote `docs/MCP_TOOLS.md` (60 tools full); code-health baseline no
+  regressions; Ruff clean on new/changed files. Docs updated README, SECURITY,
+  BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE, DEVELOPER_GUIDE and
+  `docs/BENCHMARK_REPORT_2026.md` §50.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — Per-user Ed25519/JWKS actor auth, expiry revalidation and S3 Object-Lock WORM adapter (19 December 2026)
 
 - **Per-user Ed25519 and IdP JWKS actor authentication

@@ -292,11 +292,14 @@ JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS=10000     # 0 disables count rotation
 # JAMBU_MANDATE_ACTOR_TTL=900
 # JAMBU_MANDATE_ACTOR_ISSUER=jambu-local
 # JAMBU_MANDATE_ACTOR_KEYS_FILE=  # or JAMBU_MANDATE_ACTOR_KEYS_JSON
+# Provision persistent per-user Ed25519 keys:
+#   POST /browser/mandates/actor-keys {"email":"alice@example.com"} (X-Admin-Api-Key; ed25519 mode)
 # JAMBU_MANDATE_ACTOR_JWKS_FILE=  # or _JSON / _URL
 # JAMBU_MANDATE_ACTOR_JWKS_ISSUER=
 # JAMBU_MANDATE_ACTOR_JWKS_AUDIENCE=jambu-mandate-actor
 # JAMBU_MANDATE_ACTOR_JWKS_ALGORITHMS=RS256,ES256,EdDSA
 # JAMBU_MANDATE_ACTOR_JWKS_CACHE_SECONDS=300
+# JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE=  # shared persistent URL JWKS cache (0600)
 
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis
@@ -335,6 +338,8 @@ JAMBU_OAUTH_PASSKEY_RATE_WINDOW=300
 # JAMBU_LIVE_REDIS_URL=redis://127.0.0.1:6379/0
 # JAMBU_LIVE_AWS_KMS_KEY_ID=<symmetric CMK ARN>  # + AWS creds/region + boto3
 # JAMBU_LIVE_CAPTCHA_PROVIDER=turnstile  # + SITE_KEY/SECRET/(VALID_TOKEN)
+# JAMBU_LIVE_JWKS_URL=https://idp.example/.well-known/jwks.json  # + optional ISSUER/AUDIENCE/ALGORITHMS/ACTOR_TOKEN
+# JAMBU_LIVE_S3_WORM_BUCKET=<object-lock-enabled bucket>  # + AWS creds, optional PREFIX/REGION/ENDPOINT/OBJECT_LOCK_MODE/RETENTION_DAYS
 # Run: .venv/bin/python -m pytest --noconftest tests/test_live_integrations.py -v
 
 # FIDO MDS3 AAGUID metadata policy (off by default)

@@ -353,6 +353,13 @@ class ActorTokenRequest(BaseModel):
     ttl_seconds: Optional[int] = None
 
 
+class ActorKeyRequest(BaseModel):
+    """Provision a persistent per-user Ed25519 actor key (admin key required)."""
+
+    email: str
+    kid: Optional[str] = None
+
+
 class MandateCreateRequest(BaseModel):
     """Create a capability-scoped team mandate (admin key required)."""
 
@@ -403,6 +410,34 @@ async def issue_mandate_actor_token(req: ActorTokenRequest, request: Request):
             422 if exc.reason in ("mandate_actor_invalid", "mandate_actor_key_not_found")
             else 503
         )
+        raise HTTPException(
+            status_code=status,
+            detail={"reason": exc.reason, "message": exc.message},
+        )
+
+
+@mandates_router.post("/actor-keys")
+async def provision_mandate_actor_key(req: ActorKeyRequest, request: Request):
+    """Create/persist a per-user Ed25519 key in JAMBU_MANDATE_ACTOR_KEYS_FILE."""
+    from backend.core.mandate_actor_auth import (
+        ActorAuthError,
+        actor_auth_mode,
+        provision_ed25519_actor_key,
+    )
+
+    _require_admin_key(request)
+    if actor_auth_mode() != "ed25519":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "reason": "mandate_actor_mode_mismatch",
+                "message": "actor-auth mode must be ed25519 to provision Ed25519 keys",
+            },
+        )
+    try:
+        return provision_ed25519_actor_key(req.email, kid=req.kid)
+    except ActorAuthError as exc:
+        status = 422 if exc.reason == "mandate_actor_invalid" else 503
         raise HTTPException(
             status_code=status,
             detail={"reason": exc.reason, "message": exc.message},

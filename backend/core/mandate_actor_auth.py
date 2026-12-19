@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 import jwt
@@ -289,6 +290,193 @@ def _parse_key_payload() -> Any:
         ) from exc
 
 
+def _lock_handle(path: Path):
+    lock_path = Path(f"{path}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        log.debug("fcntl locking unavailable for actor key file", exc_info=True)
+    return handle
+
+
+def _unlock_handle(handle: Any) -> None:
+    try:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except (ImportError, OSError):
+        log.debug("fcntl unlock unavailable for actor key file", exc_info=True)
+    try:
+        handle.close()
+    except OSError:
+        log.debug("closing actor key lock handle failed", exc_info=True)
+
+
+def _atomic_write_private(path: Path, data: bytes) -> None:
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd: Optional[int] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        view = memoryview(data)
+        offset = 0
+        while offset < len(data):
+            written = os.write(fd, view[offset:])
+            if written <= 0:
+                raise OSError("short write")
+            offset += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(str(temp), str(path))
+        os.chmod(str(path), 0o600)
+    except OSError as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                log.debug("closing temp actor key file failed", exc_info=True)
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            log.debug("unlinking temp actor key file failed", exc_info=True)
+        raise ActorAuthError(
+            "mandate_actor_unavailable",
+            f"cannot persist actor key file {path}: {exc}",
+        ) from exc
+
+
+def _read_key_entries(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ActorAuthError(
+            "mandate_actor_unavailable",
+            f"cannot read actor key file {path}: {exc}",
+        ) from exc
+    entries: Any
+    if isinstance(raw, dict) and "keys" in raw:
+        entries = raw.get("keys")
+    elif isinstance(raw, dict):
+        entries = [
+            {**value, "email": email}
+            for email, value in raw.items()
+            if isinstance(value, dict)
+        ]
+    else:
+        entries = raw
+    if not isinstance(entries, list):
+        raise ActorAuthError(
+            "mandate_actor_unavailable", "actor key registry must contain a keys list",
+        )
+    return [dict(item) for item in entries if isinstance(item, dict)]
+
+
+def provision_ed25519_actor_key(
+    email: str, *, kid: Optional[str] = None,
+    keys_file: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create/persist a per-user Ed25519 keypair in the shared key file.
+
+    Idempotent for an existing email; writes atomically with 0600 permissions
+    and a sibling lock file so multiple processes can share the registry.
+    """
+    path_str = (
+        keys_file
+        or (os.environ.get("JAMBU_MANDATE_ACTOR_KEYS_FILE") or "").strip()
+    )
+    if not path_str:
+        raise ActorAuthError(
+            "mandate_actor_unavailable",
+            "JAMBU_MANDATE_ACTOR_KEYS_FILE is required to persist Ed25519 keys",
+        )
+    actor = normalize_actor_email(email)
+    path = Path(path_str).expanduser()
+    lock = _lock_handle(path)
+    try:
+        entries = _read_key_entries(path)
+        for item in entries:
+            try:
+                item_email = normalize_actor_email(item.get("email"))
+            except ActorAuthError:
+                continue
+            if item_email == actor:
+                return {
+                    "email": actor,
+                    "kid": str(item.get("kid") or f"{actor}-ed25519"),
+                    "public_key": str(item.get("public_key") or ""),
+                    "algorithm": "EdDSA",
+                    "created": False,
+                    "keys_file": str(path),
+                }
+        clean_kid = (kid or "").strip() or f"{actor}-ed25519"
+        if any(str(item.get("kid") or "") == clean_kid for item in entries):
+            raise ActorAuthError(
+                "mandate_actor_invalid", f"actor key id {clean_kid!r} already exists",
+            )
+        private_key = Ed25519PrivateKey.generate()
+        public_bytes = private_key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw,
+        )
+        private_bytes = private_key.private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+            serialization.NoEncryption(),
+        )
+        entry = {
+            "email": actor,
+            "kid": clean_kid,
+            "public_key": public_bytes.hex(),
+            "private_key": private_bytes.hex(),
+        }
+        entries.append(entry)
+        payload = json.dumps(
+            {"keys": entries}, indent=2, sort_keys=True,
+        ).encode("utf-8") + b"\n"
+        _atomic_write_private(path, payload)
+        return {
+            "email": actor,
+            "kid": clean_kid,
+            "public_key": public_bytes.hex(),
+            "algorithm": "EdDSA",
+            "created": True,
+            "keys_file": str(path),
+        }
+    finally:
+        _unlock_handle(lock)
+
+
+def _jwks_cache_file_path() -> Optional[Path]:
+    raw = (os.environ.get("JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE") or "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def _read_jwks_cache_file(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        log.warning("could not read JWKS cache file %s", path, exc_info=True)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_jwks_cache_file(path: Path, data: dict[str, Any]) -> None:
+    try:
+        _atomic_write_private(
+            path,
+            json.dumps(data, sort_keys=True).encode("utf-8") + b"\n",
+        )
+    except ActorAuthError:
+        log.warning("could not persist JWKS cache file %s", path, exc_info=True)
+
+
 def actor_ed25519_keys() -> dict[str, dict[str, Any]]:
     """Load/validate per-user Ed25519 public (and optional private) keys."""
     raw = _parse_key_payload()
@@ -516,6 +704,7 @@ def _jwks_config() -> dict[str, Any]:
                    or os.environ.get("JAMBU_MANDATE_ACTOR_ISSUER")
                    or "").strip() or None,
         "cache_seconds": cache,
+        "cache_file": (os.environ.get("JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE") or "").strip() or None,
     }
 
 
@@ -570,8 +759,26 @@ def load_jwks(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     cached = _JWKS_CACHE.get(url)
     if cached is not None and cached[0] > now:
         return cached[1]
+    cache_file_raw = cfg.get("cache_file") or (
+        os.environ.get("JAMBU_MANDATE_ACTOR_JWKS_CACHE_FILE") or ""
+    ).strip()
+    cache_path = Path(cache_file_raw).expanduser() if cache_file_raw else None
+    file_cache: dict[str, Any] = {}
+    if cache_path is not None:
+        file_cache = _read_jwks_cache_file(cache_path)
+        entry = file_cache.get(url)
+        if isinstance(entry, dict) and float(entry.get("expires_at") or 0) > now:
+            document = entry.get("jwks")
+            if isinstance(document, dict) and document.get("keys"):
+                expires = float(entry["expires_at"])
+                _JWKS_CACHE[url] = (expires, document)
+                return document
     fetched = _fetch_jwks_url(url)
-    _JWKS_CACHE[url] = (now + float(cfg.get("cache_seconds") or DEFAULT_JWKS_CACHE_SECONDS), fetched)
+    expires = now + float(cfg.get("cache_seconds") or DEFAULT_JWKS_CACHE_SECONDS)
+    _JWKS_CACHE[url] = (expires, fetched)
+    if cache_path is not None:
+        file_cache[url] = {"expires_at": expires, "jwks": fetched}
+        _write_jwks_cache_file(cache_path, file_cache)
     return fetched
 
 
@@ -754,6 +961,7 @@ def actor_auth_status() -> dict[str, Any]:
             out["key_count"] = len(keys)
             out["mintable_count"] = sum(1 for v in keys.values() if v["private_key"])
             out["algorithms"] = ["EdDSA"]
+            out["keys_file"] = (os.environ.get("JAMBU_MANDATE_ACTOR_KEYS_FILE") or "").strip() or None
         except ActorAuthError as exc:
             out["error"] = exc.message
         return out
@@ -768,6 +976,7 @@ def actor_auth_status() -> dict[str, Any]:
         out["jwks_source"] = (
             "json" if cfg.get("json") else "file" if cfg.get("file") else "url"
         )
+        out["jwks_cache_file"] = cfg.get("cache_file")
     except ActorAuthError as exc:
         out["error"] = exc.message
     return out
