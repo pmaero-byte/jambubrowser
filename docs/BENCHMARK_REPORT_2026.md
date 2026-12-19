@@ -3283,8 +3283,22 @@ balance and live-service tests skip without repository secrets.
   regressions (new modules under limits); Ruff clean on changed/new logic
   files (pre-existing unused imports in `browser_flow.py` and schema-test
   import ordering left untouched).
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `fb79eac`, temporary draft PR
+  [#25](https://github.com/pmaero-byte/jambubrowser/pull/25), closed after
+  recording evidence).**
+  - `test` run
+    [50520303716](https://github.com/pmaero-byte/jambubrowser/actions/runs/50520303716)
+    — **all 8 jobs success**: Browser agent + live Chromium **593 passed** in
+    32.84 s; Frontend **521 tests** / 53 files + typecheck/ESLint/build
+    success; Linux kernel egress **9 passed, 1 skipped** in 2.42 s + OAuth
+    **79 passed** in 49.36 s; backend integration **27 passed** in 17.39 s;
+    Python 3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50520303677](https://github.com/pmaero-byte/jambubrowser/actions/runs/50520303677)
+    — **success**.
+  - `Live service integrations` run
+    [50520303704](https://github.com/pmaero-byte/jambubrowser/actions/runs/50520303704)
+    — **success with 3 skipped** (secrets unset; expected).
 
 **Remaining limits.** Leases coordinate workers sharing the SQLite database
 (cooperative multi-process on one file) but there is no external broker or

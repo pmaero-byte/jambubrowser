@@ -62,8 +62,19 @@ All notable changes to Jambubrowser.
   ordering untouched). Docs updated README, SECURITY, BROWSER_SESSIONS,
   EVIDENCE, MCP_REMOTE, DEVELOPER_GUIDE, MCP_TOOLS and
   `docs/BENCHMARK_REPORT_2026.md` §47.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions at commit `fb79eac` (`test` run
+  [50520303716](https://github.com/pmaero-byte/jambubrowser/actions/runs/50520303716))
+  passed **all 8 jobs**: Browser agent + live Chromium **593 passed** in
+  32.84 s; Frontend **521 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 2.42 s + OAuth **79 passed** in
+  49.36 s; backend integration **27 passed** in 17.39 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50520303677](https://github.com/pmaero-byte/jambubrowser/actions/runs/50520303677)
+  success; `Live service integrations` run
+  [50520303704](https://github.com/pmaero-byte/jambubrowser/actions/runs/50520303704)
+  success with 3 env-gated skips (temporary draft PR
+  [#25](https://github.com/pmaero-byte/jambubrowser/pull/25) closed after
+  recording evidence).
 
 ### Added — Durable webhook retry/DLQ, team mandates and global archive dashboard (19 December 2026)
 
