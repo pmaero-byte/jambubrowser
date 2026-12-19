@@ -57,8 +57,19 @@ All notable changes to Jambubrowser.
   code-health baseline no regressions; Ruff clean on new/changed logic files.
   Docs updated README, SECURITY, BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE,
   DEVELOPER_GUIDE, MCP_TOOLS and `docs/BENCHMARK_REPORT_2026.md` §48.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions at commit `1384665` (`test` run
+  [50522068110](https://github.com/pmaero-byte/jambubrowser/actions/runs/50522068110))
+  passed **all 8 jobs**: Browser agent + live Chromium **593 passed** in
+  30.79 s; Frontend **522 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.25 s + OAuth **79 passed** in
+  35.47 s; backend integration **27 passed** in 3.14 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50522068109](https://github.com/pmaero-byte/jambubrowser/actions/runs/50522068109)
+  success; `Live service integrations` run
+  [50522068112](https://github.com/pmaero-byte/jambubrowser/actions/runs/50522068112)
+  success with 3 env-gated skips (temporary draft PR
+  [#26](https://github.com/pmaero-byte/jambubrowser/pull/26) closed after
+  recording evidence).
 
 ### Added — Webhook attempt audit history, leased claims and per-member mandate RBAC (19 December 2026)
 

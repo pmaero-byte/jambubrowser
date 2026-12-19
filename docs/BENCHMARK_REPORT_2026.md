@@ -3358,8 +3358,22 @@ balance; live-service tests skip without repository secrets.
   53 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs
   generator wrote `docs/MCP_TOOLS.md` (60 tools full); code-health baseline no
   regressions; Ruff clean on new/changed logic files.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `1384665`, temporary draft PR
+  [#26](https://github.com/pmaero-byte/jambubrowser/pull/26), closed after
+  recording evidence).**
+  - `test` run
+    [50522068110](https://github.com/pmaero-byte/jambubrowser/actions/runs/50522068110)
+    — **all 8 jobs success**: Browser agent + live Chromium **593 passed** in
+    30.79 s; Frontend **522 tests** / 53 files + typecheck/ESLint/build
+    success; Linux kernel egress **9 passed, 1 skipped** in 1.25 s + OAuth
+    **79 passed** in 35.47 s; backend integration **27 passed** in 3.14 s;
+    Python 3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50522068109](https://github.com/pmaero-byte/jambubrowser/actions/runs/50522068109)
+    — **success**.
+  - `Live service integrations` run
+    [50522068112](https://github.com/pmaero-byte/jambubrowser/actions/runs/50522068112)
+    — **success with 3 skipped** (secrets unset; expected).
 
 **Remaining limits.** WORM uses a mounted directory (operator supplies a WORM/
 object-lock filesystem); no cloud SDK/Object Lock API driver or automatic
