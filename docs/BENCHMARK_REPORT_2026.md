@@ -2768,3 +2768,81 @@ endpoints remain outside CAPTCHA scope. Consent CAPTCHA remains optional/off by
 default. Live Redis/AWS KMS/CAPTCHA tests still skip without repository secrets,
 and real-model `browser_task` pass@1 remains blocked by provider HTTP 402
 insufficient balance.
+
+## 41. Append-only verifiable receipts, signed operator approvals and flow-rail parity (19 December 2026)
+
+**What was added (`backend/core/receipt_chain.py`, `backend/core/approval.py`, `backend/modules/browser_agent.py`, `backend/modules/browser_agent_service.py`, `backend/modules/browser_step_actions.py`, `backend/routes/browser_sessions.py`, `backend/decentralized/evidence.py`, `scripts/verify_evidence_bundle.py`).**
+
+- **Append-only receipt chain from genesis.** Removed the 200-step truncation
+  in `BrowserAgentSession._record`; every step retains `seq` starting at 1 and
+  `prev_hash: null` for genesis. `receipts()` reports `chain_valid`,
+  `verified_from_genesis`, `chain_genesis`, `chain_head` and `merkle_root`.
+  New pure `backend/core/receipt_chain.py` recomputes each `step_hash`, link,
+  count, head and Merkle root; `verify_bundle` adds a `receipt_chain` check for
+  `browser_session` bundles, and the standalone
+  `scripts/verify_evidence_bundle.py` replays the chain independently with its
+  own JS-faithful serializer/Merkle implementation. A producer that re-signs a
+  truncated or mutated chain is rejected even with a valid Ed25519 signature.
+- **Receipt coverage.** Flow steps that previously left only an aggregate
+  `run_flow` receipt (`reload`/`back`/`forward`, `press`, `hover`, `select`,
+  `check`/`uncheck`, `evaluate`, waits, assertions, screenshots, pointer steps,
+  downloads) and per-step failures now produce receipts; `act`/`act_selector`
+  have an outcome wrapper that records unexpected failures when no receipt
+  was written; navigation failures and coordinate `send_input` calls are
+  receipted; MCP `browser_session_receipts(session_id, full=false)` renders
+  chain validity/genesis/head/Merkle root and supports the full log.
+- **Flow-runner rails.** Flow `press`/`hover`/`select`/`check`/`uncheck` steps
+  now dispatch through `session.act`/`act_selector` instead of adapter calls
+  directly, so risk classification, approval gate, live-ref identity checks,
+  redaction and receipts apply. `human_takeover` now refuses navigation,
+  storage-state export/import and profile save/load in addition to existing
+  mutation guards.
+- **Signed one-time operator approvals (`backend/core/approval.py`).**
+  With `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1`, model-supplied
+  `approve=true` is ignored across act/selector/upload/WebMCP/flow/pointer/api/
+  evaluate gates and batch calls. The admin-key-protected
+  `POST /browser/sessions/{id}/approvals` endpoint issues
+  `v1.<b64url(payload)>.<hmac-sha256>` tokens bound to session id, exact
+  operation digest (action fields + current page URL, or a whole flow step via
+  `kind="step"`), expiry (`JAMBU_BROWSER_APPROVAL_TTL`, default 300 s, max
+  3600 s) and one-time `jti`. Tokens pass as `approval_token` on `POST /act`,
+  MCP `browser_session_act`, batch items or flow steps; replay/expiry/wrong
+  target/session/page are refused (`approval_replayed`, `approval_expired`,
+  `approval_mismatch`, `approval_invalid`), missing secret fails 503
+  `approval_unavailable`, and no secret/token leaks in errors. Secrets:
+  `JAMBU_BROWSER_APPROVAL_SECRET` or `_FILE`; issuance also requires
+  `JAMBU_ADMIN_API_KEY` in `X-Admin-Api-Key`.
+- **Operator policy env caps (`browser_agent_service.py`).**
+  `JAMBU_BROWSER_ALLOWED_DOMAINS` refuses session opens outside the operator
+  domain policy (wildcards/outside domains ⇒ `blocked_domain`),
+  `JAMBU_BROWSER_FORCE_APPROVAL=1` forces `require_approval` and
+  `JAMBU_BROWSER_FORCE_SCRUB_PII=1` forces scrubbing; session `info` reports
+  `signed_approvals_required`.
+- **Local evidence.** `tests/test_receipt_chain.py` **6 passed**;
+  `tests/test_browser_approval_tokens.py` **11 passed**;
+  `tests/test_browser_flow.py` **+3 rail/receipt/takeover tests**;
+  `tests/test_browser_agent.py` **+ HTTP signed-approval test**.
+  Full backend suite (excl. live e2e / real-LLM / search / socks):
+  **3279 passed, 18 skipped, 0 failed** in 143.54 s. Scripted
+  `scripts/bench_browser_task.py --mode scripted` (real Chromium, loopback
+  fixture) after the changes: **core 20/20, safety 3/3, probes 2/2**, 42,978
+  tokens, p50/p95 147/422 ms. Ruff clean on changed files;
+  `tools/code_health.py --baseline docs/code_health_baseline.json` reports no
+  regressions. Docs updated in `README.md`, `SECURITY.md`,
+  `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`, `docs/RESEARCH.md`,
+  `docs/DEVELOPER_GUIDE.md`, `docs/MCP_REMOTE.md`, generated
+  `docs/MCP_TOOLS.md`, `docs/CHANGELOG.md`, and this section.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Receipts are in-memory per session until exported as a
+signed evidence bundle; there is no external timestamp/blockchain anchor or
+receipts UI/SIEM stream by default, and non-mutating read calls (e.g. raw
+tabs/telemetry without drain) are not all receipted. Signed approvals are
+opt-in (`JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1`), the default local boolean
+mode still trusts the caller, and WebMCP consequential tools in signed mode
+are blocked rather than token-issuable (use DOM act tokens or disable signed
+mode). The approval UI is API/curl only (no per-action approval card yet).
+Domain/approval operator policy envs are optional. Real-model `browser_task`
+pass@1 remains blocked by provider HTTP 402 insufficient balance; live-service
+credentials remain unset so the live lane skips.

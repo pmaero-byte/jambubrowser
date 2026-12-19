@@ -14,8 +14,8 @@ import os
 import pytest
 
 from backend.modules.browser_agent import (
-    BrowserAgentSession,
     BrowserAgentService,
+    BrowserAgentSession,
     SessionRefused,
     normalize_flow_steps,
     render_flow_report,
@@ -1119,6 +1119,7 @@ class TestRoutes:
     @pytest.fixture
     def client(self):
         from fastapi.testclient import TestClient
+
         from backend.engine import app
         from backend.modules import browser_agent
 
@@ -1150,8 +1151,8 @@ class TestRoutes:
         assert body["ok"] is True and body["passed"] == 3
 
     def test_open_accepts_allow_private(self, client, monkeypatch):
-        from backend.routes import browser_sessions as routes
         from backend.modules import browser_agent
+        from backend.routes import browser_sessions as routes
 
         service = browser_agent.get_browser_agent_service()
         captured = {}
@@ -1170,8 +1171,8 @@ class TestRoutes:
         assert captured["allow_private"] is True
 
     def test_one_shot_run_route(self, client, monkeypatch):
-        from backend.routes import browser_sessions as routes
         from backend.modules import browser_agent
+        from backend.routes import browser_sessions as routes
 
         page = FlowPage()
         seed(page)
@@ -1211,6 +1212,7 @@ class TestLiveView:
     @pytest.fixture
     def client(self):
         from fastapi.testclient import TestClient
+
         from backend.engine import app
         from backend.modules import browser_agent
 
@@ -1296,6 +1298,7 @@ class TestRecording:
 
     def test_recording_route(self):
         from fastapi.testclient import TestClient
+
         from backend.engine import app
         from backend.modules import browser_agent
 
@@ -1509,3 +1512,102 @@ class TestExplicitFlowStatuses:
         assert report["status"] == "failed"
         assert report["steps"][0]["status"] == "failed"
         assert report["diagnostics"]["failed_steps"] == 1
+
+
+class TestFlowReceiptCompletenessAndRails:
+    def test_every_flow_step_is_receipted_including_failures(self):
+        page = FlowPage()
+        seed(page)
+        session = make_session(page)
+        report = run(session.run_flow([
+            {"action": "navigate", "url": "https://example.com/"},
+            {"action": "reload"},
+            {"action": "type", "target": "Email", "value": "user@example.com"},
+            {"action": "press", "key": "Enter"},
+            {"action": "wait", "text": "Welcome"},
+            {"action": "screenshot"},
+            {"action": "assert_visible", "target": "Sign in"},
+            {"action": "assert_visible", "target": "Ghost"},
+        ]))
+        assert report["ok"] is False
+        assertions = [
+            s for s in report["steps"] if s["action"] == "assert_visible"
+        ]
+        assert len(assertions) == 2 and assertions[1]["status"] == "failed"
+
+        receipts = session.receipts()
+        actions = [s["action"] for s in receipts["steps"]]
+        for expected in (
+            "navigate", "reload", "type", "press", "wait", "screenshot",
+            "assert_visible", "run_flow",
+        ):
+            assert expected in actions, expected
+        failed_asserts = [
+            s for s in receipts["steps"]
+            if s["action"] == "assert_visible" and s["outcome"] == "failed"
+        ]
+        assert len(failed_asserts) == 1
+        assert receipts["chain_valid"] is True
+        assert receipts["verified_from_genesis"] is True
+        assert receipts["steps"][0]["seq"] == 1
+        assert receipts["steps"][0]["prev_hash"] is None
+
+    def test_flow_interactions_use_the_approval_and_risk_rails(self):
+        page = FlowPage()
+        seed(page)
+        add_element(page, "@s1", "Plan", tag="select")
+        session = make_session(page)
+        blocked = run(session.run_flow([
+            {"action": "select", "target": "Plan",
+             "value": "Delete workspace"},
+        ]))
+        assert blocked["ok"] is False
+        assert blocked["steps"][0]["reason"] == "approval_required"
+        assert page.selected == []
+        allowed = run(session.run_flow([
+            {"action": "select", "target": "Plan",
+             "value": "Delete workspace", "approve": True},
+        ]))
+        assert allowed["ok"] is True
+        assert page.selected == [("@s1", "Delete workspace")]
+
+        strict_page = FlowPage()
+        seed(strict_page)
+        strict = make_session(strict_page, require_approval=True)
+        refused = run(strict.run_flow([{"action": "press", "key": "Enter"}]))
+        assert refused["ok"] is False
+        assert refused["steps"][0]["reason"] == "approval_required"
+        assert strict_page.pressed == []
+        permitted = run(strict.run_flow([
+            {"action": "press", "key": "Enter", "approve": True},
+        ]))
+        assert permitted["ok"] is True
+        assert strict_page.pressed == [("", "Enter")]
+        actions = [s["action"] for s in strict.receipts()["steps"]]
+        assert "press" in actions
+        blocked_receipts = [
+            s for s in strict.receipts()["steps"]
+            if s["action"] == "press" and s["outcome"] == "blocked"
+        ]
+        assert len(blocked_receipts) == 1
+
+    def test_takeover_blocks_navigation_and_storage_mutation(self):
+        page = FlowPage()
+        seed(page)
+        session = make_session(page)
+        session.human_takeover = True
+        with pytest.raises(SessionRefused) as exc:
+            run(session.navigate("https://example.com/"))
+        assert exc.value.reason == "human_takeover"
+        assert page.gotos == []
+        for method in (
+            session.export_storage_state, session.import_storage_state,
+            session.save_profile, session.load_profile,
+        ):
+            args = ({"cookies": [], "origins": []},) if method in (
+                session.import_storage_state, session.save_profile,
+                session.load_profile,
+            ) else ()
+            with pytest.raises(SessionRefused) as exc:
+                run(method(*args))
+            assert exc.value.reason == "human_takeover"

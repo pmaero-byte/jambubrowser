@@ -140,6 +140,14 @@ through the existing session rails:
 - MCP tool `browser_session_webmcp(session_id, action="list"|"call", name,
   arguments, approve)` renders the tool catalog or call result for an agent.
   `tools/list` now contains **59 tools** (curated 58, developer 8).
+- Browser-session authority and evidence: `browser_session_act` accepts
+  `approval_token` for optional signed one-time operator approvals
+  (`JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1` disables the boolean `approve`
+  fallback; tokens are issued by admin-key-protected
+  `POST /browser/sessions/{id}/approvals`). `browser_session_receipts`
+  accepts `full=true` and renders `chain_valid`, `verified_from_genesis`,
+  genesis/head and Merkle root; the chain is append-only from genesis and the
+  standalone evidence verifier replays every hash/link/anchor.
 
 Tests: `tests/test_browser_webmcp.py` covers normalization/bounds, approval
 and unknown-tool refusals, adapter fallback, MCP wrapper rendering, engine

@@ -137,7 +137,6 @@ def build_bundle(
     key: Optional[EvidenceKey] = None,
 ) -> dict:
     """Create a signed bundle. The canonical payload string is embedded."""
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     key = key or load_or_create_key()
     canonical = js_dumps(payload)
@@ -206,11 +205,41 @@ def verify_bundle(bundle: dict) -> dict:
     except (InvalidSignature, KeyError, ValueError):
         checks["signature"] = False
 
+    if bundle.get("kind") == "browser_session":
+        try:
+            chain_ok, chain_note = _verify_session_chain(bundle)
+        except Exception as exc:  # malformed embedded chain must not crash
+            chain_ok, chain_note = False, f"receipt chain error: {exc}"
+        checks["receipt_chain"] = chain_ok
+        if not chain_ok:
+            log.debug("browser session chain rejected: %s", chain_note)
+
     valid = all(checks.values())
     reason = None if valid else next(
         (name for name, ok in checks.items() if not ok), "invalid"
     )
     return {"valid": valid, "checks": checks, "reason": reason}
+
+
+def _verify_session_chain(bundle: dict) -> tuple[bool, str]:
+    """Verify an embedded browser-session receipt chain from genesis."""
+    from backend.core.receipt_chain import verify_receipt_chain
+
+    payload = bundle.get("payload")
+    if not isinstance(payload, dict):
+        return False, "browser_session payload is not an object"
+    kwargs: dict[str, Any] = {}
+    for key, arg in (
+        ("chain_head", "expected_head"),
+        ("merkle_root", "expected_merkle_root"),
+        ("count", "expected_count"),
+    ):
+        if key in payload:
+            kwargs[arg] = payload[key]
+    verdict = verify_receipt_chain(payload.get("steps"), **kwargs)
+    if verdict["valid"]:
+        return True, f"receipt chain verified from genesis ({verdict['count']} steps)"
+    return False, f"receipt chain invalid: {verdict.get('reason')}"
 
 
 # ---------------------------------------------------------------------------
@@ -348,9 +377,9 @@ def x402_receipts_bundle(limit: int = 200, key: Optional[EvidenceKey] = None) ->
 
 async def dcm_settlement_bundle(limit: int = 200, key: Optional[EvidenceKey] = None) -> dict:
     """Sign an independent verification of the DCM settlement chain."""
-    from backend.llm.config import get_config as get_llm_config
     from backend.decentralized.dcm_client import DcmClient
     from backend.decentralized.meshpay import verify_chain
+    from backend.llm.config import get_config as get_llm_config
 
     cfg = get_llm_config()
     client = DcmClient(base_url=cfg.dcm_base_url, auth=cfg.dcm_auth)

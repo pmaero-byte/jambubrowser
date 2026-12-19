@@ -163,8 +163,12 @@ lets an independent verifier detect post-hoc modification of a record.
 accepts; or a consequential action that leaves no receipt and is therefore
 unfalsifiable.
 
-**Known gaps.** Receipt truncation at 200 steps, missing genesis, and unrecorded
-mutating actions. These are tracked in the readiness report.
+**Known gaps.** Session receipts are append-only in memory and exported by
+signed evidence bundle; there is no live external timestamp anchor or receipts
+UI yet, and non-mutating reads (e.g. raw tab listing) are not all receipted.
+Flow steps, direct actions, refusals and failures are now receipted and both
+server/standalone verifiers replay the chain from genesis + Merkle root
+(§41).
 
 ### M6 — Deterministic flow language
 

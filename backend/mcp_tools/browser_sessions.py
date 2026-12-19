@@ -216,24 +216,27 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
                               text: str = "", approve: bool = False,
                               files: str = "", dialog: str = "",
                               value: str = "", key: str = "",
-                              tab: str = "", url: str = "") -> str:
+                              tab: str = "", url: str = "",
+                              approval_token: str = "") -> str:
     """
     Deterministic dispatch by catalog ref. Refusals are explicit: blocked
     domains, unknown refs, and actions needing approval (risky elements such
-    as delete/pay/send always require approve=true).
+    as delete/pay/send always require approve=true or an operator token).
 
     Args:
         session_id: Session id
         action: click, type, select, press, check, uncheck, hover or upload
         ref: Element ref from the last snapshot (e.g. @e3)
         text: Text to type (for action="type"), select value fallback, or press key fallback
-        approve: Explicit approval for input/risky actions
+        approve: Explicit approval for input/risky actions (ignored in signed-approval mode)
         files: Comma-separated local file paths (for action="upload"); must sit inside JAMBU_UPLOAD_ROOTS
         dialog: Answer the dialog this action raises: "accept", "dismiss", or "accept:<text>" for prompt()
         value: Option value for action="select" (falls back to text)
         key: Key for action="press" (falls back to text, default Enter)
         tab: Tab id for action="switch_tab"/"close_tab"
         url: Target URL for action="new_tab"
+        approval_token: Signed one-time operator approval token from the
+            admin-protected /browser/sessions/{id}/approvals endpoint
     """
     from backend.mcp_mrtr import (
         McpInputRequired,
@@ -250,6 +253,8 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
     payload: dict = {
         "action": action, "ref": ref or "", "text": text, "approve": approve,
     }
+    if approval_token.strip():
+        payload["approval_token"] = approval_token.strip()
     if value:
         payload["value"] = value
     if key:
@@ -267,7 +272,9 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
     )
     if "error" in result:
         detail = str(result["error"])
-        if "approval_required" in detail and not approve and mrtr_enabled():
+        if "approval_required" in detail and not approve and mrtr_enabled() and (
+            "signed operator approval token" not in detail
+        ):
             raise McpInputRequired(
                 input_requests={
                     "approve_action": {
@@ -395,24 +402,39 @@ async def browser_token_savings() -> str:
     )
 
 
-async def browser_session_receipts(session_id: str) -> str:
+async def browser_session_receipts(session_id: str,
+                                   full: bool = False) -> str:
     """
     Hash-chained receipt log for a session (every action, blocked or not),
-    with the Merkle root that can be signed into an evidence bundle.
+    with genesis/head, chain verification and the Merkle root that can be
+    signed into an evidence bundle.
 
     Args:
         session_id: Session id
+        full: Include every receipt step (the default shows the last 10)
     """
     result = await _shared.call_engine(
         "GET", f"/browser/sessions/{session_id}/receipts", timeout=30.0,
     )
     if "error" in result:
         return f"Receipts failed: {result['error']}"
-    lines = [f"# Receipts — {result.get('count', 0)} step(s)",
-             f"merkle_root: `{result.get('merkle_root')}`\n"]
-    for s in (result.get("steps") or [])[-10:]:
+    valid = result.get("chain_valid")
+    lines = [
+        f"# Receipts — {result.get('count', 0)} step(s)",
+        f"chain: {'VALID' if valid else 'INVALID'} from genesis "
+        f"(verified_from_genesis={result.get('verified_from_genesis')})",
+        f"genesis: `{result.get('chain_genesis')}`",
+        f"chain_head: `{result.get('chain_head')}`",
+        f"merkle_root: `{result.get('merkle_root')}`\n",
+    ]
+    steps = result.get("steps") or []
+    shown = steps if full else steps[-10:]
+    if not full and len(steps) > 10:
+        lines.append(f"(showing last 10 of {len(steps)}; pass full=true for all)\n")
+    for s in shown:
         lines.append(
-            f"- #{s['seq']} {s['action']} [{s['outcome']}] {s.get('ref') or ''} {s.get('detail', '')[:60]}"
+            f"- #{s['seq']} {s['action']} [{s['outcome']}] "
+            f"{s.get('ref') or ''} {str(s.get('detail', ''))[:60]}"
         )
     return "\n".join(lines)
 

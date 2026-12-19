@@ -27,6 +27,7 @@ tested without a browser.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
@@ -37,8 +38,16 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from backend.core.approval import (
+    ApprovalError,
+    act_operation,
+    approval_secret,
+    signed_approvals_required,
+    step_operation,
+    verify_approval_token,
+)
+from backend.core.receipt_chain import compute_step_hash, verify_receipt_chain
 from backend.core.security import is_safe_url
-from backend.decentralized.meshpay import js_dumps, merkle_root
 from backend.modules.browser_debug import (
     SourceMapData,
     compact_observation,
@@ -65,7 +74,6 @@ def _idle_ttl_seconds() -> int:
             except ValueError:
                 continue
     return SESSION_IDLE_TTL_SECONDS
-MAX_STEPS = 200
 MAX_TEXT_CHARS = 4000
 
 # Ceiling for any single action's wait. Playwright's own 10s was hardcoded into
@@ -95,6 +103,48 @@ _ACT_ACTIONS = (
     "select", "press", "check", "uncheck", "hover",
     "new_tab", "switch_tab", "close_tab",
 )
+
+# Refusal reasons that are policy blocks rather than failed page actions;
+# used to label per-step receipts so a bundle distinguishes "blocked" from
+# "assertion_failed"/"wait_timeout".
+_FLOW_BLOCKED_REASONS = frozenset({
+    "approval_required", "approval_invalid", "approval_expired",
+    "approval_replayed", "approval_mismatch", "approval_unavailable",
+    "blocked_domain", "blocked_protocol", "unsafe_url",
+    "unknown_ref", "invalid_target", "human_takeover", "upload_path_denied",
+    "invalid_step", "target_required", "invalid_action", "egress_policy",
+})
+
+
+def _record_action_outcome(method):
+    """Record an unexpected failure/refusal when the action wrote no receipt."""
+    @functools.wraps(method)
+    async def wrapper(self, action, *args, **kwargs):
+        before = len(self.steps)
+        try:
+            return await method(self, action, *args, **kwargs)
+        except SessionRefused as exc:
+            if len(self.steps) == before:
+                ref = kwargs.get("ref")
+                if ref is None and args and isinstance(args[0], str):
+                    ref = args[0] if action not in ("selector",) else None
+                outcome = (
+                    "blocked" if exc.reason in _FLOW_BLOCKED_REASONS
+                    else "failed"
+                )
+                self._record(
+                    action, outcome, ref=ref or None,
+                    detail=f"{exc.reason}: {exc.detail or exc.reason}"[:200],
+                )
+            raise
+        except Exception as exc:
+            if len(self.steps) == before:
+                self._record(
+                    action, "failed",
+                    detail=f"{type(exc).__name__}: {str(exc)[:160]}",
+                )
+            raise
+    return wrapper
 
 # Steps whose failure is worth explaining in DOM terms. A refused ``evaluate``
 # (someone forgot ``approve=true``) needs no diagnosis; a click that timed out
@@ -439,6 +489,11 @@ class BrowserAgentSession:
         self._last_download: Optional[dict] = None
         # Where saved downloads land (artifact dir when the session has one).
         self.artifacts_dir = artifacts_dir
+        # Signed operator approvals: one-time jti ledger (+ expiries) and a
+        # scoped flag set while running a step already covered by a verified
+        # flow-step token.
+        self._consumed_approvals: dict[str, float] = {}
+        self._preapproved_step = False
 
     # -- helpers -------------------------------------------------------------
 
@@ -527,11 +582,97 @@ class BrowserAgentSession:
             "outcome": step.outcome, "url": step.url, "ref": step.ref,
             "detail": step.detail, "prev_hash": step.prev_hash,
         }
-        step.step_hash = hashlib.sha256(js_dumps(payload).encode("utf-8")).hexdigest()
+        step.step_hash = compute_step_hash(payload)
         self.steps.append(step)
-        if len(self.steps) > MAX_STEPS:
-            self.steps = self.steps[-MAX_STEPS:]
         return step
+
+    def _approval_hint(self) -> str:
+        if signed_approvals_required():
+            return (
+                "a signed operator approval token is required; "
+                "approve=true is disabled in signed-approval mode"
+            )
+        return "re-send with approve=true"
+
+    def _approval_record_blocked(self, action: str, code: str, message: str,
+                                 ref: Optional[str] = None) -> None:
+        self._record(action, "blocked", ref=ref, detail=message[:200])
+
+    def _consume_approval_payload(self, payload: dict) -> None:
+        jti = str(payload.get("jti") or "")
+        exp = float(payload.get("exp") or 0)
+        now = time.time()
+        for key in [
+            token for token, expiry in self._consumed_approvals.items()
+            if expiry <= now
+        ]:
+            self._consumed_approvals.pop(key, None)
+        if not jti:
+            raise ApprovalError("approval_invalid", "approval token has no jti")
+        if jti in self._consumed_approvals:
+            raise ApprovalError(
+                "approval_replayed",
+                "approval token has already been used in this session",
+            )
+        self._consumed_approvals[jti] = max(exp, now + 1)
+
+    def _resolve_operation_approval(
+        self, action: str, approve: bool, approval_token: str,
+        operation: dict, *, ref: Optional[str] = None,
+    ) -> bool:
+        """Validate a signed token (if supplied) or apply the legacy boolean."""
+        if approval_token:
+            try:
+                secret = approval_secret()
+                payload = verify_approval_token(
+                    approval_token, secret, session_id=self.id,
+                    operation=operation,
+                )
+                self._consume_approval_payload(payload)
+                return True
+            except ApprovalError as exc:
+                self._approval_record_blocked(
+                    action, exc.code, exc.message, ref=ref,
+                )
+                raise SessionRefused(exc.code, exc.message) from exc
+        if signed_approvals_required():
+            return False
+        return bool(approve)
+
+    def _resolve_approval(
+        self, action: str, approve: bool, approval_token: str = "", *,
+        ref: str = "", selector: str = "", text: str = "", value: str = "",
+        key: str = "", files: Any = None, dialog: Any = None, tab: str = "",
+        url: str = "", extra: Optional[dict] = None,
+    ) -> bool:
+        """Resolve effective approval for one direct ``act``-style call."""
+        if self._preapproved_step:
+            return True
+        if approval_token or signed_approvals_required():
+            operation = act_operation(
+                page_url=self.last_url, action=action, ref=ref,
+                selector=selector, text=text, value=value, key=key,
+                files=files, dialog=dialog, tab=tab, url=url, extra=extra,
+            )
+            return self._resolve_operation_approval(
+                action, approve, approval_token, operation,
+                ref=ref or selector or None,
+            )
+        return bool(approve)
+
+    def _resolve_step_approval(self, step: dict, approve: bool,
+                               approval_token: str = "") -> bool:
+        """Resolve approval for a declarative flow step (step-bound token)."""
+        if self._preapproved_step:
+            return True
+        action = str(step.get("action") or "step").strip().lower()
+        if approval_token or signed_approvals_required():
+            operation = step_operation(step)
+            return self._resolve_operation_approval(
+                action, approve, approval_token, operation,
+                ref=str(step.get("ref") or "") or None,
+            )
+        return bool(approve)
 
     def _require_agent_control(self, action: str) -> None:
         """Refuse mutating actions while a human has taken over the session."""
@@ -630,6 +771,7 @@ class BrowserAgentSession:
             "session_id": self.id,
             "allow_domains": self.allow_domains,
             "require_approval": self.require_approval,
+            "signed_approvals_required": signed_approvals_required(),
             "scrub_pii": self.scrub_pii,
             "allow_private": self.allow_private,
             "network_policy": (
@@ -645,6 +787,7 @@ class BrowserAgentSession:
 
     async def navigate(self, url: str) -> dict:
         self.touch()
+        self._require_agent_control("navigate")
         try:
             self._check_navigation(url)
         except SessionRefused as refusal:
@@ -655,7 +798,14 @@ class BrowserAgentSession:
         # nav:start fires before the request so a status bar can show
         # "connecting" rather than only reporting completion.
         await self._emit_event("nav:start", {"url": url})
-        await self.page.goto(url)
+        try:
+            await self.page.goto(url)
+        except Exception as exc:
+            self._record(
+                "navigate", "failed", url=url,
+                detail=f"{type(exc).__name__}: {str(exc)[:160]}",
+            )
+            raise
         self.last_url = await self.page.current_url()
         self.touch()
         await self._emit_event("nav:domcontentloaded",
@@ -776,6 +926,8 @@ class BrowserAgentSession:
 
     async def export_storage_state(self) -> dict:
         """Return this session's allowlisted cookies/localStorage state."""
+        self.touch()
+        self._require_agent_control("export_storage_state")
         from backend.modules.browser_profiles import (
             ProfileError,
             filter_storage_state,
@@ -797,6 +949,8 @@ class BrowserAgentSession:
 
     async def import_storage_state(self, state: Any) -> dict:
         """Apply allowlisted cookies/localStorage to the live context."""
+        self.touch()
+        self._require_agent_control("import_storage_state")
         from backend.modules.browser_profiles import (
             ProfileError,
             filter_storage_state,
@@ -830,6 +984,8 @@ class BrowserAgentSession:
 
     async def save_profile(self, name: str) -> dict:
         """Encrypt and persist this session's allowlisted storage_state."""
+        self.touch()
+        self._require_agent_control("save_profile")
         from backend.modules.browser_profiles import (
             ProfileError,
             get_profile_store,
@@ -850,6 +1006,8 @@ class BrowserAgentSession:
 
     async def load_profile(self, name: str) -> dict:
         """Decrypt a named profile and import its allowlisted state."""
+        self.touch()
+        self._require_agent_control("load_profile")
         from backend.modules.browser_profiles import (
             ProfileError,
             ProfileNotFound,
@@ -1097,15 +1255,22 @@ class BrowserAgentSession:
             self._record("webmcp_call", "blocked", ref=name, detail=detail)
             raise SessionRefused("unknown_tool", f"{name!r}: {detail}")
         annotations = tool.get("annotations") or {}
-        if not approve and (
+        needs_approval = (
             self.require_approval
             or bool(annotations.get("consequential"))
-        ):
+        )
+        effective_approve = bool(approve) and not signed_approvals_required()
+        if needs_approval and not effective_approve:
             reason = (
                 "page marks this tool consequential"
                 if annotations.get("consequential")
-                else "session requires approve=true for page tools"
+                else "session requires approval for page tools"
             )
+            if signed_approvals_required():
+                reason = (
+                    "page tools need a signed operator approval token in "
+                    "signed-approval mode (approve=true is disabled)"
+                )
             self._record("webmcp_call", "blocked", ref=name, detail=reason)
             raise SessionRefused(
                 "approval_required", f"WebMCP tool {name!r}: {reason}",
@@ -1152,12 +1317,13 @@ class BrowserAgentSession:
             "untrusted": True,
         }
 
+    @_record_action_outcome
     async def act(self, action: str, ref: str, *, text: str = "",
                   approve: bool = False, selector: str = "",
                   files: Optional[list] = None, dialog: Any = "",
                   timeout: Optional[int] = None, value: str = "",
                   key: str = "", tab: str = "", url: str = "",
-                  **extra) -> dict:
+                  approval_token: str = "", **extra) -> dict:
         """One primitive action, with the rails.
 
         ``dialog`` answers the native dialog this action raises (``"accept"`` /
@@ -1182,18 +1348,24 @@ class BrowserAgentSession:
         if action not in _ACT_ACTIONS:
             raise SessionRefused("unknown_action", f"unsupported action: {action}")
         self._require_agent_control(action)
+        approve = self._resolve_approval(
+            action, approve, approval_token, ref=ref, selector=selector,
+            text=text, value=value, key=key, files=files, dialog=dialog,
+            tab=tab, url=url, extra=extra,
+        )
         if dialog:
             await self.arm_dialog(dialog)
         wait_ms = self._step_timeout_ms(timeout)
         if action == "upload":
             return await self.upload_files(
                 ref, files or [], approve=approve, selector=selector,
-                timeout=wait_ms,
+                timeout=wait_ms, _approval_resolved=True,
             )
         if selector and not ref:
             return await self.act_selector(action, selector, text=text,
                                            approve=approve, timeout=wait_ms,
-                                           value=value, key=key, **extra)
+                                           value=value, key=key,
+                                           _approval_resolved=True, **extra)
         if action == "new_tab":
             return await self.new_tab(url or text)
         if action == "switch_tab":
@@ -1206,18 +1378,24 @@ class BrowserAgentSession:
             pressed_key = key or text or "Enter"
             risk = classify_risk(pressed_key)
             if risk and not approve:
-                self._record(action, "blocked",
-                             detail=f"approval required (risky key: {risk!r})")
+                self._record(
+                    action, "blocked",
+                    detail=(
+                        f"approval required (risky key: {risk!r}); "
+                        f"{self._approval_hint()}"
+                    ),
+                )
                 raise SessionRefused(
                     "approval_required",
                     f"pressing {pressed_key!r} looks irreversible ({risk!r}); "
-                    "re-send with approve=true",
+                    f"{self._approval_hint()}",
                 )
             if self.require_approval and not approve:
-                self._record(action, "blocked", detail="session requires approval")
+                self._record(action, "blocked",
+                             detail=f"session requires approval; {self._approval_hint()}")
                 raise SessionRefused(
                     "approval_required",
-                    "session requires approve=true for input actions",
+                    f"session requires approval for input actions; {self._approval_hint()}",
                 )
             if not self.last_url:
                 try:
@@ -1370,26 +1548,40 @@ class BrowserAgentSession:
             risk_parts.append(pressed_key)
         risk = None if action in ("hover", "wheel") else classify_risk(*risk_parts)
         if risk and not approve:
-            self._record(action, "blocked", ref=ref,
-                         detail=f"approval required (risky element: {risk!r})")
+            self._record(
+                action, "blocked", ref=ref,
+                detail=(
+                    f"approval required (risky element: {risk!r}); "
+                    f"{self._approval_hint()}"
+                ),
+            )
             raise SessionRefused(
                 "approval_required",
-                f"element looks irreversible ({risk!r}); re-send with approve=true",
+                f"element looks irreversible ({risk!r}); {self._approval_hint()}",
             )
         if action == "drag" and not approve:
-            self._record(action, "blocked", ref=ref,
-                         detail="pointer drag requires approve=true")
+            self._record(
+                action, "blocked", ref=ref,
+                detail=(
+                    "pointer drag requires approval; "
+                    f"{self._approval_hint()}"
+                ),
+            )
             raise SessionRefused(
                 "approval_required",
                 "pointer drag dispatches raw pointer movement the risk classifier "
-                "cannot see; re-send with approve=true",
+                f"cannot see; {self._approval_hint()}",
             )
         # Hover/wheel are non-mutating; session-wide approval gates apply to
         # actions that change page/form state or issue unclassified gestures.
         if action not in ("hover", "wheel") and self.require_approval and not approve:
-            self._record(action, "blocked", ref=ref, detail="session requires approval")
+            self._record(
+                action, "blocked", ref=ref,
+                detail=f"session requires approval; {self._approval_hint()}",
+            )
             raise SessionRefused(
-                "approval_required", "session requires approve=true for input actions",
+                "approval_required",
+                f"session requires approval for input actions; {self._approval_hint()}",
             )
 
         if action in ("click", "dblclick"):
@@ -1535,9 +1727,12 @@ class BrowserAgentSession:
             )
         self.last_url = after_url
 
+    @_record_action_outcome
     async def act_selector(self, action: str, selector: str, *, text: str = "",
                            value: str = "", key: str = "",
                            approve: bool = False, timeout: Optional[int] = None,
+                           approval_token: str = "",
+                           _approval_resolved: bool = False,
                            **extra) -> dict:
         """Dispatch a primitive by CSS/XPath selector (bypasses the catalog).
 
@@ -1551,13 +1746,22 @@ class BrowserAgentSession:
                           "set_range"):
             raise SessionRefused("unknown_action", f"unsupported action: {action}")
         self._require_agent_control(action)
+        if not _approval_resolved:
+            approve = self._resolve_approval(
+                action, approve, approval_token, selector=selector,
+                text=text, value=value, key=key, extra=extra,
+            )
         if not (selector or "").strip():
             raise SessionRefused("invalid_step", "selector is empty")
         if not approve:
-            self._record(action, "blocked", detail="selector actions require approve=true")
+            self._record(
+                action, "blocked",
+                detail=f"selector actions require approval; {self._approval_hint()}",
+            )
             raise SessionRefused(
                 "approval_required",
-                "selector actions address unclassified elements; re-send with approve=true",
+                "selector actions address unclassified elements; "
+                f"{self._approval_hint()}",
             )
         if action == "select" and not (value or text).strip():
             raise SessionRefused("invalid_step", "select requires a non-empty option value")
@@ -1700,20 +1904,30 @@ class BrowserAgentSession:
 
     async def upload_files(self, ref: str, files: Any, *, approve: bool = False,
                            selector: str = "", chooser: Optional[bool] = None,
-                           timeout: Optional[int] = None) -> dict:
+                           timeout: Optional[int] = None,
+                           approval_token: str = "",
+                           _approval_resolved: bool = False) -> dict:
         """Attach local files to a file input, or feed the picker a button opens.
 
         Uploads read from the engine's own disk and the risk classifier cannot
-        see file contents, so they always need ``approve=true`` plus a path that
-        resolves inside the configured upload roots.
+        see file contents, so they always need ``approve=true`` (or a signed
+        approval token in signed-approval mode) plus a path that resolves
+        inside the configured upload roots.
         """
         self._require_agent_control("upload")
+        if not _approval_resolved:
+            approve = self._resolve_approval(
+                "upload", approve, approval_token, ref=ref,
+                selector=selector, files=files,
+            )
         if not approve:
-            self._record("upload", "blocked", ref=ref or None,
-                         detail="uploads require approve=true")
+            self._record(
+                "upload", "blocked", ref=ref or None,
+                detail=f"uploads require approval; {self._approval_hint()}",
+            )
             raise SessionRefused(
                 "approval_required",
-                "upload reads local files; re-send with approve=true",
+                f"upload reads local files; {self._approval_hint()}",
             )
         paths = resolve_upload_paths(files)
         element = self.catalog.get(ref) if ref else None
@@ -1793,6 +2007,7 @@ class BrowserAgentSession:
                         files=item.get("files"),
                         dialog=item.get("dialog", ""),
                         timeout=item.get("timeout"),
+                        approval_token=str(item.get("approval_token") or ""),
                         **gesture,
                     )
                 else:
@@ -1800,9 +2015,21 @@ class BrowserAgentSession:
                     # check, hover, wait, assert_*, navigate, download, …) is
                     # fair game in a batch too — with observe=False so the batch
                     # pays for one observation, not one per act.
-                    summary, extra = await self._run_step(
-                        dict(item), approve=wants_approve, observe=False,
-                    )
+                    step_token = str(item.get("approval_token") or "")
+                    if step_token:
+                        wants_approve = self._resolve_step_approval(
+                            dict(item), True, step_token,
+                        )
+                    elif signed_approvals_required():
+                        wants_approve = False
+                    try:
+                        if step_token:
+                            self._preapproved_step = True
+                        summary, extra = await self._run_step(
+                            dict(item), approve=wants_approve, observe=False,
+                        )
+                    finally:
+                        self._preapproved_step = False
                     entry["detail"] = summary
                 entry["ok"] = True
                 if extra.get("uploaded"):
@@ -2115,11 +2342,31 @@ class BrowserAgentSession:
             begin = getattr(self.page, "begin_step", None)
             if callable(begin):
                 begin(f"{i}:{action}")
+            receipts_before = len(self.steps)
             try:
-                step_approve = bool(step.get("approve", approve))
-                detail, evidence = await self._run_step(
-                    step, approve=step_approve, observe=observe,
-                )
+                step_token = str(step.get("approval_token") or "")
+                if step_token:
+                    step_approve = self._resolve_step_approval(
+                        step, True, step_token,
+                    )
+                elif signed_approvals_required():
+                    step_approve = False
+                else:
+                    step_approve = bool(step.get("approve", approve))
+                try:
+                    if step_token:
+                        self._preapproved_step = True
+                    detail, evidence = await self._run_step(
+                        step, approve=step_approve, observe=observe,
+                    )
+                finally:
+                    self._preapproved_step = False
+                if len(self.steps) == receipts_before:
+                    # Not every action family writes its own receipt (asserts,
+                    # waits, downloads, …). Close that gap here so the chain
+                    # covers every flow step, not just the ones that call act().
+                    self._record(action, "ok",
+                                 detail=f"step {i}: {str(detail or action)[:140]}")
                 if detail:
                     result["detail"] = detail
                 if evidence:
@@ -2132,6 +2379,19 @@ class BrowserAgentSession:
                                         "bytes": evidence.get("screenshot_bytes", 0)})
                 passed += 1
             except SessionRefused as refusal:
+                if len(self.steps) == receipts_before:
+                    outcome = (
+                        "blocked"
+                        if refusal.reason in _FLOW_BLOCKED_REASONS
+                        else "failed"
+                    )
+                    self._record(
+                        action, outcome,
+                        detail=(
+                            f"step {i} ({refusal.reason}): "
+                            f"{refusal.detail or refusal.reason}"
+                        )[:200],
+                    )
                 result["status"] = classify_step_failure(refusal.reason)
                 result["reason"] = refusal.reason
                 result["error"] = refusal.detail or refusal.reason
@@ -2151,6 +2411,14 @@ class BrowserAgentSession:
                                 failure_cause.pop("screenshot_base64"))
                 failed += 1
             except Exception as exc:  # unexpected page/tool error
+                if len(self.steps) == receipts_before:
+                    self._record(
+                        action, "failed",
+                        detail=(
+                            f"step {i} (harness_error): "
+                            f"{type(exc).__name__}: {str(exc)[:140]}"
+                        )[:200],
+                    )
                 result["status"] = "inconclusive"
                 result["reason"] = "harness_error"
                 result["error"] = str(exc)[:300]
@@ -2386,11 +2654,17 @@ class BrowserAgentSession:
                     "this flow forbids JS-dependent steps (forbid_evaluate)",
                 )
             if not approve:
+                self._record("evaluate", "blocked", detail="evaluate requires approve=true")
                 raise SessionRefused(
                     "approval_required",
                     "evaluate runs arbitrary JS; re-send with approve=true",
                 )
-            result = await self._call_optional("eval_js", script)
+            try:
+                result = await self._call_optional("eval_js", script)
+            except Exception as exc:
+                self._record("evaluate", "failed",
+                             detail=f"{type(exc).__name__}: {str(exc)[:140]}")
+                raise
             if observe:
                 await self._read_state()
             # A step may override the session's scrubbing policy. `scrub: false`
@@ -2401,16 +2675,19 @@ class BrowserAgentSession:
             # report.
             text = self._scrub_step(str(result if result is not None else ""),
                                     step.get("scrub"))[:MAX_ASSERT_TEXT]
+            self._record("evaluate", "ok", detail=f"evaluated {len(text)} char(s)")
             self._capture_step({"action": "evaluate", "script": script[:200]})
             return "evaluated", {"evaluated": text}
 
         if action in ("wait", "wait_for"):
             await self._run_wait(step, timeout, approve)
             await self._read_state()
+            self._record(action, "ok", detail="wait condition satisfied")
             return "waited", {}
 
         if action == "screenshot":
             b64 = await self._call_optional("screenshot", bool(step.get("full_page", False)))
+            self._record("screenshot", "ok", detail=f"captured {len(b64 or '')} char(s)")
             return "screenshot captured", {
                 "screenshot_base64": b64,
                 "screenshot_bytes": len(b64) * 3 // 4,
@@ -2423,6 +2700,8 @@ class BrowserAgentSession:
             from backend.modules.browser_assertions import evaluate_assert
 
             passed, message = await evaluate_assert(self, step, state)
+            self._record(action, "ok" if passed else "failed",
+                         detail=str(message)[:MAX_ASSERT_TEXT])
             if not passed:
                 raise SessionRefused("assertion_failed", message)
             return message, {}
@@ -2682,14 +2961,40 @@ class BrowserAgentSession:
                          key: str = "", text: str = "") -> dict:
         """Coordinate-based input passthrough (SwiftUI live viewport)."""
         self.touch()
+        kind_l = (kind or "").lower()
+        if (
+            signed_approvals_required()
+            and not self.human_takeover
+            and kind_l in ("click", "type", "keydown", "keypress", "press")
+        ):
+            reason = (
+                "coordinate input requires an active human takeover in "
+                "signed-approval mode"
+            )
+            self._record("input", "blocked", detail=f"{kind_l}: {reason}")
+            raise SessionRefused("approval_required", reason)
         send = getattr(self.page, "send_input", None)
         if callable(send):
             try:
-                return await send(kind, x=x, y=y, delta_x=delta_x, delta_y=delta_y, key=key, text=text)
+                result = await send(
+                    kind, x=x, y=y, delta_x=delta_x, delta_y=delta_y,
+                    key=key, text=text,
+                )
+                ok = bool((result or {}).get("ok", True)) if isinstance(result, dict) else True
+                detail = f"{kind_l} at ({x:g},{y:g})"
+                if key:
+                    detail += f" key={key[:20]}"
+                if text:
+                    detail += f" chars={len(text)}"
+                self._record("input", "ok" if ok else "failed", detail=detail)
+                return result
             except Exception as e:
+                self._record(
+                    "input", "failed",
+                    detail=f"{kind_l}: {type(e).__name__}: {str(e)[:120]}",
+                )
                 return {"ok": False, "error": str(e)[:200]}
         # Fake pages in tests have no mouse: emulate click/type via catalog.
-        kind_l = (kind or "").lower()
         if kind_l == "click":
             await self._read_state()
             best = None
@@ -2800,13 +3105,20 @@ class BrowserAgentSession:
             await asyncio.sleep(0.1)
 
     def receipts(self) -> dict:
-        hashes = [s.step_hash for s in self.steps if s.step_hash]
+        """Full append-only receipt chain from genesis plus verification verdict."""
+        steps = [s.to_dict() for s in self.steps]
+        chain = verify_receipt_chain(steps)
         return {
             "session_id": self.id,
-            "steps": [s.to_dict() for s in self.steps],
-            "count": len(self.steps),
-            "merkle_root": merkle_root(hashes),
-            "chain_head": hashes[-1] if hashes else None,
+            "steps": steps,
+            "count": len(steps),
+            "merkle_root": chain["merkle_root"],
+            "chain_head": chain["chain_head"],
+            "chain_genesis": chain["genesis_hash"],
+            "chain_valid": bool(chain["valid"]),
+            "verified_from_genesis": bool(
+                chain["valid"] and chain["checked"] == len(steps)
+            ),
             "allow_domains": self.allow_domains,
             "human_takeover": self.human_takeover,
         }

@@ -17,7 +17,7 @@ nothing else — no `backend.*`, no project code. That is the point.
 ```json
 {
   "version": 1,
-  "kind": "audit_report | x402_receipts | dcm_settlement",
+  "kind": "audit_report | x402_receipts | dcm_settlement | browser_session",
   "created_at": 1760000000.0,
   "subject": { "audit_id": 1, "url": "https://example.com" },
   "payload": { "findings": [ ... ] },
@@ -39,7 +39,14 @@ Three properties make it checkable:
 2. **Metadata is signed too.** The signature covers a signing statement —
    `version`, `kind`, `created_at`, `subject`, `payload_hash` — so a
    timestamp or subject cannot be swapped after signing.
-3. **Anchoring is optional and explicit.** A bundle's `payload_hash` can be
+3. **Browser-session bundles replay their receipt chain.** For
+   `browser_session` bundles the standalone verifier (and `verify_bundle`)
+   walks `payload.steps` from genesis: `seq` must start at 1, `prev_hash`
+   links each step, each `step_hash` is recomputed from the canonical fields,
+   and `count`, `chain_head` and `merkle_root` are recomputed and compared. A
+   producer that signs a truncated, reordered or altered chain is rejected even
+   though its Ed25519 signature is valid.
+4. **Anchoring is optional and explicit.** A bundle's `payload_hash` can be
    written to Solana (memo program) or the labelled mock transport through
    the same anchor module MeshPay uses.
 
@@ -112,8 +119,12 @@ curl -s -X POST localhost:8001/evidence/anchor \
 
 1. **Key custody is file-based** (0600 file or env var). Production should
    move it to the vault/KMS; revocation is not implemented.
-2. **Bundles are not yet exposed over MCP** — routes and CLI-style curl for
-   now (`evidence_*` MCP tools are a small follow-up).
+2. **Browser-session evidence is exposed over REST, not yet as an MCP
+   evidence-bundle tool** (`GET /browser/sessions/{id}/receipts` and
+   `browser_session_receipts` expose the full chain with `chain_valid`;
+   `POST /browser/sessions/{id}/evidence` signs and stores the bundle). The log
+   itself is in memory until exported/signed; there is no external anchor or
+   receipts UI by default.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

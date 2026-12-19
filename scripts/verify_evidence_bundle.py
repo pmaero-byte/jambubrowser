@@ -27,6 +27,12 @@ What is checked:
 
 The signing statement is rebuilt exactly as the spec below describes; every
 field is read from the bundle, so no knowledge of the producer is required.
+
+For ``browser_session`` bundles, the embedded receipt hash chain is also
+replayed from genesis (``seq`` 1, ``prev_hash: null``): each ``step_hash`` is
+recomputed from its canonical fields, links are checked, and the count,
+``chain_head`` and ``merkle_root`` are recomputed and compared. This catches a
+producer that signs a forged or truncated chain.
 """
 from __future__ import annotations
 
@@ -110,6 +116,69 @@ REQUIRED = (
 )
 
 
+STEP_HASH_FIELDS = (
+    "seq", "ts", "action", "outcome", "url", "ref", "detail", "prev_hash",
+)
+
+
+def _merkle_root(leaf_hexes: list[str]) -> str | None:
+    """Recompute the MeshPay Merkle root (domain-separated, odd promote)."""
+    if not leaf_hexes:
+        return None
+    level = [
+        hashlib.sha256(b"\x00" + bytes.fromhex(h)).digest()
+        for h in leaf_hexes
+    ]
+    while len(level) > 1:
+        nxt = []
+        for i in range(0, len(level) - 1, 2):
+            nxt.append(hashlib.sha256(
+                b"\x01" + level[i] + level[i + 1]
+            ).digest())
+        if len(level) % 2 == 1:
+            nxt.append(level[-1])
+        level = nxt
+    return level[0].hex()
+
+
+def verify_browser_receipt_chain(payload) -> tuple[bool, str]:
+    """Replay a browser_session payload's receipt chain from genesis."""
+    if not isinstance(payload, dict):
+        return False, "browser_session payload is not an object"
+    steps = payload.get("steps")
+    if not isinstance(steps, list):
+        return False, "payload.steps is not a list"
+    hashes: list[str] = []
+    prev: str | None = None
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            return False, f"step {index} is not an object"
+        if isinstance(step.get("seq"), bool) or step.get("seq") != index + 1:
+            return False, f"step {index} seq is not {index + 1} (genesis/order broken)"
+        if step.get("prev_hash") != prev:
+            return False, f"step {index} prev_hash does not link to previous step"
+        body = {key: step.get(key) for key in STEP_HASH_FIELDS}
+        try:
+            expected = hashlib.sha256(
+                js_dumps(body).encode("utf-8")
+            ).hexdigest()
+        except Exception as exc:
+            return False, f"step {index} cannot be hashed: {exc}"
+        if step.get("step_hash") != expected:
+            return False, f"step {index} step_hash mismatch"
+        hashes.append(expected)
+        prev = expected
+    head = hashes[-1] if hashes else None
+    root = _merkle_root(hashes)
+    if "count" in payload and payload["count"] != len(hashes):
+        return False, f"count {payload['count']!r} != {len(hashes)}"
+    if "chain_head" in payload and payload["chain_head"] != head:
+        return False, "chain_head mismatch"
+    if "merkle_root" in payload and payload["merkle_root"] != root:
+        return False, "merkle_root mismatch"
+    return True, f"receipt chain verified from genesis ({len(hashes)} steps)"
+
+
 def verify(bundle: dict) -> tuple[bool, list[tuple[str, bool, str]]]:
     checks: list[tuple[str, bool, str]] = []
 
@@ -158,7 +227,6 @@ def verify(bundle: dict) -> tuple[bool, list[tuple[str, bool, str]]]:
     ))
 
     try:
-        from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
         public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(bundle["public_key"]))
@@ -169,6 +237,13 @@ def verify(bundle: dict) -> tuple[bool, list[tuple[str, bool, str]]]:
     except Exception as e:
         signature_ok, note = False, f"signature invalid: {type(e).__name__}"
     checks.append(("signature", signature_ok, note))
+
+    if bundle.get("kind") == "browser_session":
+        try:
+            chain_ok, chain_note = verify_browser_receipt_chain(bundle.get("payload"))
+        except Exception as exc:
+            chain_ok, chain_note = False, f"receipt chain error: {exc}"
+        checks.append(("receipt_chain", chain_ok, chain_note))
 
     return all(ok for _, ok, _ in checks), checks
 

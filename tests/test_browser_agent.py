@@ -12,14 +12,14 @@ import asyncio
 
 import pytest
 
+from backend.decentralized.evidence import verify_bundle
 from backend.modules.browser_agent import (
-    BrowserAgentSession,
     BrowserAgentService,
+    BrowserAgentSession,
     SessionRefused,
     classify_risk,
     host_allowed,
 )
-from backend.decentralized.evidence import verify_bundle
 
 
 def run(coro):
@@ -261,9 +261,9 @@ class TestReceipts:
         assert all(hashes)
         assert receipts["chain_head"] == hashes[-1]
 
-        from backend.decentralized.meshpay import js_dumps, merkle_root
-        from backend.modules.browser_agent import Step
         import hashlib
+
+        from backend.decentralized.meshpay import js_dumps, merkle_root
 
         # Recompute the chain exactly as the service does.
         prev = None
@@ -420,6 +420,7 @@ class TestRoutes:
     @pytest.fixture
     def client(self, monkeypatch):
         from fastapi.testclient import TestClient
+
         from backend.engine import app
         from backend.modules import browser_agent
 
@@ -489,6 +490,45 @@ class TestRoutes:
     def test_unknown_session_is_404(self, client):
         assert client.get("/browser/sessions/nope").status_code == 404
         assert client.get("/browser/sessions/nope/snapshot").status_code == 404
+
+    def test_signed_approval_token_over_http(self, client, monkeypatch):
+        monkeypatch.setenv("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS", "1")
+        monkeypatch.setenv("JAMBU_BROWSER_APPROVAL_SECRET", "http-secret")
+        monkeypatch.setenv("JAMBU_ADMIN_API_KEY", "http-admin")
+        session = self._install_session(monkeypatch)
+        seed_elements(session.page)
+        sid = session.id
+        client.get(f"/browser/sessions/{sid}/snapshot")
+
+        denied = client.post(f"/browser/sessions/{sid}/act", json={
+            "action": "click", "ref": "@e3", "approve": True,
+        })
+        assert denied.status_code == 403
+        assert denied.json()["detail"]["reason"] == "approval_required"
+
+        issued = client.post(
+            f"/browser/sessions/{sid}/approvals",
+            headers={"X-Admin-Api-Key": "http-admin"},
+            json={"action": "click", "ref": "@e3"},
+        )
+        assert issued.status_code == 200, issued.text
+        token = issued.json()["token"]
+        ok = client.post(f"/browser/sessions/{sid}/act", json={
+            "action": "click", "ref": "@e3", "approval_token": token,
+        })
+        assert ok.status_code == 200, ok.text
+        replay = client.post(f"/browser/sessions/{sid}/act", json={
+            "action": "click", "ref": "@e3", "approval_token": token,
+        })
+        assert replay.status_code == 403
+        assert replay.json()["detail"]["reason"] == "approval_replayed"
+
+        bad_admin = client.post(
+            f"/browser/sessions/{sid}/approvals",
+            headers={"X-Admin-Api-Key": "wrong"},
+            json={"action": "click", "ref": "@e3"},
+        )
+        assert bad_admin.status_code == 403
 
     def test_snapshot_compact_query_params(self, client, monkeypatch):
         session = self._install_session(monkeypatch)

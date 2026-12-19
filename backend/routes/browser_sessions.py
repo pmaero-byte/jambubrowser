@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, validator
 
@@ -27,7 +27,12 @@ profiles_router = APIRouter(prefix="/browser/profiles", tags=["browser-profiles"
 
 
 def _refusal_to_http(refusal: SessionRefused) -> HTTPException:
-    status = 404 if refusal.reason == "not_found" else 429 if refusal.reason == "session_limit" else 403
+    status = (
+        404 if refusal.reason == "not_found"
+        else 429 if refusal.reason == "session_limit"
+        else 503 if refusal.reason == "approval_unavailable"
+        else 403
+    )
     return HTTPException(
         status_code=status,
         detail={"reason": refusal.reason, "message": refusal.detail or refusal.reason},
@@ -140,6 +145,7 @@ class ActRequest(BaseModel):
     value: str = ""       # select option value (falls back to text)
     key: str = ""         # press key (falls back to text, default Enter)
     approve: bool = False
+    approval_token: str = ""  # signed one-time operator approval token
     selector: str = ""
     files: Optional[list[str]] = None
     dialog: Optional[str] = None
@@ -492,12 +498,88 @@ async def act(session_id: str, req: ActRequest):
     try:
         return await session.act(
             req.action, req.ref, text=req.text, approve=req.approve,
+            approval_token=req.approval_token,
             selector=req.selector, files=req.files, dialog=req.dialog,
             timeout=req.timeout, value=req.value, key=req.key,
             tab=req.tab, url=req.url, **gesture,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
+
+
+class ApprovalIssueRequest(ActRequest):
+    """Operator request for a signed, one-time action approval token.
+
+    ``kind="act"`` (default) binds the supplied action fields + the session's
+    current page URL, matching a later ``/act`` call. ``kind="step"`` binds a
+    declarative flow-step object supplied in ``step`` instead.
+    """
+    action: str = ""
+    kind: str = "act"
+    step: Optional[dict] = None
+    ttl_seconds: Optional[int] = None
+
+
+@router.post("/{session_id}/approvals")
+async def issue_session_approval(session_id: str, req: ApprovalIssueRequest,
+                                 request: Request):
+    """Issue a signed one-time approval token (admin-protected, fail closed)."""
+    import hmac
+    import os
+
+    from backend.core.approval import (
+        ApprovalError,
+        act_operation,
+        approval_secret,
+        issue_approval_token,
+        step_operation,
+    )
+
+    admin_key = (os.environ.get("JAMBU_ADMIN_API_KEY") or "").strip()
+    presented = request.headers.get("x-admin-api-key", "")
+    if not admin_key:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "browser approvals are disabled: set JAMBU_ADMIN_API_KEY and "
+                "send it in the X-Admin-Api-Key header"
+            ),
+        )
+    if not presented or not hmac.compare_digest(presented, admin_key):
+        raise HTTPException(status_code=403, detail="invalid admin key")
+    session = _get(session_id)
+    kind = (req.kind or "act").strip().lower()
+    if kind == "act":
+        gesture = {
+            k: v for k, v in {
+                "to": req.to, "dx": req.dx, "dy": req.dy,
+                "steps": req.steps, "button": req.button,
+                "modifiers": req.modifiers, "press": req.press,
+            }.items() if v is not None
+        }
+        operation = act_operation(
+            page_url=session.last_url, action=req.action, ref=req.ref,
+            selector=req.selector, text=req.text, value=req.value,
+            key=req.key, files=req.files, dialog=req.dialog,
+            tab=req.tab, url=req.url, extra=gesture,
+        )
+    elif kind == "step":
+        if not isinstance(req.step, dict) or not req.step:
+            raise HTTPException(status_code=422, detail="kind=step requires a non-empty step object")
+        operation = step_operation(req.step)
+    else:
+        raise HTTPException(status_code=422, detail="kind must be 'act' or 'step'")
+    try:
+        issued = issue_approval_token(
+            approval_secret(), session_id=session.id, operation=operation,
+            ttl_seconds=req.ttl_seconds,
+        )
+    except ApprovalError as exc:
+        status = 503 if exc.code == "approval_unavailable" else 400
+        raise HTTPException(status_code=status, detail=exc.message)
+    issued["kind"] = kind
+    issued["page"] = session.last_url
+    return issued
 
 
 @router.post("/{session_id}/act_batch")
@@ -760,6 +842,12 @@ async def session_evidence(session_id: str):
 
     session = _get(session_id)
     receipt_log = session.receipts()
+    if not receipt_log.get("chain_valid"):
+        raise HTTPException(
+            status_code=500,
+            detail={"reason": "receipt_chain_invalid",
+                    "message": "session receipt chain failed verification"},
+        )
     bundle = build_bundle(
         "browser_session",
         {
@@ -767,6 +855,9 @@ async def session_evidence(session_id: str):
             "allow_domains": session.allow_domains,
             "steps": receipt_log["count"],
             "merkle_root": receipt_log["merkle_root"],
+            "chain_head": receipt_log.get("chain_head"),
+            "chain_genesis": receipt_log.get("chain_genesis"),
+            "verified_from_genesis": receipt_log.get("verified_from_genesis"),
         },
         receipt_log,
     )

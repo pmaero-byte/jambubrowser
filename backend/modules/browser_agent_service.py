@@ -36,6 +36,45 @@ from backend.modules.browser_page import NetworkPolicy, PlaywrightPage
 
 log = logging.getLogger("jambu.browser_agent_service")
 
+
+def _truthy(raw: Optional[str]) -> bool:
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def operator_policy_domains() -> list[str]:
+    """Optional operator domain allowlist from ``JAMBU_BROWSER_ALLOWED_DOMAINS``."""
+    raw = (os.environ.get("JAMBU_BROWSER_ALLOWED_DOMAINS") or "").strip()
+    return [
+        part.strip().lower().rstrip(".")
+        for part in raw.replace("\n", ",").split(",")
+        if part.strip()
+    ]
+
+
+def enforce_operator_policy(
+    allow_domains: list[str], require_approval: bool,
+    scrub_pii: Optional[bool],
+) -> tuple[list[str], bool, Optional[bool]]:
+    """Apply server-side operator policy that a caller/model cannot widen."""
+    domains = [str(d).strip().lower().rstrip(".") for d in allow_domains if str(d).strip()]
+    policy = operator_policy_domains()
+    if policy:
+        from backend.modules.browser_agent import host_allowed
+
+        outside = [d for d in domains if not host_allowed(d, policy)]
+        if outside or not domains:
+            raise SessionRefused(
+                "blocked_domain",
+                f"requested allow_domains {outside or domains} are outside "
+                f"the operator policy JAMBU_BROWSER_ALLOWED_DOMAINS={policy}",
+            )
+    if _truthy(os.environ.get("JAMBU_BROWSER_FORCE_APPROVAL")):
+        require_approval = True
+    if _truthy(os.environ.get("JAMBU_BROWSER_FORCE_SCRUB_PII")):
+        scrub_pii = True
+    return domains, bool(require_approval), scrub_pii
+
+
 # ---------------------------------------------------------------------------
 
 class BrowserAgentService:
@@ -91,6 +130,9 @@ class BrowserAgentService:
                 "session_limit",
                 f"max {self.max_sessions} concurrent sessions — close one first",
             )
+        allow_domains, require_approval, scrub_pii = enforce_operator_policy(
+            allow_domains, require_approval, scrub_pii,
+        )
         session_id = f"bs-{uuid.uuid4().hex[:10]}"
 
         # Resolve the egress mode before any browser process or proxy is
@@ -320,9 +362,9 @@ class BrowserAgentService:
             receipts = session.receipts()
         finally:
             closed = await self.close(session.id)
-        report["scrub_pii"] = effective_scrub
+        report["scrub_pii"] = bool(getattr(session, "scrub_pii", effective_scrub))
         report["session_id"] = session.id
-        report["allow_domains"] = domains
+        report["allow_domains"] = list(getattr(session, "allow_domains", domains))
         report["receipts"] = {
             "count": receipts["count"], "merkle_root": receipts["merkle_root"],
         }

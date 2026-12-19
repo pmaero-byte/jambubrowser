@@ -30,7 +30,7 @@ The strategic bet is that, after the retreat of standalone agentic browsers and 
 | **RQ2** | Does an observation-driven observe→act loop outperform plan-once tool calling on real websites? | The native agent previously chose tool arguments before seeing a page, which cannot generalise to live UIs. | `browser_task` implements the loop; plan-once remains the default planner. Comparative study specified, not run. |
 | **RQ3** | Can deterministic capability controls contain prompt injection better than classifier-based detection? | Adaptive attacks bypass most detectors; environment controls are the only ones that survive incidents. | Engine-origin denylist, allowlists, approvals and receipting implemented; adaptive evaluation not yet run. |
 | **RQ4** | What is the cost/accuracy frontier of local-first browsing versus cloud-planner architectures? | Local execution preserves sessions and privacy but may lose planning quality; cloud planners see the page but widen the trust boundary. | Local providers supported; no published cost/accuracy curve. |
-| **RQ5** | Can tamper-evident receipts make agent actions independently auditable without trusting the runtime? | Auditability is the product thesis; a log the producer can forge is not evidence. | Hash chain, Merkle root and Ed25519 bundles implemented; independent verifier exists; chain-completeness gaps remain. |
+| **RQ5** | Can tamper-evident receipts make agent actions independently auditable without trusting the runtime? | Auditability is the product thesis; a log the producer can forge is not evidence. | Append-only hash chain from genesis, Merkle root, Ed25519 bundles and full-chain verification in the standalone verifier implemented/tested; no external timestamp anchor or receipts UI yet, and the real-model study is ungraded. |
 | **RQ6** | Can one egress policy enforce no-public-egress without breaking local web-app testing? | "Local-first" is meaningless if a subresource, model call or scraper can leave the machine. | `offline` is the default; one policy covers browser routing, navigation and engine HTTP; tested, plus an opt-in kernel isolation wrapper (macOS Seatbelt / Linux netns) with startup fail-closed check. |
 | **RQ7** | Does a deterministic, non-exploiting security-gap report change what developers fix? | Agents should surface openings, not only complete tasks; the report must be useful without being a penetration test. | Passive checks and bounded same-origin probes implemented; developer study not run. |
 
@@ -61,8 +61,9 @@ An observation returns a catalog of interactive elements with short refs (`@e1`,
 A session carries an allowlist and approval policy, and the runtime enforces them on every navigation and action. The engine's own HTTP surface is a hard deny, including loopback spellings and DNS aliases that resolve to loopback. Risky element names (`buy`, `pay`, `delete`, `send`, …) require explicit approval. Password, OTP and payment-card values are masked at the snapshot layer; typed values are redacted from receipts.
 
 - **Invariant:** page content cannot widen the session's authority, reach the engine, or read a credential.
-- **Implementation:** `backend/core/security.py` (`is_engine_url`), `backend/modules/browser_agent.py`, `backend/modules/browser_debug.py` (`NetworkPolicy`), `backend/routes/vault.py`.
-- **Honest limit:** `approve=true` is still a normal tool argument in the MCP surface, and the model supplies the allowlist at session creation. A capability token bound to an operator policy is the next step, not a shipped property.
+- **Implementation:** `backend/core/security.py` (`is_engine_url`), `backend/modules/browser_agent.py`, `backend/modules/browser_debug.py` (`NetworkPolicy`), `backend/routes/vault.py`, `backend/core/approval.py`.
+- **Authority modes:** default local mode allows the `approve` boolean; `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1` disables it and requires an admin-issued, short-lived, one-time HMAC token bound to session, page URL, exact action/target/payload (or a full flow step), served by `POST /browser/sessions/{id}/approvals`. Operator env vars (`JAMBU_BROWSER_ALLOWED_DOMAINS`, `JAMBU_BROWSER_FORCE_APPROVAL`, `JAMBU_BROWSER_FORCE_SCRUB_PII`) cap what a model-supplied session open can ask for.
+- **Honest limit:** signed approval mode is opt-in; the default local boolean mode trusts the caller, and the allowlist is still model-supplied unless the operator sets the domain policy env. The approval endpoint requires a separate admin key and secret.
 
 ### M4. Quarantine boundary with typed schemas
 
@@ -77,8 +78,8 @@ Web tools are marked untrusted. Their output is extracted into a closed JSON sch
 The session appends each recorded browser step to a hash chain. It exposes a Merkle root, and evidence bundles sign a canonical payload with Ed25519 so a third party can verify what was signed without running the engine.
 
 - **Invariant:** a consequential action cannot be removed or altered without breaking the chain.
-- **Implementation:** `backend/modules/browser_agent.py` (receipts), `backend/decentralized/evidence.py`, `scripts/verify_evidence_bundle.py`.
-- **Honest limit:** receipts currently omit some mutating actions, truncate at 200 steps, and drop the genesis record; the verifier checks the signature and payload hash but not the full chain. These are tracked gaps, not solved properties.
+- **Implementation:** `backend/core/receipt_chain.py`, `backend/modules/browser_agent.py` (receipts), `backend/decentralized/evidence.py`, `scripts/verify_evidence_bundle.py`.
+- **Honest limit:** the append-only chain now starts at genesis and never truncates, every flow step/direct action records a receipt (including refusals and failures), and both server and standalone verifiers replay each `step_hash`, link, count, chain head and Merkle root. Remaining gaps: the in-memory session log is only preserved when exported as an evidence bundle; there is no external timestamp/SIEM anchor by default, no receipts UI, and the signing key still lives on the producer host unless moved to KMS/vault.
 
 ### M6. Deterministic flow language
 
@@ -170,7 +171,7 @@ This table is intentionally conservative. "Live" means a real Chromium process w
 | Password/OTP masking | Yes | Static + live snapshot | Yes | Not yet | Values absent from snapshot |
 | Receipt redaction | Yes | Yes | — | Not yet | Typed values absent from receipts |
 | Quarantine boundary | Yes | Yes | — | Not yet | Schema validation; coverage gaps |
-| Evidence bundles | Yes | Yes | Existing verifier | Not yet | Signature valid; chain gap remains |
+| Evidence bundles | Yes | Yes | — (in-process fake page + standalone verifier) | Not yet | Signature, full chain + Merkle root verified; no external anchor/UI |
 | Deterministic flows | Yes | Yes | Yes | Not yet | Usable as a test runner |
 | Standard agent benchmark | No | — | — | — | **No score claimed** |
 
@@ -328,14 +329,14 @@ The runtime is general. The repository also ships an **audit engine** in which s
 ## Status and limitations
 
 - **The agent loop is a prototype.** It does not yet use a full observation-fed ReAct executor; `browser_task` is a bounded bridge.
-- **Tabs and persistent authenticated profiles are not implemented.** OAuth popups and multi-tab workflows are outside the current session model.
-- **The MCP surface is large and pinned to an older protocol revision.** Consolidation to a smaller core and MCP 2026-07-28 is planned.
-- **No standard web-agent benchmark score is claimed.** The harness is specified; the number is not.
-- **Security is hardening, not immunity.** Deterministic controls reduce the blast radius of prompt injection; they do not make injection impossible.
+- **Tabs and profiles are implemented with remaining limits.** `target=_blank` popups and explicit tabs plus encrypted named storage profiles work; OAuth/SSO choreography, IndexedDB and some conditional/passkey flows remain outside the benchmarked paths.
+- **The MCP surface speaks 2026-07-28 but is still large.** Structured output, MRTR, tasks, resources, OAuth 2.1 and MCP Apps are implemented; the surface is 59 tools, not the 12-tool core target.
+- **No standard web-agent benchmark score is claimed.** A 25-task local harness and scripted validation exist; the real-model run is blocked by provider HTTP 402.
+- **Security is hardening, not immunity.** Deterministic controls reduce the blast radius of prompt injection; they do not make injection impossible. Signed approval tokens are an opt-in mode, not the default.
 - **The air gap is application-layer.** `offline` blocks every path the engine controls, but a kernel firewall or network namespace is still required for a hard guarantee.
 - **The gap report is not a penetration test.** It checks headers, cookies, forms, DOM patterns, storage keys and a fixed same-origin probe list; it does not exploit findings.
 - **Desktop verification is macOS-first.** Windows and Linux desktop paths are not yet verified to the same standard.
-- **Evidence receipts have coverage gaps.** Some mutating actions and failures are not yet recorded; the chain can truncate.
+- **Evidence receipts still have operational limits.** They are append-only in memory and exported in signed bundles, not streamed to an external anchor/receipts UI by default; non-flow reads like raw tab listing may be unrecorded.
 
 If you need a production browser agent today, use a maintained hosted runtime and keep a human on consequential actions. Jambubrowser is for researchers and operators who need local control, inspectable behaviour, and an auditable record.
 

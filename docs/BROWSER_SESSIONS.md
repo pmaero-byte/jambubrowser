@@ -16,9 +16,10 @@ POST /browser/sessions            {allow_domains: ["example.com"], require_appro
 POST /browser/sessions/{id}/navigate   {url}          # allowlist-checked
 GET  /browser/sessions/{id}/snapshot                  # catalog: @e1… + scrubbed text
 GET  /browser/sessions/{id}/snapshot?compact=true     # token-budgeted projection
-POST /browser/sessions/{id}/act        {action, ref, text?, value?, key?, approve?, timeout?}
-GET  /browser/sessions/{id}/receipts                  # hash chain + Merkle root
-POST /browser/sessions/{id}/evidence                  # signed bundle (E3)
+POST /browser/sessions/{id}/act        {action, ref, text?, value?, key?, approve?, approval_token?, timeout?}
+POST /browser/sessions/{id}/approvals  {action, ref, ...}         # admin-key signed one-time token (or {kind:"step", step:{...}})
+GET  /browser/sessions/{id}/receipts                  # full chain from genesis + chain_valid + Merkle root
+POST /browser/sessions/{id}/evidence                  # signed bundle (chain replayed by verifier)
 DELETE /browser/sessions/{id}
 ```
 
@@ -109,15 +110,19 @@ Playwright `aria_snapshot_json()`:
 | **Engine-origin denylist** | The engine's own HTTP surface (`localhost`/`127.0.0.1`/`::1`/`0.0.0.0`/`host.docker.internal` on the configured port and 8001) is never reachable from a page, an `api` step or a navigation, even when `allow_private=true`. This closes the `/vault/credential/full` oracle. |
 | **Single egress mode** | `offline` (default) allows loopback only; `local` adds RFC1918/ULA private addresses; `online` is explicit public internet. The mode is enforced in navigation, page requests, redirects, WebSockets and `api` steps. Metadata/link-local addresses are blocked in every mode. |
 | **Request-level network policy** | Every page request is intercepted through Playwright routing: subresources, `fetch`/XHR, redirects, API steps, and WebSockets are checked against the same allowlist. Unsafe protocols, disallowed hosts, and private-IP DNS rebinding are aborted. The session info and flow report include a bounded policy report. |
-| **Approval gates** | Sessions can require `approve=true` for input actions; a risk classifier (buy/pay/delete/send/transfer/subscribe/confirm…) **always** requires approval, even when the session doesn't — "Delete account" cannot be clicked by an injected instruction. |
+| **Approval gates** | Sessions can require `approve=true` for input actions; a risk classifier (buy/pay/delete/send/transfer/subscribe/confirm…) **always** requires approval, even when the session doesn't — "Delete account" cannot be clicked by an injected instruction. Flow-runner interactions (`press`/`select`/`check`/`hover`) now route through the same acts/risk gates/receipts instead of calling the adapter directly. With `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1`, boolean approval is ignored and an operator-issued one-time token bound to session, page URL and exact action/step is required; flow steps accept a step-bound `approval_token`. |
+| **Operator policy** | `JAMBU_BROWSER_ALLOWED_DOMAINS` rejects session opens requesting domains outside the operator allowlist; `JAMBU_BROWSER_FORCE_APPROVAL` forces approval on every session; `JAMBU_BROWSER_FORCE_SCRUB_PII` forces scrub-on. The model cannot override these envs from session open. |
+| **Human takeover** | While `human_takeover` is active, mutations (`act`, selector/upload, navigation, tab/storage/profile operations, WebMCP calls, flow mutations) are refused with `human_takeover`; observation stays available. Coordinate input in signed-approval mode also requires takeover or is refused. |
 | **PII scrubbing** | Snapshot text, element names and hrefs, and the computed accessibility tree pass through the shared `PIIDetector` before an agent sees them (`scrub_pii: false` opts out). Password, OTP and payment-card values are always masked at the snapshot layer. |
 | **Ref integrity** | Every snapshot clears stale `data-jambu-ref` attributes; immediately before dispatch the session compares the live tag/name with the catalog and returns `stale_ref` if the element moved or changed. |
-| **Receipts** | Every step — including refusals — is appended with `outcome: ok/blocked/reverted`, hash-chained via MeshPay's JS-faithful serializer. The log has a Merkle root and can be signed into a verifiable evidence bundle. |
-| **Resource bounds** | Max sessions, 15-minute TTL, max steps and elements per snapshot. |
+| **Receipts** | Every flow step and direct action appends a receipt with `outcome: ok/blocked/failed/reverted`, hash-chained from genesis (`seq` 1, `prev_hash` null) with no truncation; per-step failure receipts are written even when the adapter raises. `GET /receipts` reports `chain_valid`, `verified_from_genesis`, `chain_genesis`, `chain_head` and `merkle_root`; signed evidence bundles are verified from genesis by the standalone verifier. |
+| **Resource bounds** | Max sessions, 15-minute TTL, max steps (flow list cap) and elements per snapshot. |
 
 Refusals are explicit HTTP 403s with machine-readable reasons:
-`blocked_domain`, `approval_required`, `unsafe_url`, `unknown_ref`,
-`session_limit` (429), `not_found` (404).
+`blocked_domain`, `approval_required`, `approval_invalid`, `approval_expired`,
+`approval_replayed`, `approval_mismatch`, `unsafe_url`, `unknown_ref`,
+`human_takeover`, `session_limit` (429), `not_found` (404),
+`approval_unavailable` (503).
 
 ## Live verification (real Playwright, real example.com)
 

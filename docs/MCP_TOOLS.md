@@ -163,27 +163,29 @@ Args:
 **Signature**
 
 ```python
-browser_session_act(session_id: str, action: str, ref: str = '', text: str = '', approve: bool = False, files: str = '', dialog: str = '', value: str = '', key: str = '', tab: str = '', url: str = '')
+browser_session_act(session_id: str, action: str, ref: str = '', text: str = '', approve: bool = False, files: str = '', dialog: str = '', value: str = '', key: str = '', tab: str = '', url: str = '', approval_token: str = '')
 ```
 
 **Description**
 
 Deterministic dispatch by catalog ref. Refusals are explicit: blocked
 domains, unknown refs, and actions needing approval (risky elements such
-as delete/pay/send always require approve=true).
+as delete/pay/send always require approve=true or an operator token).
 
 Args:
     session_id: Session id
     action: click, type, select, press, check, uncheck, hover or upload
     ref: Element ref from the last snapshot (e.g. @e3)
     text: Text to type (for action="type"), select value fallback, or press key fallback
-    approve: Explicit approval for input/risky actions
+    approve: Explicit approval for input/risky actions (ignored in signed-approval mode)
     files: Comma-separated local file paths (for action="upload"); must sit inside JAMBU_UPLOAD_ROOTS
     dialog: Answer the dialog this action raises: "accept", "dismiss", or "accept:<text>" for prompt()
     value: Option value for action="select" (falls back to text)
     key: Key for action="press" (falls back to text, default Enter)
     tab: Tab id for action="switch_tab"/"close_tab"
     url: Target URL for action="new_tab"
+    approval_token: Signed one-time operator approval token from the
+        admin-protected /browser/sessions/{id}/approvals endpoint
 
 ### `browser_session_act_batch`
 
@@ -314,16 +316,18 @@ Args:
 **Signature**
 
 ```python
-browser_session_receipts(session_id: str)
+browser_session_receipts(session_id: str, full: bool = False)
 ```
 
 **Description**
 
 Hash-chained receipt log for a session (every action, blocked or not),
-with the Merkle root that can be signed into an evidence bundle.
+with genesis/head, chain verification and the Merkle root that can be
+signed into an evidence bundle.
 
 Args:
     session_id: Session id
+    full: Include every receipt step (the default shows the last 10)
 
 ### `browser_session_run`
 

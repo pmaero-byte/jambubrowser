@@ -44,11 +44,20 @@ async def run_dialog_and_navigation(session, action: str, step: dict, observe: b
         return f"→ {res['url']}", {}
 
     if action in ("reload", "back", "forward"):
-        await session._call_optional({"reload": "reload", "back": "go_back",
-                                   "forward": "go_forward"}[action])
+        try:
+            await session._call_optional({"reload": "reload", "back": "go_back",
+                                          "forward": "go_forward"}[action])
+        except SessionRefused:
+            raise
+        except Exception as exc:
+            session._record(action, "failed",
+                            detail=f"{type(exc).__name__}: {str(exc)[:160]}")
+            raise
         await session._read_state()
         if session._settle_ms:
             await session._wait_network_quiet(session._settle_ms)
+        session._record(action, "ok", detail=f"{action} {session.last_url or 'page'}")
+        session._capture_step({"action": action})
         return action, {}
 
     return None  # action not handled by this family
@@ -179,8 +188,10 @@ async def run_pointer_step(session, action: str, step: dict, approve: bool,
 
     if observe:
         await session._read_state()
+    detail = _describe_pointer(action, info)
+    session._record(action, "ok", detail=detail[:160])
     session._capture_step(_recorded_pointer_step(action, step, selector, info))
-    return _describe_pointer(action, info), dict(info or {})
+    return detail, dict(info or {})
 
 
 def _pointer_is_readonly(action: str, step: dict) -> bool:
@@ -324,21 +335,17 @@ async def run_interaction(session, action: str, step: dict, approve: bool, obser
         key = step.get("key") or step.get("value") or "Enter"
         selector = (step.get("selector") or "").strip()
         wait_ms = session._step_timeout_ms(step.get("timeout"))
-        ref = ""
-        if step.get("target") or step.get("ref"):
+        if step.get("target") or step.get("ref") or step.get("name"):
             ref = await session._target(step)
-            await session._call_optional("press", ref, key, timeout_ms=wait_ms)
+            await session.act("press", ref, key=key, approve=approve,
+                              timeout=wait_ms)
         elif selector:
-            await session._call_optional("press_selector", selector, key,
-                                         timeout_ms=wait_ms)
+            await session.act_selector("press", selector, key=key,
+                                       approve=approve, timeout=wait_ms)
         else:
-            await session._call_optional("press", "", key, timeout_ms=wait_ms)
+            await session.act("press", "", key=key, approve=approve,
+                              timeout=wait_ms)
         await session._read_state()
-        session._capture_step(
-            {"action": "press", "key": key,
-             **({"ref": ref} if ref else {}),
-             **({"selector": selector} if selector else {})}
-        )
         return f"pressed {key}", {}
 
     if action == "hover":
@@ -346,7 +353,7 @@ async def run_interaction(session, action: str, step: dict, approve: bool, obser
         wait_ms = session._step_timeout_ms(step.get("timeout"))
         if step.get("ref") or step.get("target") or step.get("name"):
             ref = await session._target(step)
-            await session._call_optional("hover", ref, timeout_ms=wait_ms)
+            await session.act("hover", ref, approve=approve, timeout=wait_ms)
             if observe:
                 await session._read_state()
             return f"hovered {ref}", {}
@@ -354,7 +361,8 @@ async def run_interaction(session, action: str, step: dict, approve: bool, obser
             raise SessionRefused(
                 "target_required", "step needs a 'ref', 'target' or 'selector'",
             )
-        await session._call_optional("hover_selector", selector, timeout_ms=wait_ms)
+        await session.act_selector("hover", selector, approve=approve,
+                                   timeout=wait_ms)
         if observe:
             await session._read_state()
         return f"hovered {selector[:60]}", {}
@@ -362,10 +370,11 @@ async def run_interaction(session, action: str, step: dict, approve: bool, obser
     if action == "select":
         selector = (step.get("selector") or "").strip()
         wait_ms = session._step_timeout_ms(step.get("timeout"))
+        value = step.get("value", step.get("text", ""))
         if step.get("ref") or step.get("target") or step.get("name"):
             ref = await session._target(step)
-            await session._call_optional("select_option", ref, step.get("value", ""),
-                                         timeout_ms=wait_ms)
+            await session.act("select", ref, value=str(value or ""),
+                              approve=approve, timeout=wait_ms)
             if observe:
                 await session._read_state()
             return f"selected in {ref}", {}
@@ -373,8 +382,8 @@ async def run_interaction(session, action: str, step: dict, approve: bool, obser
             raise SessionRefused(
                 "target_required", "step needs a 'ref', 'target' or 'selector'",
             )
-        await session._call_optional("select_selector", selector,
-                                     step.get("value", ""), timeout_ms=wait_ms)
+        await session.act_selector("select", selector, value=str(value or ""),
+                                   approve=approve, timeout=wait_ms)
         if observe:
             await session._read_state()
         return f"selected in {selector[:60]}", {}
@@ -384,8 +393,7 @@ async def run_interaction(session, action: str, step: dict, approve: bool, obser
         wait_ms = session._step_timeout_ms(step.get("timeout"))
         if step.get("ref") or step.get("target") or step.get("name"):
             ref = await session._target(step)
-            await session._call_optional("check", ref, action == "check",
-                                         timeout_ms=wait_ms)
+            await session.act(action, ref, approve=approve, timeout=wait_ms)
             if observe:
                 await session._read_state()
             return f"{action} {ref}", {}
@@ -393,8 +401,8 @@ async def run_interaction(session, action: str, step: dict, approve: bool, obser
             raise SessionRefused(
                 "target_required", "step needs a 'ref', 'target' or 'selector'",
             )
-        await session._call_optional("check_selector", selector, action == "check",
-                                     timeout_ms=wait_ms)
+        await session.act_selector(action, selector, approve=approve,
+                                   timeout=wait_ms)
         if observe:
             await session._read_state()
         return f"{action} {selector[:60]}", {}
@@ -525,14 +533,14 @@ async def run_file_step(session, action: str, step: dict, approve: bool,
             # The file exists but does not match what the step asked for. Passing
             # it through would let an empty export look like a successful one.
             raise SessionRefused("download_failed", verified["error"])
+        detail = f"downloaded {info.get('file')} ({verified.get('bytes', 0)} bytes)"
+        session._record("download", "ok",
+                        detail=f"{info.get('file')} ({verified.get('bytes', 0)} bytes)")
         session._capture_step({
             "action": "download", "target": target or ref or selector,
             **({"match": match} if match else {}),
         })
-        return (
-            f"downloaded {info.get('file')} ({verified.get('bytes', 0)} bytes)",
-            {"download": {**info, **verified}},
-        )
+        return detail, {"download": {**info, **verified}}
 
     if action in ("expect_download", "assert_download"):
         # Verifies the download captured by the previous step. Separate from
@@ -550,6 +558,8 @@ async def run_file_step(session, action: str, step: dict, approve: bool,
         verified = _verify_download(session, info, step)
         if verified.get("error"):
             raise SessionRefused("download_failed", verified["error"])
+        session._record("assert_download", "ok",
+                        detail=f"{info.get('file')} ({verified.get('bytes', 0)} bytes)")
         session._capture_step({
             "action": "assert_download", "target": info.get("file", ""),
         })

@@ -222,6 +222,21 @@ AGENT_VPN_PROXY=socks5://127.0.0.1:9050
 # Search
 SEARXNG_URL=http://localhost:8888/search
 
+# Browser-agent operator policy (caps what a model may request at session open)
+# JAMBU_BROWSER_ALLOWED_DOMAINS=example.com,localhost  # comma list; outside => blocked_domain
+# JAMBU_BROWSER_FORCE_APPROVAL=1    # force require_approval=true on every session
+# JAMBU_BROWSER_FORCE_SCRUB_PII=1   # force PII scrubbing even if caller passes false
+
+# Signed one-time operator approvals (disables approve=true when enforced)
+# JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1
+# JAMBU_BROWSER_APPROVAL_SECRET=  # or JAMBU_BROWSER_APPROVAL_SECRET_FILE
+# JAMBU_BROWSER_APPROVAL_TTL=300  # 1..3600 s
+# JAMBU_ADMIN_API_KEY=            # required in X-Admin-Api-Key to POST /browser/sessions/{id}/approvals
+# Issue: curl -X POST localhost:8001/browser/sessions/$SID/approvals \
+#        -H "X-Admin-Api-Key: $JAMBU_ADMIN_API_KEY" -H 'Content-Type: application/json' \
+#        -d '{"action":"click","ref":"@e3"}'    # or {"kind":"step","step":{...}}
+# Use:   pass the returned token as approval_token on POST /act or the flow step.
+
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis
 JAMBU_OAUTH_REDIS_URL=redis://127.0.0.1:6379/0
