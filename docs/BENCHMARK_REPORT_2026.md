@@ -3120,8 +3120,22 @@ insufficient balance and live-service tests skip without repository secrets.
   passed** / 51 files, typecheck clean, ESLint 0 errors, Vite build success.
   Ruff/format checks clean on changed Python files; code-health baseline no
   regressions.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence (commit `74efcbe`, temporary draft PR
+  [#23](https://github.com/pmaero-byte/jambubrowser/pull/23), closed after
+  recording evidence).**
+  - `test` run
+    [50516062409](https://github.com/pmaero-byte/jambubrowser/actions/runs/50516062409)
+    — **all 8 jobs success**: Browser agent + live Chromium **585 passed** in
+    29.43 s; Frontend **515 tests** + typecheck/ESLint/build success; Linux
+    kernel egress **9 passed, 1 skipped** in 1.41 s + OAuth **79 passed** in
+    39.58 s; backend integration **27 passed** in 2.49 s; Python
+    3.10/3.11/3.12 and lint jobs success.
+  - `Jambubrowser Audit` run
+    [50516062376](https://github.com/pmaero-byte/jambubrowser/actions/runs/50516062376)
+    — **success**.
+  - `Live service integrations` run
+    [50516062381](https://github.com/pmaero-byte/jambubrowser/actions/runs/50516062381)
+    — **success with 3 skipped** (secrets unset; expected).
 
 **Remaining limits.** Webhook push is synchronous/best-effort with manual
 retry (no background retry queue, DLQ, or delivery scheduler); retention uses
