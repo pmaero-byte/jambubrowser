@@ -62,7 +62,20 @@ All notable changes to Jambubrowser.
   0 failed** in 143.54 s. Scripted `browser_task` benchmark (real Chromium,
   loopback fixture): **20/20 core, 3/3 safety, 2/2 probes** in 42,978 tokens.
   Ruff clean on changed files; `tools/code_health.py --baseline
-  docs/code_health_baseline.json` no regressions. Docs updated in `README.md`,
+  docs/code_health_baseline.json` no regressions. New CI job `browser-agent`
+  installs Chromium and runs `tests/test_browser*.py` +
+  `tests/test_agent_browser_p0.py` + receipt/approval/evidence suites.
+  Remote GitHub Actions at commit
+  `3b68e7f` (`test` run
+  [50508343020](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343020))
+  passed **all 8 jobs**: new Browser agent + live Chromium job **578 passed**
+  in 22.48 s; kernel job egress **9 passed, 1 skipped** in 1.19 s and OAuth
+  suites **79 passed** in 31.28 s; integration **27 passed** in 2.58 s;
+  Python 3.10/3.11/3.12, lint and frontend jobs success. `Jambubrowser Audit`
+  run [50508343041](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343041)
+  success; `Live service integrations` run
+  [50508343073](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343073)
+  success with 3 env-gated skips. Docs updated in `README.md`,
   `SECURITY.md`, `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`,
   `docs/RESEARCH.md`, `docs/DEVELOPER_GUIDE.md`, `docs/MCP_REMOTE.md`,
   `docs/MCP_TOOLS.md` (regenerated) and `docs/BENCHMARK_REPORT_2026.md` §41.

@@ -2832,8 +2832,25 @@ insufficient balance.
   `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`, `docs/RESEARCH.md`,
   `docs/DEVELOPER_GUIDE.md`, `docs/MCP_REMOTE.md`, generated
   `docs/MCP_TOOLS.md`, `docs/CHANGELOG.md`, and this section.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- **Remote CI evidence + new browser job (commit `3b68e7f`, temporary draft PR
+  [#18](https://github.com/pmaero-byte/jambubrowser/pull/18), closed after
+  recording evidence).** New `.github/workflows/test.yml` job
+  `browser-agent` installs Chromium and runs all 18 `tests/test_browser*.py`
+  files plus `tests/test_agent_browser_p0.py`,
+  `tests/test_receipt_chain.py`, `tests/test_browser_approval_tokens.py` and
+  `tests/test_evidence.py`. Results:
+  - `test` run
+    [50508343020](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343020)
+    — **all 8 jobs success**: Browser agent + live Chromium **578 passed** in
+    22.48 s; Linux kernel egress **9 passed, 1 skipped** in 1.19 s + OAuth
+    suites **79 passed** in 31.28 s; backend integration **27 passed** in
+    2.58 s; Python 3.10/3.11/3.12, lint and frontend jobs success.
+  - `Jambubrowser Audit` run
+    [50508343041](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343041)
+    — **success**.
+  - `Live service integrations` run
+    [50508343073](https://github.com/pmaero-byte/jambubrowser/actions/runs/50508343073)
+    — **success with 3 skipped** (Redis/AWS KMS/CAPTCHA secrets unset; expected).
 
 **Remaining limits.** Receipts are in-memory per session until exported as a
 signed evidence bundle; there is no external timestamp/blockchain anchor or
