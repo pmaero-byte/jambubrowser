@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MandatePanel } from "./MandatePanel";
@@ -121,6 +122,8 @@ describe("MandatePanel", () => {
         onAdminKeyChange={onAdminKeyChange}
         actor="alice@example.com"
         onActorChange={onActorChange}
+        actorToken=""
+        onActorTokenChange={vi.fn()}
         selectedMandateId={null}
         onSelectMandate={onSelectMandate}
       />,
@@ -258,6 +261,8 @@ describe("MandatePanel", () => {
         onAdminKeyChange={vi.fn()}
         actor=""
         onActorChange={vi.fn()}
+        actorToken=""
+        onActorTokenChange={vi.fn()}
         selectedMandateId={3}
         onSelectMandate={onSelectMandate}
       />,
@@ -273,6 +278,10 @@ describe("MandatePanel", () => {
     fireEvent.click(screen.getByLabelText("Revoke mandate 3"));
     expect(
       screen.getByText("Enter the operator admin key or actor email to revoke a mandate."),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Mint mandate actor token"));
+    expect(
+      screen.getByText("Enter the operator admin key to mint an actor token."),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Clear selected mandate"));
     expect(onSelectMandate).toHaveBeenCalledWith(null);
@@ -303,6 +312,8 @@ describe("MandatePanel", () => {
         onAdminKeyChange={vi.fn()}
         actor="alice@example.com"
         onActorChange={vi.fn()}
+        actorToken=""
+        onActorTokenChange={vi.fn()}
         selectedMandateId={null}
         onSelectMandate={vi.fn()}
       />,
@@ -320,6 +331,79 @@ describe("MandatePanel", () => {
     );
     expect(revokeCall?.[1]?.headers).toEqual({
       "X-Jambu-Actor": "alice@example.com",
+    });
+  });
+
+  it("mints a signed actor token and sends it as X-Jambu-Actor-Token", async () => {
+    mockFetch.mockImplementation(async (path: string, options?: RequestInit) => {
+      const p = String(path);
+      const method = (options?.method || "GET").toUpperCase();
+      if (p.endsWith("/members")) {
+        return jsonResponse({ mandate_id: 3, members: [], count: 0 });
+      }
+      if (p === "/browser/mandates/actor-tokens" && method === "POST") {
+        return jsonResponse({
+          token: "v1.signed-payload.signature",
+          email: "alice@example.com",
+          expires_at: 1_900_000_000,
+          mode: "signed",
+        });
+      }
+      if (p === "/browser/mandates/3/revoke" && method === "POST") {
+        return jsonResponse({ ...activeMandate, active: false, status: "revoked" });
+      }
+      return jsonResponse({ mandates: [activeMandate], count: 1 });
+    });
+    function Harness() {
+      const [token, setToken] = useState("");
+      return (
+        <MandatePanel
+          adminKey="admin-secret"
+          onAdminKeyChange={vi.fn()}
+          actor="alice@example.com"
+          onActorChange={vi.fn()}
+          actorToken={token}
+          onActorTokenChange={setToken}
+          selectedMandateId={null}
+          onSelectMandate={vi.fn()}
+        />
+      );
+    }
+    render(<Harness />);
+    await waitFor(() =>
+      expect(screen.getByText("Checkout research")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByLabelText("Mint mandate actor token"));
+    await waitFor(() =>
+      expect(screen.getByText(/Minted actor token for alice@example\.com/))
+        .toBeInTheDocument(),
+    );
+    const mintCall = mockFetch.mock.calls.find(
+      ([p, opts]) =>
+        String(p) === "/browser/mandates/actor-tokens" && opts?.method === "POST",
+    );
+    expect(mintCall?.[1]?.headers).toMatchObject({
+      "X-Admin-Api-Key": "admin-secret",
+    });
+    expect(JSON.parse(String(mintCall?.[1]?.body))).toEqual({
+      email: "alice@example.com", ttl_seconds: 900,
+    });
+    expect(
+      (screen.getByPlaceholderText(/v1…/) as HTMLInputElement).value,
+    ).toBe("v1.signed-payload.signature");
+
+    fireEvent.click(screen.getByLabelText("Revoke mandate 3"));
+    await waitFor(() =>
+      expect(screen.getByText(/Revoked mandate #3/)).toBeInTheDocument(),
+    );
+    const revokeCall = mockFetch.mock.calls.find(
+      ([p, opts]) =>
+        String(p) === "/browser/mandates/3/revoke" && opts?.method === "POST",
+    );
+    expect(revokeCall?.[1]?.headers).toMatchObject({
+      "X-Admin-Api-Key": "admin-secret",
+      "X-Jambu-Actor": "alice@example.com",
+      "X-Jambu-Actor-Token": "v1.signed-payload.signature",
     });
   });
 });

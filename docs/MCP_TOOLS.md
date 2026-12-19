@@ -291,7 +291,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '', profile: str = '', mandate_id: int = 0, actor: str = '')
+browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '', profile: str = '', mandate_id: int = 0, actor: str = '', actor_token: str = '')
 ```
 
 **Description**
@@ -312,8 +312,11 @@ Args:
     mandate_id: Optional capability-scoped team mandate id (0 = none).
         When set, allow_domains must fit the mandate origins and every
         mutating action consumes its action budget / checks capability.
-    actor: Optional member email for mandate RBAC (X-Jambu-Actor); required
-        when the mandate has per-member roles.
+    actor: Optional member email for mandate RBAC in asserted mode
+        (X-Jambu-Actor); ignored in signed mode.
+    actor_token: Signed mandate actor token (X-Jambu-Actor-Token) minted
+        via POST /browser/mandates/actor-tokens; required in default signed
+        actor-auth mode when the mandate has member roles.
 
 ### `browser_session_profile`
 

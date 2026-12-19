@@ -105,6 +105,13 @@ describe("ReceiptsArchivePanel", () => {
           stats: { delivered: 0, failed: 1, total: 1 },
         });
       }
+      if (p === "/browser/receipts/worm/status") {
+        return jsonResponse({
+          enabled: true, required: false, ready: true, records: 2,
+          archives: 1, attempts: 1, valid: 2, invalid: 0, verified: true,
+          errors: [],
+        });
+      }
       if (p === "/browser/receipts/archives/prune" && method === "POST") {
         return jsonResponse({
           removed: 1,
@@ -153,6 +160,9 @@ describe("ReceiptsArchivePanel", () => {
     expect(screen.getByText("attempt #2")).toBeInTheDocument();
     expect(screen.getByText(/worker worker-a:abc123/)).toBeInTheDocument();
     expect(screen.getByText("45ms")).toBeInTheDocument();
+    expect(
+      screen.getByText(/WORM ledger: verified · 1 archive\(s\) · 1 attempt\(s\)/),
+    ).toBeInTheDocument();
 
     const exportLink = screen.getByLabelText("Export archive 1 as NDJSON");
     expect(exportLink.getAttribute("href")).toBe(

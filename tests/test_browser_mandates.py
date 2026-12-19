@@ -385,7 +385,8 @@ def test_mandate_member_rbac_roles_and_enforcement(isolated_db):
             bm.check_mandate_permission(mid, actor, perm)
         assert exc.value.reason == reason
 
-    # Legacy zero-member mandate rows remain open.
+    # Legacy zero-member mandate rows are migrated closed: schema init seeds
+    # the creator as owner, so anonymous access is refused.
     legacy = _mandate(name="Legacy", origins=["example.com"], capabilities=["navigate"])
     with get_db() as conn:
         conn.execute(
@@ -393,9 +394,17 @@ def test_mandate_member_rbac_roles_and_enforcement(isolated_db):
             (legacy["id"],),
         )
         conn.commit()
-    assert bm.check_mandate_permission(legacy["id"], None, "use") == "owner"
-    legacy_session = _session(legacy, mandate_actor=None)
-    run(legacy_session.navigate("https://example.com/legacy-ok"))
+    with pytest.raises(bm.MandateError) as exc:
+        bm.check_mandate_permission(legacy["id"], None, "use")
+    assert exc.value.reason == "mandate_rbac_required"
+    assert bm.check_mandate_permission(legacy["id"], "operator", "use") == "owner"
+    legacy_anon = _session(legacy, mandate_actor=None)
+    with pytest.raises(SessionRefused) as exc:
+        run(legacy_anon.navigate("https://example.com/legacy-blocked"))
+    assert exc.value.reason == "mandate_rbac_required"
+    assert legacy_anon.receipts()["steps"][-1]["outcome"] == "blocked"
+    legacy_owner = _session(legacy, mandate_actor="operator")
+    run(legacy_owner.navigate("https://example.com/legacy-ok"))
 
     updated = bm.add_mandate_member(
         mid, "bob@example.com", "viewer", added_by="alice@example.com",

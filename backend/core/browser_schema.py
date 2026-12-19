@@ -107,3 +107,19 @@ def ensure_browser_control_tables(cursor: sqlite3.Cursor) -> None:
         "CREATE INDEX IF NOT EXISTS idx_browser_mandate_members_email "
         "ON browser_mandate_members(email)"
     )
+    # Migration: legacy zero-member mandates get their creator seeded as owner
+    # so no mandate stays open without member RBAC.
+    cursor.execute(
+        "SELECT 1 FROM browser_mandates m "
+        "WHERE NOT EXISTS (SELECT 1 FROM browser_mandate_members mm "
+        "WHERE mm.mandate_id = m.id) LIMIT 1"
+    )
+    if cursor.fetchone() is not None:
+        cursor.execute("""
+            INSERT OR IGNORE INTO browser_mandate_members
+                (mandate_id, email, role, added_by, added_at, updated_at)
+            SELECT id, lower(trim(created_by)), 'owner', 'migration',
+                   created_at, updated_at
+            FROM browser_mandates
+            WHERE id NOT IN (SELECT mandate_id FROM browser_mandate_members)
+        """)

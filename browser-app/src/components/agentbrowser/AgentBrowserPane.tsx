@@ -92,6 +92,7 @@ export function AgentBrowserPane() {
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [selectedMandateId, setSelectedMandateId] = useState<number | null>(null);
   const [actor, setActor] = useState("operator");
+  const [actorToken, setActorToken] = useState("");
   const [rightTab, setRightTab] = useState<
     "ax" | "receipts" | "archives" | "mandates"
   >("ax");
@@ -330,6 +331,7 @@ export function AgentBrowserPane() {
         network_mode: networkMode,
         ...(selectedMandateId !== null ? { mandate_id: selectedMandateId } : {}),
         ...(actor.trim() ? { actor: actor.trim() } : {}),
+        ...(actorToken.trim() ? { actor_token: actorToken.trim() } : {}),
       }),
     });
     if (!res.ok) {
@@ -340,7 +342,7 @@ export function AgentBrowserPane() {
     setSessionId(body.session_id);
     sessionRef.current = body.session_id;
     return body.session_id;
-  }, [networkMode, selectedMandateId, actor]);
+  }, [networkMode, selectedMandateId, actor, actorToken]);
 
   const navigate = useCallback(
     async (raw: string) => {
@@ -1037,6 +1039,8 @@ export function AgentBrowserPane() {
                 onAdminKeyChange={setAdminKey}
                 actor={actor}
                 onActorChange={setActor}
+                actorToken={actorToken}
+                onActorTokenChange={setActorToken}
                 selectedMandateId={selectedMandateId}
                 onSelectMandate={setSelectedMandateId}
               />

@@ -363,8 +363,9 @@ def check_mandate_permission(
 ) -> str:
     """Return the actor's role if it grants *permission*; else raise.
 
-    Mandates with no member rows are legacy pre-RBAC rows and act as open
-    owner-scoped grants. New mandates always seed the creator as owner.
+    Every mandate has member rows (new mandates seed the creator as owner;
+    legacy zero-member rows are migrated on schema init). A mandate with no
+    member rows fails closed.
     """
     from backend.core.database import get_db
 
@@ -392,7 +393,10 @@ def check_mandate_permission(
             (int(mandate_id),),
         ).fetchall()
     if not rows:
-        return "owner"
+        raise MandateError(
+            "mandate_rbac_required",
+            f"mandate {mandate_id} has no member roles; add an owner first",
+        )
     actor_clean = str(actor or "").strip().lower()
     if not actor_clean:
         raise MandateError(

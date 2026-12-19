@@ -259,12 +259,23 @@ JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS=10000     # 0 disables count rotation
 # Every real delivery attempt is appended to browser_receipt_webhook_attempts
 # (GET /browser/receipts/webhook/attempts?archive_id=&job_id=&status=).
 
+# WORM-compatible immutable ledger for archives + webhook attempts
+# JAMBU_RECEIPTS_WORM_DIR=/mnt/worm/jambubrowser  # disabled when unset
+# JAMBU_RECEIPTS_WORM_REQUIRED=0  # 1 = roll back archive/attempt if WORM fails
+
 # Team mandates with per-member RBAC (origins/caps/action budget/expiry/revocation)
 # Managed in the Agent Browser Mandates tab or /browser/mandates. Create needs
 # X-Admin-Api-Key = JAMBU_ADMIN_API_KEY; member roles owner/manager/operator/viewer
-# manage use/manage/revoke via X-Jambu-Actor (asserted identity; put behind real
-# auth in multi-user deployments). Pass mandate_id + actor (or X-Jambu-Actor) when
-# opening a session. Denials are mandate_* refusals with a blocked receipt.
+# manage use/manage/revoke. Actor auth defaults to signed tokens: mint via
+# POST /browser/mandates/actor-tokens (admin key) and send X-Jambu-Actor-Token
+# (or actor_token on session open); set JAMBU_MANDATE_ACTOR_SECRET/_FILE and
+# optional JAMBU_MANDATE_ACTOR_TTL=900 (max 86400). JAMBU_MANDATE_ACTOR_AUTH=asserted
+# is the trusted-local opt-out accepting the plain X-Jambu-Actor header; unknown
+# values fail closed to signed. Legacy zero-member mandates migrate closed with
+# creator seeded as owner. Denials are mandate_* refusals with a blocked receipt.
+# JAMBU_MANDATE_ACTOR_AUTH=signed
+# JAMBU_MANDATE_ACTOR_SECRET=  # or JAMBU_MANDATE_ACTOR_SECRET_FILE
+# JAMBU_MANDATE_ACTOR_TTL=900
 
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis

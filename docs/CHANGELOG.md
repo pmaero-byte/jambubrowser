@@ -4,6 +4,62 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — WORM-compatible immutable ledger and signed actor authentication for mandates (19 December 2026)
+
+- **WORM-compatible immutable retention/export (`backend/core/receipts_worm.py`,
+  `backend/core/receipts_archive.py`, `backend/core/receipts_webhook.py`,
+  `backend/routes/browser_control.py`, `backend/engine.py`).** With
+  `JAMBU_RECEIPTS_WORM_DIR` configured, archive snapshots and webhook delivery
+  attempts are exported as write-once JSON records
+  (`archives/archive-<id>.json`, `attempts/attempt-<id>.json`) using
+  `O_CREAT|O_EXCL` + mode `0444` (existing files never overwritten; conflicting
+  content raises `WormError`). Records are canonical
+  `jambu.receipts.worm.v1` envelopes carrying `payload_sha256` and full
+  payload; identical re-seal is idempotent. `JAMBU_RECEIPTS_WORM_REQUIRED=1`
+  makes archive/attempt creation fail closed and roll back the SQLite row if
+  the WORM write fails; default best-effort logs a warning. SQLite retention
+  prune/delete never removes WORM records. New routes:
+  `GET /browser/receipts/worm/status`, `GET /browser/receipts/worm/records`,
+  `POST /browser/receipts/worm/archives/{id}` (409 when unconfigured,
+  idempotent backfill). Verifier recomputes payload hashes and reports
+  invalid/writable files; tests cover immutable files, verification, tamper
+  detection, retention survival, fail-closed rollback, explicit seal and
+  unconfigured behavior.
+- **Signed actor authentication for mandate RBAC
+  (`backend/core/mandate_actor_auth.py`, `backend/core/browser_schema.py`,
+  `backend/core/browser_mandates.py`, `backend/routes/browser_control.py`,
+  `backend/routes/browser_sessions.py`, `backend/mcp_tools/browser_sessions.py`).**
+  `JAMBU_MANDATE_ACTOR_AUTH` defaults to `signed` (unknown values fail closed;
+  `asserted` is the explicit trusted-local opt-out). Tokens are short-lived
+  HMAC-SHA256 `v1.<base64url(payload)>.<hex>` values binding `sub` email,
+  `aud=jambu-mandate-actor`, `iat`/`exp`, using
+  `JAMBU_MANDATE_ACTOR_SECRET`/`_FILE` and TTL `JAMBU_MANDATE_ACTOR_TTL`
+  (default 900 s, max 86400). Admin-key-protected
+  `POST /browser/mandates/actor-tokens` mints tokens;
+  `GET /browser/mandates/actor-auth/status` reports mode/secret readiness/
+  header without secrets. Requests send `X-Jambu-Actor-Token` or
+  `actor_token` (session open / MCP `browser_session_open(actor_token=…)`);
+  plain `X-Jambu-Actor`/`actor` is ignored in signed mode with
+  `mandate_actor_token_required|_invalid|_expired`. Legacy zero-member mandates
+  are migrated closed on schema init with `created_by` seeded as `owner`.
+  Tests cover token lifecycle/tamper/expiry/secret modes, signed route
+  management without admin key, break-glass, session-open rejections and
+  removal revocation.
+- **UI.** Archive tab shows WORM ledger enabled/verified/archive/attempt counts
+  and first verification error; Mandates tab adds signed actor-token input,
+  **Mint actor token** action and sends `X-Jambu-Actor-Token`; Agent Browser
+  sends `actor_token` on session open. Vitest updated for WORM status and token
+  minting/header propagation.
+- **Local evidence.** Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3314 passed, 18 skipped, 0 failed** in 117.64 s. Frontend
+  **522 passed** / 53 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build
+  success. Docs generator wrote `docs/MCP_TOOLS.md` (60 tools in full);
+  code-health baseline no regressions; Ruff clean on new/changed logic files.
+  Docs updated README, SECURITY, BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE,
+  DEVELOPER_GUIDE, MCP_TOOLS and `docs/BENCHMARK_REPORT_2026.md` §48.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — Webhook attempt audit history, leased claims and per-member mandate RBAC (19 December 2026)
 
 - **Per-attempt webhook delivery audit history (`backend/core/receipts_webhook.py`,

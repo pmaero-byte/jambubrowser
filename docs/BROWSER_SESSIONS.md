@@ -38,6 +38,11 @@ GET  /browser/receipts/webhook/attempts?archive_id=&job_id=&status= # per-attemp
 POST /browser/receipts/webhook/jobs/{id}/retry         # reset attempts + attempt delivery now
 DELETE /browser/receipts/webhook/jobs/{id}             # delete one retry/dead-letter job
 POST /browser/receipts/webhook/process?limit=20&worker_id= # deliver due jobs now with leased claims (worker also runs in engine)
+GET  /browser/receipts/worm/status                     # WORM ledger enablement/integrity counts
+GET  /browser/receipts/worm/records?record_type=&limit= # immutable WORM archive/attempt records + verification
+POST /browser/receipts/worm/archives/{id}              # seal existing archive snapshot to WORM (idempotent)
+GET  /browser/mandates/actor-auth/status               # actor-auth mode/secret readiness/header (no secret)
+POST /browser/mandates/actor-tokens                    # mint signed actor token (admin key protected)
 GET/POST /browser/mandates                             # list / create capability-scoped team mandates (POST admin key)
 GET  /browser/mandates/{id}                            # mandate + live status/remaining actions + members
 POST /browser/mandates/{id}/revoke                     # revoke immediately (admin key or member role with revoke)
@@ -197,6 +202,18 @@ For inbound webhook push, set `JAMBU_RECEIPTS_WEBHOOK_URL` (HTTPS required unles
   other workers; expired leases (crashed worker) can be reclaimed; completion
   clears the lease. Jobs expose `lease_owner`/`lease_expires_at` and stats
   include `leased`.
+- WORM-compatible immutable ledger: with `JAMBU_RECEIPTS_WORM_DIR` set,
+  archive snapshots and webhook attempts are also written to
+  `archives/archive-<id>.json` / `attempts/attempt-<id>.json` using exclusive
+  create (`O_CREAT|O_EXCL`) + mode 0444; existing files are never overwritten
+  and conflicting content raises an error. Each record is a canonical
+  `jambu.receipts.worm.v1` envelope with `payload_sha256`; a verifier
+  recomputes hashes and reports invalid/writable files. SQLite retention/
+  deletion never removes WORM records. `JAMBU_RECEIPTS_WORM_REQUIRED=1` makes
+  archive/attempt row creation fail and roll back if the WORM write fails.
+  `GET /browser/receipts/worm/status|records` and
+  `POST /browser/receipts/worm/archives/{id}` (409 when unconfigured)
+  expose/backfill the ledger; the Archive tab shows WORM verified/count state.
 
 The pane also has a **Receipts** tab (`SessionReceiptsPanel.tsx`): it shows
 the full chain status/genesis/head/Merkle root and recent steps, signs an
@@ -223,15 +240,23 @@ the last owner cannot be removed/demoted. Manage members via
 `GET/POST /browser/mandates/{id}/members` and
 `DELETE /browser/mandates/{id}/members/{email}` using `JAMBU_ADMIN_API_KEY`
 break-glass or a member actor with `manage`; revoke accepts admin key or a
-member with `revoke`. Session open accepts `actor` (body field, MCP
-`browser_session_open(actor=…)`) or `X-Jambu-Actor`; member roles are
-re-checked on every action so removal/downgrade takes effect immediately.
-RBAC refusals are `mandate_rbac_required` / `mandate_rbac_forbidden`
-(blocked receipts). `X-Jambu-Actor` is an asserted local identity header, not
-cryptographic user auth; deploy behind trusted authentication for multi-user
-use. Legacy mandates with zero member rows remain open for compatibility.
-The Mandates tab lets operators set the actor email, add/remove members and
-choose roles.
+member with `revoke`. Actor authentication defaults to **signed tokens**
+(`JAMBU_MANDATE_ACTOR_AUTH=signed`): `POST /browser/mandates/actor-tokens`
+(admin key required) mints a short-lived HMAC-SHA256 token
+(`v1.<base64url(payload)>.<hex-hmac>`, payload binds `sub` email, parent
+`aud=jambu-mandate-actor`, `iat`, `exp`; secret from
+`JAMBU_MANDATE_ACTOR_SECRET`/`_FILE`; TTL `JAMBU_MANDATE_ACTOR_TTL` default
+900 s, max 86400). Requests send it as `X-Jambu-Actor-Token` or
+`actor_token` (session open; MCP `browser_session_open(actor_token=…)`);
+plain `X-Jambu-Actor`/`actor` is ignored in signed mode and raises
+`mandate_actor_token_required`/`_invalid`/`_expired`. `JAMBU_MANDATE_ACTOR_AUTH=asserted`
+is the explicit trusted-local opt-out that accepts the plain header.
+Unknown modes fail closed to signed. Member roles are re-checked on every
+action so removal/downgrade takes effect immediately. RBAC refusals are
+`mandate_rbac_required` / `mandate_rbac_forbidden` (blocked receipts).
+Legacy zero-member mandates are migrated closed on schema init: their
+`created_by` is seeded as `owner`. The Mandates tab lets operators set the
+actor email/token, mint tokens, add/remove members and choose roles.
 Anchors on the default MeshPay mock transport are labelled "offline mock (no
 external chain transaction)"; configuring `JAMBU_MESHPAY_CLUSTER` +
 `JAMBU_MESHPAY_KEYPAIR` uses the Solana memo program and shows the explorer

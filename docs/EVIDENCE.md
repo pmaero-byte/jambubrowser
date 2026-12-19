@@ -143,9 +143,14 @@ curl -s -X POST localhost:8001/evidence/anchor \
    every real delivery attempt is appended to
    `browser_receipt_webhook_attempts` and exposed via
    `GET /browser/receipts/webhook/attempts`, and the Agent Browser pane's
-   Archive tab shows archives, queue stats, leases, jobs and attempts. There
-   is still no WORM/object-lock storage or external replicated queue/attempt
-   store.
+   Archive tab shows archives, queue stats, leases, jobs and attempts. With
+   `JAMBU_RECEIPTS_WORM_DIR` set, archive snapshots and attempts are also
+   sealed as write-once 0444 JSON records (`archives/archive-<id>.json`,
+   `attempts/attempt-<id>.json`) with payload SHA-256 verification and
+   `JAMBU_RECEIPTS_WORM_REQUIRED=1` fail-closed rollback; SQLite retention
+   deletion does not remove WORM copies. The configured WORM directory can
+   live on a mounted object-lock/WORM filesystem, but there is no cloud SDK
+   driver or external replicated queue/attempt database built in.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

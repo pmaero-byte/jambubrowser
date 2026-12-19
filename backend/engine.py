@@ -443,6 +443,7 @@ from backend.routes.audit_monitors import router as audit_monitors_router
 from backend.routes.browser_control import (
     mandates_router as browser_mandates_router,
     webhook_router as browser_receipts_webhook_router,
+    worm_router as browser_receipts_worm_router,
 )
 from backend.routes.browser_sessions import (
     profiles_router as browser_profiles_router,
@@ -512,6 +513,7 @@ app.include_router(browser_sessions_router)
 app.include_router(browser_profiles_router)
 app.include_router(browser_receipts_router)
 app.include_router(browser_receipts_webhook_router)
+app.include_router(browser_receipts_worm_router)
 app.include_router(browser_mandates_router)
 app.include_router(browser_desktop_router)
 app.include_router(yaadhum_router)

@@ -102,7 +102,8 @@ class OpenRequest(ViewportOptions):
     # Optional capability-scoped team mandate; requested allow_domains must
     # fit inside the mandate's origins and every mutating action consumes it.
     mandate_id: Optional[int] = None
-    actor: Optional[str] = None  # member identity for mandate RBAC (or X-Jambu-Actor)
+    actor: Optional[str] = None  # member identity for mandate RBAC (asserted mode)
+    actor_token: Optional[str] = None  # signed token for mandate RBAC (X-Jambu-Actor-Token)
 
     @validator("allow_domains")
     def validate_domains(cls, v):
@@ -359,9 +360,24 @@ async def open_session(req: OpenRequest, request: Request):
     viewport/device options may be set here so a persistent session renders at
     a known size instead of whatever the fingerprint picked.
     """
-    actor = (
-        (req.actor or request.headers.get("x-jambu-actor") or "").strip() or None
-    )
+    actor = None
+    if req.mandate_id is not None:
+        from backend.core.mandate_actor_auth import ActorAuthError, resolve_actor
+
+        try:
+            actor = resolve_actor(
+                actor=req.actor or request.headers.get("x-jambu-actor") or "",
+                actor_token=(
+                    req.actor_token
+                    or request.headers.get("x-jambu-actor-token")
+                    or ""
+                ),
+            )
+        except ActorAuthError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail={"reason": exc.reason, "message": exc.message},
+            )
     try:
         context_options = req.resolved_context_options(req.context_options)
         session = await get_browser_agent_service().open(

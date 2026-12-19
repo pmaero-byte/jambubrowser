@@ -351,10 +351,23 @@ def record_webhook_attempt(
             "SELECT * FROM browser_receipt_webhook_attempts WHERE id = ?",
             (att_id,),
         ).fetchone()
-    return _attempt_meta(stored) if stored is not None else {
+    meta = _attempt_meta(stored) if stored is not None else {
         "id": att_id, "archive_id": int(archive_id), "job_id": job_id,
         "attempt_no": attempt_no, "status": state,
     }
+    from backend.core.receipts_worm import WormError, export_attempt_with_policy
+
+    try:
+        export_attempt_with_policy(meta)
+    except WormError:
+        with get_db() as conn:
+            conn.execute(
+                "DELETE FROM browser_receipt_webhook_attempts WHERE id = ?",
+                (att_id,),
+            )
+            conn.commit()
+        raise
+    return meta
 
 
 def list_webhook_attempts(

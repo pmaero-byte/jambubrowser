@@ -76,7 +76,17 @@ def archive_receipts(
         archive_id = cur.lastrowid
     prune_receipt_archives()
     row = _archive_row(archive_id)
-    return _meta(row) if row is not None else {"id": archive_id, "session_id": session_id}
+    meta = _meta(row) if row is not None else {
+        "id": archive_id, "session_id": session_id,
+    }
+    from backend.core.receipts_worm import WormError, export_archive_with_policy
+
+    try:
+        export_archive_with_policy({**meta, "receipts": receipts})
+    except WormError:
+        delete_receipt_archive(archive_id)
+        raise
+    return meta
 
 
 def _env_int(name: str, default: int) -> int:

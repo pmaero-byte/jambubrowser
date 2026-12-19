@@ -14,6 +14,9 @@ from pydantic import BaseModel
 webhook_router = APIRouter(
     prefix="/browser/receipts/webhook", tags=["browser-receipts"],
 )
+worm_router = APIRouter(
+    prefix="/browser/receipts/worm", tags=["browser-receipts"],
+)
 mandates_router = APIRouter(prefix="/browser/mandates", tags=["browser-mandates"])
 
 
@@ -29,8 +32,27 @@ def _is_admin_request(request: Request) -> bool:
     )
 
 
-def _request_actor(request: Request) -> str:
+def _raw_actor(request: Request) -> str:
     return (request.headers.get("x-jambu-actor") or "").strip().lower()
+
+
+def _raw_actor_token(request: Request) -> str:
+    return (request.headers.get("x-jambu-actor-token") or "").strip()
+
+
+def _resolve_request_actor(request: Request) -> Optional[str]:
+    """Resolve signed token (default) or asserted actor header."""
+    from backend.core.mandate_actor_auth import ActorAuthError, resolve_actor
+
+    try:
+        return resolve_actor(
+            actor=_raw_actor(request), actor_token=_raw_actor_token(request),
+        )
+    except ActorAuthError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"reason": exc.reason, "message": exc.message},
+        )
 
 
 def _require_admin_key(request: Request) -> None:
@@ -51,16 +73,20 @@ def _require_admin_key(request: Request) -> None:
 
 
 def _authorize_mandate_action(request: Request, mandate_id: int, permission: str) -> str:
-    """Admin key break-glass or per-member mandate role with *permission*."""
-    actor = _request_actor(request)
+    """Admin key break-glass or signed/asserted actor role with *permission*."""
     if _is_admin_request(request):
+        try:
+            actor = _resolve_request_actor(request) or ""
+        except HTTPException:
+            actor = ""
         return actor or "admin"
+    actor = _resolve_request_actor(request)
     if not actor:
         raise HTTPException(
             status_code=403,
             detail={
                 "reason": "mandate_rbac_required",
-                "message": "send X-Admin-Api-Key or X-Jambu-Actor for this action",
+                "message": "send X-Admin-Api-Key or a mandate actor credential",
             },
         )
     from backend.core.browser_mandates import MandateError, check_mandate_permission
@@ -238,11 +264,79 @@ async def process_receipt_webhook_jobs(
     return summary
 
 
+@worm_router.get("/status")
+async def receipts_worm_status():
+    """WORM ledger enablement, integrity counts and configured directory."""
+    from backend.core.receipts_worm import worm_status
+
+    return worm_status()
+
+
+@worm_router.get("/records")
+async def list_receipts_worm_records(
+    record_type: str = "", limit: int = 100, verify: bool = True,
+):
+    """List immutable WORM archive/attempt records (metadata + verification)."""
+    from backend.core.receipts_worm import list_worm_records, worm_dir
+
+    if limit < 1 or limit > 200:
+        raise HTTPException(status_code=422, detail="limit must be 1..200")
+    kind = (record_type or "").strip().lower()
+    if kind and kind not in ("archive", "webhook_attempt"):
+        raise HTTPException(
+            status_code=422,
+            detail="record_type must be 'archive' or 'webhook_attempt'",
+        )
+    rows = list_worm_records(kind, limit=limit, verify=verify)
+    return {
+        "records": rows,
+        "count": len(rows),
+        "enabled": worm_dir() is not None,
+    }
+
+
+@worm_router.post("/archives/{archive_id}")
+async def seal_receipt_archive_worm(archive_id: int):
+    """Write (or idempotently re-verify) one archived snapshot to WORM."""
+    from backend.core.receipts_archive import get_receipt_archive
+    from backend.core.receipts_worm import (
+        WormError,
+        worm_dir,
+        worm_status,
+        write_archive_record,
+    )
+
+    if worm_dir() is None:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "worm_not_configured",
+                    "message": "JAMBU_RECEIPTS_WORM_DIR is not configured"},
+        )
+    archive = get_receipt_archive(archive_id)
+    if archive is None:
+        raise HTTPException(status_code=404, detail="receipt archive not found")
+    try:
+        record = write_archive_record(archive)
+    except WormError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason": "worm_write_failed", "message": str(exc)},
+        )
+    return {"record": record, "status": worm_status()}
+
+
 class MandateMemberInput(BaseModel):
     """One member role to seed/manage on a mandate."""
 
     email: str
     role: str = "operator"
+
+
+class ActorTokenRequest(BaseModel):
+    """Mint a signed actor token for mandate RBAC (admin key required)."""
+
+    email: str
+    ttl_seconds: Optional[int] = None
 
 
 class MandateCreateRequest(BaseModel):
@@ -259,6 +353,44 @@ class MandateCreateRequest(BaseModel):
     note: str = ""
     created_by: str = "operator"
     members: list[MandateMemberInput] = []
+
+
+@mandates_router.get("/actor-auth/status")
+async def mandate_actor_auth_status():
+    """Report actor-auth mode, secret readiness and token header (no secret)."""
+    from backend.core.mandate_actor_auth import actor_auth_status
+
+    return actor_auth_status()
+
+
+@mandates_router.post("/actor-tokens")
+async def issue_mandate_actor_token(req: ActorTokenRequest, request: Request):
+    """Mint a short-lived signed actor token (admin-key protected)."""
+    from backend.core.mandate_actor_auth import (
+        MAX_ACTOR_TTL,
+        ActorAuthError,
+        actor_secret,
+        issue_actor_token,
+    )
+
+    _require_admin_key(request)
+    if req.ttl_seconds is not None and (
+        req.ttl_seconds < 1 or req.ttl_seconds > MAX_ACTOR_TTL
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"ttl_seconds must be 1..{MAX_ACTOR_TTL}",
+        )
+    try:
+        return issue_actor_token(
+            actor_secret(), req.email, ttl_seconds=req.ttl_seconds,
+        )
+    except ActorAuthError as exc:
+        status = 422 if exc.reason == "mandate_actor_invalid" else 503
+        raise HTTPException(
+            status_code=status,
+            detail={"reason": exc.reason, "message": exc.message},
+        )
 
 
 @mandates_router.get("")

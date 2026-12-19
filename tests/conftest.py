@@ -31,6 +31,9 @@ os.environ.setdefault("JAMBU_MCP_PROFILE", "full")
 # The shipped approval boundary defaults to signed operator tokens; legacy
 # tests exercise both paths explicitly and opt local boolean mode here.
 os.environ.setdefault("JAMBU_BROWSER_APPROVAL_MODE", "boolean")
+# Mandate actor auth defaults to signed tokens; legacy route tests opt into
+# asserted headers here; signed actor-auth tests set JAMBU_MANDATE_ACTOR_AUTH=signed.
+os.environ.setdefault("JAMBU_MANDATE_ACTOR_AUTH", "asserted")
 
 
 @pytest.fixture(autouse=True)

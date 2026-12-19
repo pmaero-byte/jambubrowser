@@ -66,6 +66,20 @@ interface WebhookAttempt {
   finished_at?: number | null;
 }
 
+interface WormStatus {
+  enabled: boolean;
+  required?: boolean;
+  ready?: boolean;
+  records?: number;
+  archives?: number;
+  attempts?: number;
+  valid?: number;
+  invalid?: number;
+  writable_files?: number;
+  verified?: boolean;
+  errors?: Array<{ filename?: string; error?: string }>;
+}
+
 interface WebhookStatus {
   configured: boolean;
   error?: string | null;
@@ -120,6 +134,7 @@ export function ReceiptsArchivePanel() {
   const [archives, setArchives] = useState<ArchiveRow[]>([]);
   const [jobs, setJobs] = useState<WebhookJob[]>([]);
   const [attempts, setAttempts] = useState<WebhookAttempt[]>([]);
+  const [wormStatus, setWormStatus] = useState<WormStatus | null>(null);
   const [status, setStatus] = useState<WebhookStatus | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -129,12 +144,14 @@ export function ReceiptsArchivePanel() {
     if (!quiet) setBusy("loading");
     setError("");
     try {
-      const [archivesRes, statusRes, jobsRes, attemptsRes] = await Promise.all([
-        localFetch("/browser/receipts/archives?limit=100"),
-        localFetch("/browser/receipts/webhook/status"),
-        localFetch("/browser/receipts/webhook/jobs?limit=50"),
-        localFetch("/browser/receipts/webhook/attempts?limit=20"),
-      ]);
+      const [archivesRes, statusRes, jobsRes, attemptsRes, wormRes] =
+        await Promise.all([
+          localFetch("/browser/receipts/archives?limit=100"),
+          localFetch("/browser/receipts/webhook/status"),
+          localFetch("/browser/receipts/webhook/jobs?limit=50"),
+          localFetch("/browser/receipts/webhook/attempts?limit=20"),
+          localFetch("/browser/receipts/worm/status"),
+        ]);
       if (!archivesRes.ok) throw new Error(await apiError(archivesRes));
       const archiveBody = (await archivesRes.json()) as {
         archives?: ArchiveRow[];
@@ -158,6 +175,11 @@ export function ReceiptsArchivePanel() {
         setAttempts(attemptBody.attempts ?? []);
       } else {
         setAttempts([]);
+      }
+      if (wormRes.ok) {
+        setWormStatus((await wormRes.json()) as WormStatus);
+      } else {
+        setWormStatus(null);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -368,7 +390,19 @@ export function ReceiptsArchivePanel() {
           {status?.policy?.max_delay_seconds ?? 3600}s · worker{" "}
           {status?.policy?.worker_enabled === false ? "off" : "on"}
         </span>
+        <span className="col-span-2">
+          WORM ledger:{" "}
+          {wormStatus?.enabled
+            ? `${wormStatus.verified ? "verified" : "INVALID"} · ${wormStatus.archives ?? 0} archive(s) · ${wormStatus.attempts ?? 0} attempt(s)` +
+              (wormStatus.required ? " · required" : "")
+            : "disabled"}
+        </span>
       </div>
+      {wormStatus?.enabled && (wormStatus.errors?.length ?? 0) > 0 && (
+        <p className="rounded bg-destructive/10 p-1.5 text-destructive">
+          WORM error: {wormStatus.errors?.[0]?.filename}: {wormStatus.errors?.[0]?.error}
+        </p>
+      )}
 
       {error && (
         <div role="alert" className="flex items-start gap-1.5 rounded bg-destructive/10 p-1.5 text-destructive">

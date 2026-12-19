@@ -3310,3 +3310,65 @@ is break-glass. External anchoring still defaults to the mock transport; live
 Solana needs `JAMBU_MESHPAY_CLUSTER` + funded keypair + `solders`. Real-model
 `browser_task` pass@1 remains blocked by provider HTTP 402 insufficient
 balance; live-service tests skip without repository secrets.
+
+## 48. WORM-compatible immutable ledger and signed actor authentication for mandates (19 December 2026)
+
+**What was added.**
+
+- **WORM-compatible immutable retention/export.** New
+  `backend/core/receipts_worm.py` writes archive snapshots and webhook
+  attempts as write-once JSON records under `JAMBU_RECEIPTS_WORM_DIR`
+  (`archives/archive-<id>.json`, `attempts/attempt-<id>.json`): exclusive
+  create (`O_CREAT|O_EXCL`), mode `0444`, canonical `jambu.receipts.worm.v1`
+  envelope with full payload + `payload_sha256`. Existing files are never
+  overwritten (identical re-seal is idempotent; conflicting content raises
+  `WormError`). `JAMBU_RECEIPTS_WORM_REQUIRED=1` makes archive/attempt writes
+  fail closed and roll back the SQLite row; default logs best-effort.
+  SQLite retention delete/prune never deletes WORM records. Routes:
+  `GET /browser/receipts/worm/status` (enablement, required flag, archive/
+  attempt counts, valid/invalid/writable counts, first errors),
+  `GET /browser/receipts/worm/records?record_type=&limit=&verify=` and
+  `POST /browser/receipts/worm/archives/{id}` (idempotent backfill/409 when
+  unconfigured). Verifier recomputes payload hashes and detects tampering.
+- **Signed actor authentication for mandate RBAC.** New
+  `backend/core/mandate_actor_auth.py`. `JAMBU_MANDATE_ACTOR_AUTH` resolves to
+  `signed` by default (`asserted` explicit trusted-local opt-out; unknown
+  fails closed). Tokens are `v1.<base64url(payload)>.<hex HMAC-SHA256>`
+  binding `sub` email, `aud=jambu-mandate-actor`, `iat`, `exp`; secret from
+  `JAMBU_MANDATE_ACTOR_SECRET`/`_FILE`; TTL `JAMBU_MANDATE_ACTOR_TTL` default
+  900 s / max 86400. `POST /browser/mandates/actor-tokens` (admin key) mints;
+  `GET /browser/mandates/actor-auth/status` reports mode/secret readiness/
+  header. Member management/session open accept `X-Jambu-Actor-Token` /
+  `actor_token` (MCP `browser_session_open(actor_token=…)`); plain
+  `X-Jambu-Actor` is ignored in signed mode (`mandate_actor_token_required` /
+  `_invalid` / `_expired`). Legacy zero-member mandates are migrated closed on
+  schema init with `created_by` seeded as `owner`; no open legacy path stays.
+  Existing tests opt legacy suites into `asserted` via `tests/conftest.py`.
+- **UI.** Archive tab shows WORM ledger status/errors; Mandates tab adds actor
+  token field, **Mint actor token** button calling the new endpoint and sends
+  `X-Jambu-Actor-Token`; Agent Browser sends `actor_token` on session open.
+- **Tests + local evidence.** New `tests/test_receipts_worm.py` (3 tests:
+  immutable seal/verification/retention/tamper, required rollback, HTTP
+  routes/backfill/unconfigured) and `tests/test_mandate_actor_auth.py`
+  (2 tests: token mode/secret/lifecycle/tamper/expiry/asserted vs signed
+  resolution; signed routes/member management/session opens/removal/revoke/
+  missing secret). Updated mandate migration test to assert closed legacy
+  behavior. Full backend suite (excl. live e2e / real-LLM / search / socks):
+  **3314 passed, 18 skipped, 0 failed** in 117.64 s. Frontend **522 passed** in
+  53 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs
+  generator wrote `docs/MCP_TOOLS.md` (60 tools full); code-health baseline no
+  regressions; Ruff clean on new/changed logic files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** WORM uses a mounted directory (operator supplies a WORM/
+object-lock filesystem); no cloud SDK/Object Lock API driver or automatic
+retention lifecycle is built in. Signed actor tokens share one HMAC secret
+(no per-user key pairs/JWKS/OIDC IdP integration yet); token expiry is checked
+at session open and member role is re-checked on each action, but the token
+itself is not re-verified during a long session. `JAMBU_MANDATE_ACTOR_AUTH=asserted`
+and admin-key break-glass remain explicit opt-ins. External anchoring still
+defaults to the mock transport; live Solana needs `JAMBU_MESHPAY_CLUSTER` +
+funded keypair + `solders`. Real-model `browser_task` pass@1 remains blocked
+by provider HTTP 402 insufficient balance; live-service tests skip without
+repository secrets.

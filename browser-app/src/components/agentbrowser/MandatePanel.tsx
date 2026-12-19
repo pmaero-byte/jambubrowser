@@ -57,6 +57,8 @@ export interface MandatePanelProps {
   onAdminKeyChange: (key: string) => void;
   actor: string;
   onActorChange: (actor: string) => void;
+  actorToken: string;
+  onActorTokenChange: (token: string) => void;
   selectedMandateId: number | null;
   onSelectMandate: (id: number | null) => void;
 }
@@ -93,6 +95,8 @@ export function MandatePanel({
   onAdminKeyChange,
   actor,
   onActorChange,
+  actorToken,
+  onActorTokenChange,
   selectedMandateId,
   onSelectMandate,
 }: MandatePanelProps) {
@@ -122,8 +126,9 @@ export function MandatePanel({
     const headers: Record<string, string> = {};
     if (adminKey.trim()) headers["X-Admin-Api-Key"] = adminKey.trim();
     if (actor.trim()) headers["X-Jambu-Actor"] = actor.trim();
+    if (actorToken.trim()) headers["X-Jambu-Actor-Token"] = actorToken.trim();
     return headers;
-  }, [adminKey, actor]);
+  }, [adminKey, actor, actorToken]);
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setBusy("loading");
@@ -162,6 +167,45 @@ export function MandatePanel({
       prev.includes(cap) ? prev.filter((c) => c !== cap) : [...prev, cap],
     );
   }, []);
+
+  const mintActorToken = useCallback(async () => {
+    setError("");
+    setNotice("");
+    if (!adminKey.trim()) {
+      setError("Enter the operator admin key to mint an actor token.");
+      return;
+    }
+    if (!actor.trim()) {
+      setError("Enter the actor email to mint a token.");
+      return;
+    }
+    setBusy("minting");
+    try {
+      const res = await localFetch("/browser/mandates/actor-tokens", {
+        method: "POST",
+        headers: { "X-Admin-Api-Key": adminKey.trim() },
+        body: JSON.stringify({ email: actor.trim(), ttl_seconds: 900 }),
+      });
+      if (!res.ok) throw new Error(await apiError(res));
+      const body = (await res.json()) as {
+        token?: string;
+        email?: string;
+        expires_at?: number;
+      };
+      if (!body.token) throw new Error("actor token missing from engine response");
+      onActorTokenChange(body.token);
+      setNotice(
+        `Minted actor token for ${body.email || actor.trim()}` +
+        (body.expires_at
+          ? ` (expires ${new Date(body.expires_at * 1000).toLocaleTimeString()})`
+          : ""),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }, [actor, adminKey, onActorTokenChange]);
 
   const createMandate = useCallback(async () => {
     setError("");
@@ -334,7 +378,7 @@ export function MandatePanel({
         />
       </label>
       <label className="flex flex-col gap-0.5 text-[10px] text-muted-foreground">
-        Actor email (X-Jambu-Actor)
+        Actor email (X-Jambu-Actor, asserted mode)
         <input
           value={actor}
           onChange={(e) => onActorChange(e.target.value)}
@@ -344,6 +388,32 @@ export function MandatePanel({
           className="rounded border border-border bg-background px-1.5 py-1 font-mono text-[11px] text-foreground outline-none"
         />
       </label>
+      <label className="flex flex-col gap-0.5 text-[10px] text-muted-foreground">
+        Actor token (X-Jambu-Actor-Token, signed mode)
+        <input
+          value={actorToken}
+          onChange={(e) => onActorTokenChange(e.target.value)}
+          placeholder="v1… (mint below with admin key)"
+          autoComplete="off"
+          spellCheck={false}
+          className="rounded border border-border bg-background px-1.5 py-1 font-mono text-[10px] text-foreground outline-none"
+        />
+      </label>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={busy !== ""}
+        onClick={() => void mintActorToken()}
+        aria-label="Mint mandate actor token"
+        title="Mint a short-lived signed actor token for the actor email (admin key required)"
+      >
+        {busy === "minting" ? (
+          <Loader2 size={11} className="animate-spin" />
+        ) : (
+          <ShieldCheck size={11} />
+        )}
+        Mint actor token
+      </Button>
 
       {selectedMandateId !== null && (
         <div className="flex items-center justify-between gap-1.5 rounded bg-primary/10 px-1.5 py-1 text-[10px] text-primary">
