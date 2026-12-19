@@ -29,7 +29,7 @@ async def agent_eval_certify(suite: str, provider: str = "",
         "pass_threshold": pass_threshold,
     }, timeout=600.0)
     if "error" in result:
-        return f"Certification failed: {result['error']}"
+        return _shared.engine_failure("Certification failed", result)
     verdict = (result.get("payload") or {}).get("verdict") or {}
     summary = verdict.get("summary") or {}
     lines = [
@@ -58,7 +58,7 @@ async def agent_eval_verify(certificate_id: int) -> str:
         "GET", f"/eval/certificates/{certificate_id}", timeout=60.0,
     )
     if "error" in result:
-        return f"Verification failed: {result['error']}"
+        return _shared.engine_failure("Verification failed", result)
     verification = result.get("verification") or {}
     lines = [f"# Certificate #{certificate_id} verification"]
     for name, ok in (verification.get("checks") or {}).items():

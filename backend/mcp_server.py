@@ -14,6 +14,11 @@ Tool profiles (``JAMBU_MCP_PROFILE``):
 - ``curated`` — drops arbitrary-execution tools (``execute_tool``).
 - ``developer`` — only the high-level browser-testing verbs, so an agent
   choosing among tools pays the smallest possible selection cost.
+
+Every tool is registered through ``JambuFastMCP``, which wraps it with the
+typed-failure guard from ``mcp_tools._shared``: engine/validation failures
+return MCP tool execution errors (``isError: true``) with a stable error code,
+retryable flag and hint in ``_meta["io.jambubrowser/error"]``.
 """
 from __future__ import annotations
 
@@ -26,10 +31,25 @@ from backend import __version__
 from backend.mcp_resources import register as register_resources
 from backend.mcp_tool_policy import SERVER_INSTRUCTIONS
 from backend.mcp_tools import register_all
+from backend.mcp_tools._shared import guard_tool
 
 log = logging.getLogger("jambu.mcp_server")
 
-mcp = FastMCP(
+
+class JambuFastMCP(FastMCP):
+    """FastMCP with Jambubrowser's typed tool-failure guard on every tool."""
+
+    def add_tool(self, fn, name=None, title=None, description=None,
+                 annotations=None, icons=None, meta=None,
+                 structured_output=None):
+        return super().add_tool(
+            guard_tool(fn), name=name, title=title, description=description,
+            annotations=annotations, icons=icons, meta=meta,
+            structured_output=structured_output,
+        )
+
+
+mcp = JambuFastMCP(
     f"Jambubrowser Sovereign Engine v{__version__}",
     instructions=SERVER_INSTRUCTIONS,
 )

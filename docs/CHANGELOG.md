@@ -4,6 +4,42 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Typed MCP tool failures, stable error codes and hints (20 December 2026)
+
+- **Engine error metadata (`backend/mcp_tools/_shared.py`).** `call_engine`
+  now parses FastAPI refusal dicts (`detail: {reason, message}`) and plain
+  string/non-JSON errors into human text plus `error_code`, `error_status` and
+  `retryable`; `engine_http_error()` keeps the `Engine HTTP <status>: ...`
+  prefix while preserving the reason code (legacy Python-repr strings are
+  parsed too). `ToolFailure` is a `str` subclass carrying
+  `code`/`retryable`/`hint` metadata, so direct module calls still return
+  strings and never raise.
+- **Typed MCP execution errors (`backend/mcp_server.py`,
+  `backend/mcp_protocol.py`, all `backend/mcp_tools/*`).** `JambuFastMCP`
+  guards every registered tool with `guard_tool`; a `ToolFailure` becomes an
+  MCP tool execution error: `isError: true`, text with `<message>\nHint: ...`,
+  no `structuredContent`, and `_meta["io.jambubrowser/error"] =
+  {code, message, retryable, hint}`. Stable codes cover engine refusals
+  (`approval_required`, `blocked_domain`, `stale_ref`, `unknown_ref`,
+  `session_limit`, `human_takeover`, mandate reasons, …), transient transport
+  failures (`timeout`, `engine_unavailable`, `rate_limited`) and local
+  validation (`invalid_argument`); `retryable` is true only for transient
+  conditions. Plain `approval_required` on `browser_session_act` still emits
+  MRTR `input_required` when elicitation is available; `check_engine_health`
+  keeps offline diagnostics as a non-error result.
+- **Tests + local evidence.** New `tests/test_mcp_tool_errors.py` (12 tests:
+  HTTP refusal/503/timeout/connect/unsupported parsing, legacy repr reason,
+  direct never-raise `ToolFailure`, guard/FastMCP signal, success unwrapped,
+  wire-level typed errors and validation, MRTR approval compatibility).
+  Existing MCP/MRTR/flow/fallback suites remain green. Full backend suite
+  (excl. live e2e / real-LLM / search / socks): **3342 passed, 20 skipped, 0
+  failed** in 116.09 s. Frontend **522 passed** in 53 files, `tsc --noEmit`
+  clean, ESLint 0 errors, Vite build success. Docs generator unchanged
+  (`docs/MCP_TOOLS.md` 60 tools byte-exact); code-health baseline no
+  regressions; Ruff clean on changed files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — MCP tool titles/annotations, server instructions and native image fallback (20 December 2026)
 
 - **MCP tool titles + ToolAnnotations (`backend/mcp_tool_policy.py`,

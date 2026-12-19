@@ -42,7 +42,10 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
     """
     domains = [d.strip() for d in (allow_domains or "").split(",") if d.strip()]
     if not domains:
-        return "allow_domains must be a non-empty comma-separated list (sessions fail closed)."
+        return _shared.failure(
+            "allow_domains must be a non-empty comma-separated list (sessions fail closed)",
+            code="invalid_argument",
+        )
     payload = {
         "allow_domains": domains, "require_approval": require_approval,
     }
@@ -58,7 +61,7 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
         payload["actor_token"] = actor_token.strip()
     result = await _shared.call_engine("POST", "/browser/sessions", payload, timeout=60.0)
     if "error" in result:
-        return f"Session open failed: {result['error']}"
+        return _shared.engine_failure("Session open failed", result)
     mandate = result.get("mandate")
     mandate_line = ""
     if isinstance(mandate, dict):
@@ -230,7 +233,7 @@ async def browser_session_snapshot(session_id: str, compact: bool = False,
         timeout=60.0,
     )
     if "error" in result:
-        return f"Snapshot failed: {result['error']}"
+        return _shared.engine_failure("Snapshot failed", result)
     if use_compact:
         return _render_compact(result)
     return _render_full(result)
@@ -324,7 +327,7 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
                 },
                 state_data={"tool": "browser_session_act"},
             )
-        return f"Action refused/failed: {detail}"
+        return _shared.engine_failure("Action refused/failed", result)
     if result.get("uploaded"):
         return (f"ok — uploaded {', '.join(result['uploaded'])} "
                 f"via {result.get('mode')} (step {result.get('step', {}).get('seq')})")
@@ -351,9 +354,12 @@ async def browser_session_act_batch(session_id: str, actions: str,
     try:
         parsed = _json.loads(actions) if isinstance(actions, str) else actions
     except _json.JSONDecodeError as exc:
-        return f"actions is not valid JSON: {exc}"
+        return _shared.failure(f"actions is not valid JSON: {exc}", code="invalid_argument")
     if not isinstance(parsed, list) or not parsed:
-        return "actions must be a non-empty JSON array of act objects."
+        return _shared.failure(
+            "actions must be a non-empty JSON array of act objects.",
+            code="invalid_argument",
+        )
     result = await _shared.call_engine(
         "POST", f"/browser/sessions/{session_id}/act_batch",
         {"actions": parsed, "approve": approve,
@@ -361,7 +367,7 @@ async def browser_session_act_batch(session_id: str, actions: str,
         timeout=180.0,
     )
     if "error" in result:
-        return f"Batch refused/failed: {result['error']}"
+        return _shared.engine_failure("Batch refused/failed", result)
     lines = [f"# Batch — {result.get('passed')}/{result.get('count')} acts ok "
              f"at {result.get('url', '')}"]
     for entry in (result.get("results") or []):
@@ -391,7 +397,7 @@ async def browser_session_telemetry(session_id: str, drain: bool = False) -> str
         timeout=30.0,
     )
     if "error" in result:
-        return f"Telemetry failed: {result['error']}"
+        return _shared.engine_failure("Telemetry failed", result)
     lines = [f"# Telemetry — {result.get('url', '')}"]
     for key in ("console_errors", "console_warnings", "failed_requests",
                 "bad_responses", "dialogs"):
@@ -414,7 +420,7 @@ async def browser_token_savings() -> str:
     """
     result = await _shared.call_engine("GET", "/browser/sessions/savings", timeout=30.0)
     if "error" in result:
-        return f"Savings lookup failed: {result['error']}"
+        return _shared.engine_failure("Savings lookup failed", result)
     return (
         f"Flows run: {result.get('runs', 0)} ({result.get('steps', 0)} steps)\n"
         f"- as flows:     ~{result.get('flow_tokens', 0)} tokens, "
@@ -441,7 +447,7 @@ async def browser_session_receipts(session_id: str,
         "GET", f"/browser/sessions/{session_id}/receipts", timeout=30.0,
     )
     if "error" in result:
-        return f"Receipts failed: {result['error']}"
+        return _shared.engine_failure("Receipts failed", result)
     valid = result.get("chain_valid")
     lines = [
         f"# Receipts — {result.get('count', 0)} step(s)",
@@ -486,7 +492,7 @@ async def browser_session_evidence(session_id: str,
         timeout=60.0,
     )
     if "error" in result:
-        return f"Evidence bundle failed: {result['error']}"
+        return _shared.engine_failure("Evidence bundle failed", result)
     from backend.decentralized.evidence import verify_bundle
 
     try:
@@ -568,7 +574,7 @@ async def browser_session_tabs(session_id: str) -> str:
         "GET", f"/browser/sessions/{session_id}/tabs", timeout=30.0,
     )
     if "error" in result:
-        return f"Tabs failed: {result['error']}"
+        return _shared.engine_failure("Tabs failed", result)
     tabs = result.get("tabs") or []
     if not tabs:
         return "No open tabs."
@@ -609,7 +615,7 @@ async def browser_session_profile(session_id: str, action: str,
             "GET", f"/browser/sessions/{session_id}/storage_state", timeout=30.0,
         )
         if "error" in result:
-            return f"Storage state export failed: {result['error']}"
+            return _shared.engine_failure("Storage state export failed", result)
         state = result.get("storage_state") or {}
         summary = result.get("summary") or {}
         return (
@@ -620,17 +626,22 @@ async def browser_session_profile(session_id: str, action: str,
         )
     if act == "import":
         if not (storage_state or "").strip():
-            return "storage_state JSON is required for action=import."
+            return _shared.failure(
+                "storage_state JSON is required for action=import.",
+                code="invalid_argument",
+            )
         try:
             state = json.loads(storage_state)
         except json.JSONDecodeError as exc:
-            return f"storage_state is not valid JSON: {exc}"
+            return _shared.failure(
+                f"storage_state is not valid JSON: {exc}", code="invalid_argument",
+            )
         result = await _shared.call_engine(
             "POST", f"/browser/sessions/{session_id}/storage_state",
             {"storage_state": state}, timeout=30.0,
         )
         if "error" in result:
-            return f"Storage state import failed: {result['error']}"
+            return _shared.engine_failure("Storage state import failed", result)
         return (
             f"Imported {result.get('cookies', 0)} cookie(s) and "
             f"{result.get('origins', 0)} origin(s); dropped {result.get('dropped', 0)} "
@@ -638,13 +649,15 @@ async def browser_session_profile(session_id: str, action: str,
         )
     if act in ("save", "load"):
         if not (name or "").strip():
-            return f"name is required for action={act}."
+            return _shared.failure(
+                f"name is required for action={act}.", code="invalid_argument",
+            )
         result = await _shared.call_engine(
             "POST", f"/browser/sessions/{session_id}/profile/{act}",
             {"name": name.strip()}, timeout=30.0,
         )
         if "error" in result:
-            return f"Profile {act} failed: {result['error']}"
+            return _shared.engine_failure(f"Profile {act} failed", result)
         if act == "save":
             return (
                 f"Saved encrypted profile {result.get('name')} "
@@ -654,7 +667,10 @@ async def browser_session_profile(session_id: str, action: str,
             f"Loaded profile {result.get('name')} "
             f"({result.get('cookies', 0)} cookie(s), {result.get('origins', 0)} origin(s))."
         )
-    return "action must be one of: export, import, save, load."
+    return _shared.failure(
+        "action must be one of: export, import, save, load.",
+        code="invalid_argument",
+    )
 
 
 async def browser_session_fallback(session_id: str, key: str,
@@ -678,14 +694,16 @@ async def browser_session_fallback(session_id: str, key: str,
             and avoids spending text tokens on base64.
     """
     if not (key or "").strip():
-        return "key is required (a fallback ref or 'pdf')."
+        return _shared.failure(
+            "key is required (a fallback ref or 'pdf').", code="invalid_argument",
+        )
     result = await _shared.call_engine(
         "POST", f"/browser/sessions/{session_id}/fallback",
         {"key": key.strip(), "vision": bool(vision), "prompt": prompt or ""},
         timeout=120.0,
     )
     if "error" in result:
-        return f"Fallback capture failed: {result['error']}"
+        return _shared.engine_failure("Fallback capture failed", result)
     lines = [f"# Fallback capture — {result.get('kind', '?')} ({key.strip()})"]
     if result.get("note"):
         lines.append(str(result["note"]))
@@ -756,7 +774,7 @@ async def browser_session_webmcp(session_id: str, action: str = "list",
             "GET", f"/browser/sessions/{session_id}/webmcp", timeout=30.0,
         )
         if "error" in result:
-            return f"WebMCP list failed: {result['error']}"
+            return _shared.engine_failure("WebMCP list failed", result)
         tools = result.get("tools") or []
         if not result.get("supported"):
             return (
@@ -783,13 +801,19 @@ async def browser_session_webmcp(session_id: str, action: str = "list",
         return "\n".join(lines)
     if act == "call":
         if not (name or "").strip():
-            return "name is required for action=call."
+            return _shared.failure(
+                "name is required for action=call.", code="invalid_argument",
+            )
         try:
             parsed = _json.loads(arguments) if isinstance(arguments, str) else arguments
         except _json.JSONDecodeError as exc:
-            return f"arguments is not valid JSON: {exc}"
+            return _shared.failure(
+                f"arguments is not valid JSON: {exc}", code="invalid_argument",
+            )
         if not isinstance(parsed, dict):
-            return "arguments must be a JSON object."
+            return _shared.failure(
+                "arguments must be a JSON object.", code="invalid_argument",
+            )
         payload = {"name": name.strip(), "arguments": parsed,
                    "approve": bool(approve)}
         if (approval_token or "").strip():
@@ -799,7 +823,7 @@ async def browser_session_webmcp(session_id: str, action: str = "list",
             payload, timeout=60.0,
         )
         if "error" in result:
-            return f"WebMCP call refused/failed: {result['error']}"
+            return _shared.engine_failure("WebMCP call refused/failed", result)
         outcome = str(result.get("outcome") or "ok")
         body = result.get("result") or {}
         lines = [
@@ -841,13 +865,13 @@ async def browser_session_navigate(session_id: str, url: str) -> str:
         url: Target URL (must be inside the session's allowlist)
     """
     if not (url or "").strip():
-        return "url is required."
+        return _shared.failure("url is required.", code="invalid_argument")
     result = await _shared.call_engine(
         "POST", f"/browser/sessions/{session_id}/navigate",
         {"url": url.strip()}, timeout=60.0,
     )
     if "error" in result:
-        return f"Navigate refused/failed: {result['error']}"
+        return _shared.engine_failure("Navigate refused/failed", result)
     step = result.get("step") or {}
     return f"Navigated to {result.get('url')} (step {step.get('seq', '?')})."
 
@@ -863,7 +887,7 @@ async def browser_session_close(session_id: str) -> str:
         "DELETE", f"/browser/sessions/{session_id}", timeout=30.0,
     )
     if "error" in result:
-        return f"Close failed: {result['error']}"
+        return _shared.engine_failure("Close failed", result)
     return f"Session {session_id} closed ({result.get('steps', 0)} steps recorded)."
 
 

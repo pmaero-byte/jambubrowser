@@ -9,6 +9,7 @@ without an MCP server in the loop.
 from __future__ import annotations
 
 import json
+
 from backend.mcp_tools import _shared
 
 
@@ -19,7 +20,7 @@ async def dcm_status() -> str:
     """
     result = await _shared.call_engine("GET", "/dcm/status", timeout=20.0)
     if "error" in result:
-        return f"DCM status failed: {result['error']}"
+        return _shared.engine_failure("DCM status failed", result)
     if not result.get("reachable"):
         return (
             "DCM node unreachable. Start it with: "
@@ -77,7 +78,7 @@ async def dcm_infer(prompt: str, model: str = "", max_tokens: int = 64) -> str:
         payload["model"] = model
     result = await _shared.call_engine("POST", "/dcm/infer", payload, timeout=180.0)
     if "error" in result:
-        return f"DCM inference failed: {result['error']}"
+        return _shared.engine_failure("DCM inference failed", result)
     usage = result.get("usage") or {}
     return (
         f"{result.get('content', '').strip()}\n\n"
@@ -94,7 +95,7 @@ async def dcm_models() -> str:
     """
     result = await _shared.call_engine("GET", "/dcm/models", timeout=20.0)
     if "error" in result:
-        return f"DCM models failed: {result['error']}"
+        return _shared.engine_failure("DCM models failed", result)
     models = result.get("models", [])
     if not models:
         return "DCM node returned no models."
@@ -118,7 +119,7 @@ async def dcm_earnings(did: str) -> str:
     """
     result = await _shared.call_engine("GET", f"/dcm/earnings/{did}", timeout=20.0)
     if "error" in result:
-        return f"DCM earnings failed: {result['error']}"
+        return _shared.engine_failure("DCM earnings failed", result)
     lines = [f"# DCT Earnings — {did}\n"]
     for key in ("pendingDct", "paidDct", "totalDct", "settledDct", "withdrawnDct"):
         if key in result:
@@ -140,7 +141,7 @@ async def dcm_settlement_log(limit: int = 20) -> str:
         "GET", "/dcm/settlement-log", {"limit": limit}, timeout=20.0,
     )
     if "error" in result:
-        return f"DCM settlement log failed: {result['error']}"
+        return _shared.engine_failure("DCM settlement log failed", result)
     entries = result.get("entries") or result.get("log") or []
     # DCM nests the chain verdict under "verification"; accept both shapes.
     verification = result.get("verification") or {}

@@ -240,6 +240,9 @@ JAMBU_ADMIN_API_KEY=            # required in X-Admin-Api-Key to POST /browser/s
 #               then POST .../approvals/pending (same admin header) issues a token for that exact action;
 #               desktop Agent Browser pane shows the per-action approval card for this flow.
 # MCP tool profile: JAMBU_MCP_PROFILE=core (default) gives the 12-tool external-agent surface (full=60, curated=59).
+# Registered MCP tools return typed failures: isError=true, a Hint line in text,
+# and _meta["io.jambubrowser/error"] = {code, message, retryable, hint}.
+# Direct Python calls to backend.mcp_tools.* still return strings (ToolFailure subclass).
 
 # Receipts archive retention/rotation + signed SIEM webhook push
 JAMBU_RECEIPTS_ARCHIVE_RETENTION_DAYS=90  # 0 disables age expiry

@@ -25,7 +25,7 @@ async def scrape_page(url: str, session_id: str = None) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Scrape failed: {result['error']}"
+        return _shared.engine_failure("Scrape failed", result)
     content = result.get("context", result.get("markdown", "No content extracted."))
     return f"PAGE CONTENT ({url}):\n\n{content[:10000]}"
 
@@ -46,7 +46,7 @@ async def click_element(url: str, selector: str, session_id: str = None) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Click failed: {result['error']}"
+        return _shared.engine_failure("Click failed", result)
     return f"Clicked '{selector}' on {url}. Result: {result.get('markdown', 'Action completed.')[:5000]}"
 
 
@@ -66,7 +66,7 @@ async def type_text(url: str, selector: str, text: str, session_id: str = None) 
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Type failed: {result['error']}"
+        return _shared.engine_failure("Type failed", result)
     return f"Typed '{text}' into '{selector}' on {url}."
 
 
@@ -85,7 +85,7 @@ async def take_screenshot(url: str, full_page: bool = False, session_id: str = N
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Screenshot failed: {result['error']}"
+        return _shared.engine_failure("Screenshot failed", result)
     return f"Screenshot captured for {url}. Content length: {len(result.get('context', ''))} chars."
 
 
@@ -103,7 +103,7 @@ async def navigate_browser(url: str, session_id: str = None) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Navigation failed: {result['error']}"
+        return _shared.engine_failure("Navigation failed", result)
     return f"Navigated to {url}. Page title: {result.get('title', 'Unknown')}"
 
 

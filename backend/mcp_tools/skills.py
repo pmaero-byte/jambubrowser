@@ -9,6 +9,7 @@ without an MCP server in the loop.
 from __future__ import annotations
 
 import json
+
 from backend.mcp_tools import _shared
 
 
@@ -19,7 +20,7 @@ async def list_custom_tools() -> str:
     """
     result = await _shared.call_engine("GET", "/tools")
     if "error" in result:
-        return f"Tool listing failed: {result['error']}"
+        return _shared.engine_failure("Tool listing failed", result)
 
     tools = result.get("tools", [])
     if not tools:
@@ -42,7 +43,7 @@ async def execute_tool(name: str, kwargs: str = "{}") -> str:
     try:
         parsed_kwargs = json.loads(kwargs)
     except json.JSONDecodeError:
-        return f"Invalid kwargs JSON: {kwargs}"
+        return _shared.failure(f"Invalid kwargs JSON: {kwargs}", code="invalid_argument")
 
     result = await _shared.call_engine("POST", "/tool/exec", {
         "name": name,
@@ -50,7 +51,7 @@ async def execute_tool(name: str, kwargs: str = "{}") -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Tool execution failed: {result['error']}"
+        return _shared.engine_failure("Tool execution failed", result)
     return f"Tool '{name}' executed. Output: {result.get('output', 'No output.')}"
 
 

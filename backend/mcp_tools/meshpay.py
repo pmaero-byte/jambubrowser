@@ -22,7 +22,7 @@ async def meshpay_audit(limit: int = 200) -> str:
     """
     result = await _shared.call_engine("GET", "/meshpay/audit", {"limit": limit}, timeout=30.0)
     if "error" in result:
-        return f"MeshPay audit failed: {result['error']}"
+        return _shared.engine_failure("MeshPay audit failed", result)
 
     v = result.get("verification") or {}
     lines = ["# MeshPay Audit\n"]
@@ -65,7 +65,7 @@ async def meshpay_anchor(epoch_index: int = -1, epoch_size: int = 50) -> str:
         "limit": 200,
     }, timeout=60.0)
     if "error" in result:
-        return f"MeshPay anchor failed: {result['error']}"
+        return _shared.engine_failure("MeshPay anchor failed", result)
     lines = ["# MeshPay Anchor\n"]
     lines.append(f"- Epoch: {result.get('epoch', {}).get('index')} "
                  f"({result.get('epoch', {}).get('receipts')} receipts)")

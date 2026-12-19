@@ -20,7 +20,7 @@ async def vpn_status() -> str:
     """
     result = await _shared.call_engine("GET", "/vpn/status", timeout=20.0)
     if "error" in result:
-        return f"VPN status failed: {result['error']}"
+        return _shared.engine_failure("VPN status failed", result)
     lines = ["# VPN Status\n"]
     lines.append(f"- Active: {'yes' if result.get('active') else 'no'} · fail-closed: {result.get('fail_closed')}")
     t = result.get("tunnel") or {}
@@ -56,7 +56,7 @@ async def vpn_select(session_key: str = "", exclude: str = "") -> str:
     payload = {"session_key": session_key or None, "exclude": [e for e in exclude.split(",") if e.strip()]}
     result = await _shared.call_engine("POST", "/vpn/select", payload, timeout=20.0)
     if "error" in result:
-        return f"VPN select failed: {result['error']}"
+        return _shared.engine_failure("VPN select failed", result)
     if result.get("direct"):
         return "Direct connection (no proxy endpoint resolved)."
     return f"Endpoint: `{result.get('redacted_proxy')}`"
@@ -71,7 +71,7 @@ async def vpn_probe() -> str:
     """
     result = await _shared.call_engine("POST", "/vpn/probe", timeout=60.0)
     if "error" in result:
-        return f"VPN probe failed: {result['error']}"
+        return _shared.engine_failure("VPN probe failed", result)
     probe = result.get("probe") or result
     if probe.get("probed") == 0:
         return f"No probe ran: {probe.get('reason', 'no health probe configured')}."

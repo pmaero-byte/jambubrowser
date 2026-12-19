@@ -24,7 +24,7 @@ async def visual_grounding(url: str) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Vision grounding failed: {result['error']}"
+        return _shared.engine_failure("Vision grounding failed", result)
 
     suggestions = result.get("suggestions", [])
     if not suggestions:
@@ -53,7 +53,7 @@ async def analyze_screenshot(image_data: str) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Image analysis failed: {result['error']}"
+        return _shared.engine_failure("Image analysis failed", result)
     return result.get("analysis", "No analysis available.")
 
 

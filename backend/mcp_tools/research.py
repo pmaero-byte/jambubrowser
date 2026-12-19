@@ -9,6 +9,7 @@ without an MCP server in the loop.
 from __future__ import annotations
 
 import json
+
 from backend.mcp_tools import _shared
 
 
@@ -27,7 +28,7 @@ async def research_web(query: str, tor: bool = False) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Research failed: {result['error']}"
+        return _shared.engine_failure("Research failed", result)
     return f"RESEARCH RESULTS:\n\n{result.get('context', 'No results found.')}\n\nSources: {json.dumps(result.get('sources', []))}"
 
 
@@ -48,7 +49,7 @@ async def search_multi_engine(
         "engines": engines,
     })
     if "error" in result:
-        return f"Search failed: {result['error']}"
+        return _shared.engine_failure("Search failed", result)
     results = result.get("results", [])
     if not results:
         return "No results found."
@@ -72,7 +73,7 @@ async def search_academic(query: str) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Academic search failed: {result['error']}"
+        return _shared.engine_failure("Academic search failed", result)
     return f"ACADEMIC RESULTS:\n\n{result.get('context', 'No papers found.')}\n\nSources: {json.dumps(result.get('sources', []))}"
 
 
@@ -90,7 +91,7 @@ async def search_code(query: str) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Code search failed: {result['error']}"
+        return _shared.engine_failure("Code search failed", result)
     return f"CODE RESULTS:\n\n{result.get('context', 'No repos found.')}\n\nSources: {json.dumps(result.get('sources', []))}"
 
 

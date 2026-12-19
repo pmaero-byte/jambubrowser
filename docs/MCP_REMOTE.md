@@ -116,9 +116,22 @@ is absent/null must NOT carry its `Mcp-Param-*` header.
   `cacheScope: "public"`, and every tool advertises both `inputSchema` and a
   generated `outputSchema`.
 - `tools/call` returns `structuredContent` (conforming to `outputSchema`) plus
-  a backwards-compatible text block. Unknown tools and malformed
-  `arguments` are JSON-RPC `-32602`; **input validation and execution failures
-  are tool execution errors** (`isError: true` inside a normal result).
+  a backwards-compatible text block on success. Unknown tools and malformed
+  `arguments` are JSON-RPC `-32602`.
+- **Typed tool execution errors.** Engine refusals, transport failures and
+  local argument validation return a normal `result` with `isError: true`,
+  a text block (`<message>\nHint: <next step>`), no `structuredContent`, and
+  machine-readable metadata:
+  `_meta["io.jambubrowser/error"] = {"code": "...", "message": "...",
+  "retryable": bool, "hint": "..."}`. Stable codes come from engine refusal
+  reasons (`approval_required`, `blocked_domain`, `stale_ref`, `unknown_ref`,
+  `session_limit`, `human_takeover`, mandate reasons, …), network conditions
+  (`timeout`, `engine_unavailable`, `rate_limited`), or `invalid_argument`.
+  `retryable` is true only for transient conditions. A plain
+  `approval_required` refusal on `browser_session_act` still triggers MRTR
+  `input_required` (elicitation) when the client supports elicitation, and
+  `check_engine_health` reports an offline engine as diagnostic text
+  (`isError: false`) because the check itself succeeded.
 - Resources/prompts lists and `resources/read` are cacheable (`ttlMs` +
   `cacheScope: "public"|"private"`), deterministic and sorted.
 

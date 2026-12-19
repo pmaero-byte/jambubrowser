@@ -18,6 +18,8 @@ async def check_engine_health() -> str:
     """
     result = await _shared.call_engine("GET", "/health")
     if "error" in result:
+        # Diagnostic output, not a tool failure: check_engine_health succeeded
+        # in reporting that the engine is unreachable.
         return f"Engine Offline: {result['error']}"
 
     return (
@@ -60,7 +62,7 @@ async def start_mission(query: str, schedule: str = None) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Mission registration failed: {result['error']}"
+        return _shared.engine_failure("Mission registration failed", result)
     return (
         f"Mission registered!\n"
         f"Mission ID: {result.get('mission_id', 'unknown')}\n"
@@ -81,7 +83,7 @@ async def stop_mission(mission_id: str) -> str:
         "client_id": "mcp",
     })
     if "error" in result:
-        return f"Mission stop failed: {result['error']}"
+        return _shared.engine_failure("Mission stop failed", result)
     return f"Mission {mission_id} stopped."
 
 

@@ -9,9 +9,10 @@ in the engine payload) — the calling model does all the reasoning.
 
 Tools are plain async functions here; ``register(mcp)`` applies FastMCP's
 decorator to each one, so a tool can be read, imported and unit-tested
-without an MCP server in the loop. Like every family, tools never raise:
-engine failures come back as ``"Extraction failed: …"`` strings, because
-the consumer of an MCP tool is a model, not a try/except block.
+without an MCP server in the loop. Like every family, direct calls never
+raise: engine failures come back as ``"Extraction failed: …"`` ``ToolFailure``
+strings. Through the FastMCP server those failures are surfaced as MCP
+``isError: true`` results with a stable error code/hint in ``_meta``.
 
 Transport note (applies to the whole MCP surface, not just this family):
 these tools call the engine over HTTP (``JAMBU_ENGINE_URL``, default
@@ -135,7 +136,7 @@ async def web_extract_page(url: str, scrub_pii: bool = True,
             "plain" (link text only; links/AX refs still carry every href)
     """
     if not (url or "").strip():
-        return "url is required."
+        return _shared.failure("url is required.", code="invalid_argument")
     mode = (render or "auto").strip().lower()
     if mode not in ("never", "auto", "always"):
         return f'render must be "never", "auto" or "always", got {render!r}.'
@@ -152,7 +153,7 @@ async def web_extract_page(url: str, scrub_pii: bool = True,
     timeout = 120.0 if mode != "never" else 60.0
     result = await _shared.call_engine("POST", "/v1/web/extract", payload, timeout=timeout)
     if "error" in result:
-        return f"Extraction failed: {result['error']}"
+        return _shared.engine_failure("Extraction failed", result)
     return _render_extract(result)
 
 
@@ -179,9 +180,15 @@ async def web_extract_batch(urls: str, scrub_pii: bool = True,
     """
     parsed = [u.strip() for u in (urls or "").split(",") if u.strip()]
     if not parsed:
-        return "urls is required (1-5 comma-separated URLs)."
+        return _shared.failure(
+            "urls is required (1-5 comma-separated URLs).",
+            code="invalid_argument",
+        )
     if len(parsed) > _BATCH_MAX:
-        return f"at most {_BATCH_MAX} URLs per batch (got {len(parsed)})."
+        return _shared.failure(
+            f"at most {_BATCH_MAX} URLs per batch (got {len(parsed)}).",
+            code="invalid_argument",
+        )
     mode = (render or "auto").strip().lower()
     if mode not in ("never", "auto", "always"):
         return f'render must be "never", "auto" or "always", got {render!r}.'
@@ -198,7 +205,7 @@ async def web_extract_batch(urls: str, scrub_pii: bool = True,
     timeout = 180.0 if mode != "never" else 120.0
     result = await _shared.call_engine("POST", "/v1/web/batch", payload, timeout=timeout)
     if "error" in result:
-        return f"Batch extraction failed: {result['error']}"
+        return _shared.engine_failure("Batch extraction failed", result)
 
     lines = [
         f"# Batch extract — {result.get('succeeded', 0)}/{result.get('count', 0)} ok"

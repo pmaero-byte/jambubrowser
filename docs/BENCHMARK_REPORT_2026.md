@@ -3598,3 +3598,51 @@ exercised. Real-model `browser_task` pass@1 remains blocked by provider HTTP
 402 insufficient balance; live Redis/AWS KMS/CAPTCHA/JWKS/S3 lanes remain
 env-gated skips without repository secrets; live Solana anchoring still needs
 cluster + funded keypair + `solders`.
+
+## 52. Typed MCP tool failures, stable error codes and hints (20 December 2026)
+
+**What was added.**
+
+- **Engine error metadata (`backend/mcp_tools/_shared.py`).**
+  `call_engine` parses engine refusal dicts (`detail: {reason, message}`) and
+  plain/string/non-JSON HTTP errors into human text plus `error_code`,
+  `error_status` and `retryable`; `engine_http_error()` preserves the
+  `Engine HTTP <status>: ...` prefix and reason text, and legacy Python-repr
+  strings are parsed for known reasons. `ToolFailure` (a `str` subclass)
+  carries `code`, `retryable` and `hint`, so unguarded direct calls keep
+  returning strings without raising.
+- **Typed MCP tool execution errors (`backend/mcp_server.py`,
+  `backend/mcp_protocol.py`, `backend/mcp_tools/*`).** `JambuFastMCP` wraps
+  every registered tool with `guard_tool`; failures become MCP results with
+  `isError: true`, a visible text block with `<message>\nHint: ...`, no
+  `structuredContent`, and
+  `_meta["io.jambubrowser/error"] = {code, message, retryable, hint}`.
+  Stable codes come from engine refusal reasons (`approval_required`,
+  `blocked_domain`, `stale_ref`, `unknown_ref`, `session_limit`,
+  `human_takeover`, mandate reasons, …), transport failures (`timeout`,
+  `engine_unavailable`, `rate_limited`) and local validation
+  (`invalid_argument`); `retryable` is true only for transient conditions.
+  Plain `approval_required` on `browser_session_act` still emits MRTR
+  `input_required` when elicitation is enabled; `check_engine_health` keeps
+  offline engine diagnostics as a non-error result.
+- **Tests + local evidence.** New `tests/test_mcp_tool_errors.py` (12 tests:
+  HTTP refusal/503/timeout/connect/unsupported parsing, legacy repr reason,
+  direct never-raise `ToolFailure`, guard/FastMCP signal, success unwrapped,
+  wire-level typed errors and validation, MRTR approval compatibility).
+  Full backend suite (excl. live e2e / real-LLM / search / socks): **3342
+  passed, 20 skipped, 0 failed** in 116.09 s. Frontend **522 passed** in 53
+  files, `tsc --noEmit` clean, ESLint 0 errors, Vite build success. Docs
+  generator unchanged (`docs/MCP_TOOLS.md` 60 tools byte-exact); code-health
+  baseline no regressions; Ruff clean on changed files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Error codes are extracted from the engine's existing
+`reason`/detail text and local validation sites; arbitrary engine exceptions
+without a known reason map to `engine_error` (non-retryable). Direct Python
+calls to tool functions still return strings rather than raising; only the
+registered MCP path (2026 protocol and FastMCP transports) emits typed
+errors. Real-model `browser_task` pass@1 remains blocked by provider HTTP 402
+insufficient balance; live Redis/AWS KMS/CAPTCHA/JWKS/S3 lanes remain
+env-gated skips without repository secrets; live Solana anchoring still needs
+cluster + funded keypair + `solders`.

@@ -160,7 +160,7 @@ async def browser_test_flow(url: str, steps: str = "[]", allow_domains: str = ""
     try:
         parsed = _json.loads(steps) if isinstance(steps, str) else steps
     except _json.JSONDecodeError as exc:
-        return f"steps is not valid JSON: {exc}"
+        return _shared.failure(f"steps is not valid JSON: {exc}", code="invalid_argument")
     domains = [d.strip() for d in (allow_domains or "").split(",") if d.strip()]
     result = await _shared.call_engine("POST", "/browser/sessions/run", {
         "url": url, "steps": parsed or [], "allow_domains": domains,
@@ -173,7 +173,7 @@ async def browser_test_flow(url: str, steps: str = "[]", allow_domains: str = ""
         **({"network_mode": network_mode.strip().lower()} if network_mode else {}),
     }, timeout=300.0)
     if "error" in result:
-        return f"Test flow failed: {result['error']}"
+        return _shared.engine_failure("Test flow failed", result)
     return _render_flow(result)
 
 
@@ -202,14 +202,16 @@ async def browser_session_run(session_id: str, steps: str,
         parsed = _json.loads(steps) if isinstance(steps, str) else steps
         net = _json.loads(network) if network else None
     except _json.JSONDecodeError as exc:
-        return f"steps/network is not valid JSON: {exc}"
+        return _shared.failure(
+            f"steps/network is not valid JSON: {exc}", code="invalid_argument",
+        )
     result = await _shared.call_engine("POST", f"/browser/sessions/{session_id}/run", {
         "steps": parsed or [], "approve": approve,
         "stop_on_failure": stop_on_failure, "network": net,
         "resolve_sources": resolve_sources, "forbid_evaluate": forbid_evaluate,
     }, timeout=300.0)
     if "error" in result:
-        return f"Flow failed: {result['error']}"
+        return _shared.engine_failure("Flow failed", result)
     return _render_flow(result)
 
 
@@ -230,7 +232,7 @@ async def browser_test_plan(url: str, goal: str, kind: str = "",
         "url": url, "goal": goal, "kind": kind or None, "use_llm": use_llm,
     }, timeout=120.0)
     if "error" in result:
-        return f"Plan failed: {result['error']}"
+        return _shared.engine_failure("Plan failed", result)
     lines = [
         f"# Test plan — {result.get('kind')} ({result.get('source')})",
         f"goal: {goal or '(none)'}",
@@ -268,13 +270,15 @@ async def browser_test_matrix(url: str, steps: str, matrix: str = "",
         variants = _json.loads(matrix) if matrix else None
         net = _json.loads(network) if network else None
     except _json.JSONDecodeError as exc:
-        return f"steps/matrix/network is not valid JSON: {exc}"
+        return _shared.failure(
+            f"steps/matrix/network is not valid JSON: {exc}", code="invalid_argument",
+        )
     result = await _shared.call_engine("POST", "/browser/sessions/matrix", {
         "url": url, "steps": parsed or [], "matrix": variants,
         "local": local, "approve": approve, "network": net,
     }, timeout=600.0)
     if "error" in result:
-        return f"Matrix run failed: {result['error']}"
+        return _shared.engine_failure("Matrix run failed", result)
     lines = [
         f"# Matrix {'PASS' if result.get('ok') else 'FAIL'} — "
         f"{result.get('summary', {}).get('passed')}/{result.get('summary', {}).get('variants')} variants",
@@ -308,12 +312,12 @@ async def browser_export_playwright(steps: str, name: str = "jambubrowser flow",
     try:
         parsed = _json.loads(steps) if isinstance(steps, str) else steps
     except _json.JSONDecodeError as exc:
-        return f"steps is not valid JSON: {exc}"
+        return _shared.failure(f"steps is not valid JSON: {exc}", code="invalid_argument")
     result = await _shared.call_engine("POST", "/browser/sessions/export", {
         "steps": parsed or [], "name": name, "base_url": base_url,
     }, timeout=60.0)
     if "error" in result:
-        return f"Export failed: {result['error']}"
+        return _shared.engine_failure("Export failed", result)
     return result.get("code", "")
 
 
@@ -332,7 +336,7 @@ async def browser_import_playwright(code: str) -> str:
         "code": code,
     }, timeout=60.0)
     if "error" in result:
-        return f"Import failed: {result['error']}"
+        return _shared.engine_failure("Import failed", result)
     lines = [f"# Imported {result.get('count', 0)} step(s)"]
     variants = result.get("variants") or []
     if variants:
@@ -374,13 +378,13 @@ async def browser_task(url: str, goal: str, inputs: str = "{}",
     try:
         values = _json.loads(inputs) if isinstance(inputs, str) else (inputs or {})
     except _json.JSONDecodeError as exc:
-        return f"inputs is not valid JSON: {exc}"
+        return _shared.failure(f"inputs is not valid JSON: {exc}", code="invalid_argument")
 
     plan = await _shared.call_engine("POST", "/browser/sessions/plan", {
         "url": url, "goal": goal,
     }, timeout=120.0)
     if "error" in plan:
-        return f"Plan failed: {plan['error']}"
+        return _shared.engine_failure("Plan failed", plan)
 
     steps = plan.get("steps") or []
     missing = []
@@ -405,7 +409,7 @@ async def browser_task(url: str, goal: str, inputs: str = "{}",
         "url": url, "steps": steps, "local": local, "approve": approve,
     }, timeout=300.0)
     if "error" in result:
-        return f"Run failed: {result['error']}"
+        return _shared.engine_failure("Run failed", result)
     return f"(planned: {plan.get('kind')})\n" + _render_flow(result)
 
 

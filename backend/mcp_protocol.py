@@ -1600,6 +1600,19 @@ class McpProtocol2026:
         """Invoke a FastMCP tool and convert its result for 2026-07-28."""
         from mcp.server.fastmcp.exceptions import ToolError
 
+        from backend.mcp_tools._shared import ERROR_META_KEY, McpToolFailure
+
+        def _failure_payload(failure: McpToolFailure) -> dict[str, Any]:
+            text = str(failure)
+            hint = getattr(failure, "hint", "")
+            if hint and hint not in text:
+                text = f"{text}\nHint: {hint}"
+            return {
+                "content": [{"type": "text", "text": text}],
+                "isError": True,
+                "_meta": {ERROR_META_KEY: failure.metadata()},
+            }
+
         mcp = self._mcp()
         caps = meta.get("io.modelcontextprotocol/clientCapabilities") or {}
         with mrtr_context(
@@ -1618,6 +1631,8 @@ class McpProtocol2026:
                 while cause is not None:
                     if isinstance(cause, McpInputRequired):
                         return self._mrtr_from_required(cause, caps)
+                    if isinstance(cause, McpToolFailure):
+                        return "complete", _failure_payload(cause), None
                     cause = getattr(cause, "__cause__", None)
                 return (
                     "complete",
@@ -1629,6 +1644,8 @@ class McpProtocol2026:
                 )
             except McpInputRequired as req:
                 return self._mrtr_from_required(req, caps)
+            except McpToolFailure as failure:
+                return "complete", _failure_payload(failure), None
             except Exception as exc:  # noqa: BLE001
                 log.warning("MCP tool %s raised", name, exc_info=True)
                 return (

@@ -21,7 +21,7 @@ async def query_brain(query: str) -> str:
     """
     result = await _shared.call_engine("GET", "/memory/recall", {"query": query})
     if "error" in result:
-        return f"Brain query failed: {result['error']}"
+        return _shared.engine_failure("Brain query failed", result)
 
     memories = result.get("memory", [])
     if not memories:
@@ -46,7 +46,7 @@ async def recall_memory(query: str) -> str:
     """
     result = await _shared.call_engine("GET", "/memory/recall", {"query": query})
     if "error" in result:
-        return f"Memory recall failed: {result['error']}"
+        return _shared.engine_failure("Memory recall failed", result)
 
     memories = result.get("memory", [])
     if not memories:
@@ -65,7 +65,7 @@ async def get_brain_stats() -> str:
     """
     result = await _shared.call_engine("GET", "/stats")
     if "error" in result:
-        return f"Stats check failed: {result['error']}"
+        return _shared.engine_failure("Stats check failed", result)
     return (
         f"Knowledge Vault Stats:\n"
         f"- Documents indexed: {result.get('doc_count', 0)}\n"

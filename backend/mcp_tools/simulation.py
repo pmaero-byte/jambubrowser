@@ -33,7 +33,7 @@ async def simulation_quote(
         payload["steps"] = steps
     result = await _shared.call_engine("POST", "/simulation/quote", payload, timeout=20.0)
     if "error" in result:
-        return f"Simulation quote failed: {result['error']}"
+        return _shared.engine_failure("Simulation quote failed", result)
     lines = [
         "# Simulation Quote\n",
         f"- Module: `{module}` ({result.get('spec', {}).get('kind', kind)})",
@@ -78,7 +78,7 @@ async def simulation_submit(
         payload["queued"] = True
     result = await _shared.call_engine("POST", "/simulation/submit", payload, timeout=300.0)
     if "error" in result:
-        return f"Simulation failed: {result['error']}"
+        return _shared.engine_failure("Simulation failed", result)
 
     status = result.get("status", "?")
     lines = [f"# Simulation — {status}\n"]
@@ -131,7 +131,7 @@ async def simulation_nodes() -> str:
     """
     result = await _shared.call_engine("GET", "/simulation/nodes", timeout=20.0)
     if "error" in result:
-        return f"Simulation nodes failed: {result['error']}"
+        return _shared.engine_failure("Simulation nodes failed", result)
     nodes = result.get("nodes") or []
     lines = [
         f"# Simulation Nodes — {result.get('available', 0)}/"
@@ -172,7 +172,7 @@ async def simulation_jobs(limit: int = 20, status: str = "") -> str:
         params["status"] = status
     result = await _shared.call_engine("GET", "/simulation/jobs", params, timeout=20.0)
     if "error" in result:
-        return f"Simulation jobs failed: {result['error']}"
+        return _shared.engine_failure("Simulation jobs failed", result)
     jobs = result.get("jobs") or []
     totals = result.get("totals") or {}
     lines = [f"# Simulation Jobs ({len(jobs)})\n"]
