@@ -28,6 +28,8 @@ POST /browser/sessions/{id}/receipts/archive           # persist immutable snaps
 GET  /browser/sessions/{id}/receipts/export?format=…   # live NDJSON/CEF/JSON SIEM export
 GET  /browser/receipts/archives                        # list archived snapshots (metadata)
 GET  /browser/receipts/archives/{id}                   # snapshot metadata + receipts
+POST /browser/receipts/archives/prune                 # apply retention days + max-row rotation
+POST /browser/receipts/archives/{id}/push?force=…     # push archive to signed SIEM webhook / retry
 GET  /browser/receipts/archives/{id}/export?format=…   # export archived snapshot (NDJSON/CEF/JSON)
 DELETE /browser/receipts/archives/{id}                 # delete one archive snapshot
 POST /browser/sessions/{id}/webmcp/call               # optional approval_token (kind=webmcp)
@@ -141,11 +143,31 @@ operator admin key (`X-Admin-Api-Key`, kept in memory only), requests a
 one-time token from `POST /approvals/pending`, and retries the exact
 `act-by-ref` action (type+Enter is one action and one token).
 
+For inbound webhook push, set `JAMBU_RECEIPTS_WEBHOOK_URL` (HTTPS required unless
+`JAMBU_RECEIPTS_WEBHOOK_ALLOW_HTTP=1` for a local receiver) plus
+`JAMBU_RECEIPTS_WEBHOOK_SECRET` (or `_FILE`), with optional
+`JAMBU_RECEIPTS_WEBHOOK_TIMEOUT` (default 10 s, range 0.5–30):
+- New/extant archive snapshots auto-push on archive creation when configured;
+  retry via `POST /browser/receipts/archives/{id}/push` (`force=true` resends
+  even after delivered).
+- Every delivery POSTs a canonical `jambu.receipts.webhook.v1` JSON envelope
+  (`archive` metadata + `events` list) with headers `X-Jambu-Event:
+  browser.receipts.archived`, `X-Jambu-Archive-Id`, `X-Jambu-Timestamp`, and
+  `X-Jambu-Signature: sha256=<hex HMAC-SHA256(secret, "<timestamp>." + body)>`.
+- Delivery status/attempts/last error/signature/delivered_at persist on the
+  archive row; failures never silently pretend delivery.
+- Retention/rotation: archive creation applies `JAMBU_RECEIPTS_ARCHIVE_RETENTION_DAYS`
+  (default 90, 0 disables age expiry) and `JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS`
+  (default 10000, 0 disables count rotation); `POST /browser/receipts/archives/prune`
+  returns the removed-row counts.
+
 The pane also has a **Receipts** tab (`SessionReceiptsPanel.tsx`): it shows
 the full chain status/genesis/head/Merkle root and recent steps, signs an
 Ed25519 evidence bundle (`POST /evidence`), anchors the payload hash
 (`POST /evidence/anchor`), archives an immutable snapshot
-(`POST /receipts/archive`) and offers NDJSON/CEF/JSON SIEM export links.
+(`POST /receipts/archive`), pushes that archive to the signed SIEM webhook
+(`POST /browser/receipts/archives/{id}/push`) and offers NDJSON/CEF/JSON SIEM
+export links.
 Anchors on the default MeshPay mock transport are labelled "offline mock (no
 external chain transaction)"; configuring `JAMBU_MESHPAY_CLUSTER` +
 `JAMBU_MESHPAY_KEYPAIR` uses the Solana memo program and shows the explorer

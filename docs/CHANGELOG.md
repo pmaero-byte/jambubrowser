@@ -4,6 +4,43 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Receipt archive retention/rotation and signed SIEM webhook push (19 December 2026)
+
+- **Retention/rotation policy (`backend/core/receipts_archive.py`,
+  `backend/core/database.py`, `backend/routes/browser_sessions.py`).**
+  `prune_receipt_archives()` applies
+  `JAMBU_RECEIPTS_ARCHIVE_RETENTION_DAYS` (default 90, 0 disables age expiry)
+  and `JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS` (default 10000, 0 disables count
+  rotation), always keeping the newest rows; every archive creation runs it
+  automatically and `POST /browser/receipts/archives/prune` exposes counts
+  (`removed_expired`, `removed_over_limit`, `removed`).
+- **Signed webhook push (`backend/core/receipts_webhook.py`).** Config:
+  `JAMBU_RECEIPTS_WEBHOOK_URL` (HTTPS required unless
+  `JAMBU_RECEIPTS_WEBHOOK_ALLOW_HTTP=1`), `JAMBU_RECEIPTS_WEBHOOK_SECRET` or
+  `_FILE`, `JAMBU_RECEIPTS_WEBHOOK_TIMEOUT` (0.5–30 s). Archive creation
+  auto-pushes when configured; POST body is canonical
+  `jambu.receipts.webhook.v1` (`archive` metadata + `events`), signed with
+  `X-Jambu-Signature: sha256=HMAC-SHA256(secret, "<timestamp>." + body)` and
+  `X-Jambu-Timestamp`/`X-Jambu-Event`/`X-Jambu-Archive-Id` headers. Delivery
+  status, attempt count, last error, signature and delivered timestamp persist
+  on the archive row (`webhook_status/attempts/error/signature/delivered_at`);
+  `POST /browser/receipts/archives/{id}/push?force=…` retries or forces resend
+  (409 when unconfigured, 502 on delivery failure, 503 on bad config).
+  Failures never report delivered and never fail evidence signing.
+- **UI + tests.** The Receipts tab adds **Push SIEM webhook** (and displays
+  archive id/signature); component test covers archive → push flow. New
+  `tests/test_receipts_archive.py` grows to **4 passed** (retention/rotation,
+  signed webhook delivery + signature verification + cached/forced retry +
+  HTTP 500 failure + config/security failures); HTTP archive/export/prune/push
+  route test covers the REST surface.
+- **Local evidence.** Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3294 passed, 18 skipped, 0 failed** in 147.20 s. Frontend:
+  **515 passed** / 51 files, `tsc --noEmit` clean, ESLint 0 errors, Vite build
+  success. Ruff/format checks clean on changed Python files; code-health
+  baseline no regressions. Docs updated in `README.md`,
+  `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`, `docs/DEVELOPER_GUIDE.md`
+  and `docs/BENCHMARK_REPORT_2026.md` §45.
+
 ### Added — Default signed approval boundary + receipts archive/SIEM export (19 December 2026)
 
 - **Signed approvals are now the default boundary

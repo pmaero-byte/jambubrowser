@@ -45,6 +45,7 @@ interface EvidenceView {
   anchored_at?: number;
   verification?: { valid?: boolean; reason?: string | null };
   subject?: { steps?: number; session_id?: string; chain_valid?: boolean };
+  archive?: { id?: number };
 }
 
 interface AnchorView {
@@ -73,7 +74,10 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
   const [anchor, setAnchor] = useState<AnchorView | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState<"" | "loading" | "signing" | "anchoring" | "archiving">("");
+  const [archiveId, setArchiveId] = useState<number | null>(null);
+  const [busy, setBusy] = useState<
+    "" | "loading" | "signing" | "anchoring" | "archiving" | "pushing"
+  >("");
 
   const load = useCallback(async () => {
     if (!sessionId) return;
@@ -137,6 +141,7 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
       }
       const body = (await res.json()) as EvidenceView;
       setEvidence(body);
+      if (body.archive?.id) setArchiveId(body.archive.id);
       setAnchor(null);
       setNotice(
         `Signed evidence bundle #${body.id ?? "?"} (${body.verification?.valid ? "verified" : "invalid"})`,
@@ -195,6 +200,7 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
       }
       const body = (await res.json()) as { id?: number; step_count?: number };
       const steps = body.step_count ?? receipts?.steps?.length ?? receipts?.count ?? 0;
+      if (body.id) setArchiveId(body.id);
       setNotice(
         `Archived receipt snapshot #${body.id ?? "?"} (${steps} step(s))`,
       );
@@ -204,6 +210,32 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
       setBusy("");
     }
   }, [sessionId, receipts]);
+
+  const pushWebhook = useCallback(async () => {
+    if (!archiveId) return;
+    setBusy("pushing");
+    setError("");
+    setNotice("");
+    try {
+      const res = await localFetch(
+        `/browser/receipts/archives/${archiveId}/push`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        const parsed = parseApiError(await res.json().catch(() => null), res.status);
+        throw new Error(parsed.message);
+      }
+      const body = (await res.json()) as { delivered?: boolean; signature?: string };
+      setNotice(
+        `Webhook delivered archive #${archiveId}` +
+        (body.signature ? ` (hmac ${body.signature.slice(0, 12)}…)` : ""),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }, [archiveId]);
 
   const exportUrl = (format: string) =>
     `${engineOrigin()}/browser/sessions/${encodeURIComponent(sessionId)}/receipts/export?format=${format}`;
@@ -296,6 +328,16 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
         >
           {busy === "archiving" ? <Loader2 size={11} className="mr-1 animate-spin" /> : null}
           Archive snapshot
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy !== "" || !archiveId}
+          onClick={() => void pushWebhook()}
+          title="Push the latest archive to the configured signed SIEM webhook"
+        >
+          {busy === "pushing" ? <Loader2 size={11} className="mr-1 animate-spin" /> : null}
+          Push SIEM webhook
         </Button>
       </div>
 

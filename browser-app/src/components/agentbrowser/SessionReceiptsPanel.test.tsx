@@ -63,6 +63,12 @@ describe("SessionReceiptsPanel", () => {
       if (path.endsWith("/receipts/archive")) {
         return jsonResponse({ id: 11, step_count: 2, chain_valid: true });
       }
+      if (path.endsWith("/archives/11/push")) {
+        return jsonResponse({
+          archive_id: 11, delivered: true, status: "delivered",
+          signature: "abcdef1234567890",
+        });
+      }
       if (path.endsWith("/evidence/anchor")) {
         return jsonResponse({
           bundle_id: 7,
@@ -108,6 +114,10 @@ describe("SessionReceiptsPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: /Archive snapshot/i }));
     await waitFor(() =>
       expect(screen.getByText(/Archived receipt snapshot #11 \(2 step\(s\)\)/)).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Push SIEM webhook/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Webhook delivered archive #11/)).toBeInTheDocument(),
     );
   });
 

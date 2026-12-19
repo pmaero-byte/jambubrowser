@@ -905,12 +905,17 @@ async def set_takeover(session_id: str, req: TakeoverRequest):
 async def archive_session_receipts(session_id: str):
     """Snapshot the session's full receipt chain into the receipts archive."""
     from backend.core.receipts_archive import archive_receipts
+    from backend.core.receipts_webhook import maybe_push_archive
 
     session = _get(session_id)
-    return archive_receipts(
+    archive_meta = archive_receipts(
         session.id, session.receipts(),
         evidence_bundle_id=getattr(session, "last_evidence_bundle_id", None),
     )
+    pushed = await maybe_push_archive(archive_meta)
+    if pushed is not None:
+        archive_meta["webhook"] = pushed
+    return archive_meta
 
 
 @router.get("/{session_id}/receipts/export")
@@ -978,10 +983,14 @@ async def session_evidence(session_id: str):
     session.last_evidence_bundle_id = saved["id"]
     saved["verification"] = verify_bundle(saved)
     from backend.core.receipts_archive import archive_receipts
+    from backend.core.receipts_webhook import maybe_push_archive
 
     saved["archive"] = archive_receipts(
         session.id, receipt_log, evidence_bundle_id=saved["id"],
     )
+    pushed = await maybe_push_archive(saved["archive"])
+    if pushed is not None:
+        saved["archive"]["webhook"] = pushed
     return saved
 
 
@@ -1372,6 +1381,14 @@ async def list_archived_receipts(limit: int = 50, session_id: str = ""):
     return {"archives": rows, "count": len(rows)}
 
 
+@receipts_router.post("/archives/prune")
+async def prune_archived_receipts():
+    """Apply retention/rotation policy and return removed-row counts."""
+    from backend.core.receipts_archive import prune_receipt_archives
+
+    return prune_receipt_archives()
+
+
 @receipts_router.get("/archives/{archive_id}")
 async def get_archived_receipts(archive_id: int):
     """Fetch one archived snapshot including its full receipt steps."""
@@ -1381,6 +1398,34 @@ async def get_archived_receipts(archive_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="receipt archive not found")
     return row
+
+
+@receipts_router.post("/archives/{archive_id}/push")
+async def push_archived_receipts(archive_id: int, force: bool = False):
+    """Push an archived snapshot to the signed SIEM webhook (or retry it)."""
+    from backend.core.receipts_webhook import (
+        WebhookConfigError,
+        push_archive_webhook,
+    )
+
+    try:
+        result = await push_archive_webhook(archive_id, force=force)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="receipt archive not found")
+    except WebhookConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    if result.get("skipped"):
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "webhook_not_configured", "message": result.get("reason")},
+        )
+    if not result.get("delivered"):
+        raise HTTPException(
+            status_code=502,
+            detail={"reason": "webhook_failed", "error": result.get("error"),
+                    "http_status": result.get("http_status"), "archive_id": archive_id},
+        )
+    return result
 
 
 @receipts_router.get("/archives/{archive_id}/export")

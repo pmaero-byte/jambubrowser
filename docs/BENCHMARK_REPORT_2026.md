@@ -3086,3 +3086,48 @@ retention is unbounded until manually deleted. External anchoring still
 defaults to the offline mock; live Solana needs cluster + keypair + `solders`.
 Real-model `browser_task` pass@1 remains blocked by provider HTTP 402
 insufficient balance and live-service tests skip without repository secrets.
+
+## 45. Receipt archive retention/rotation and signed SIEM webhook push (19 December 2026)
+
+**What was added.**
+
+- **Retention/rotation policy.** `prune_receipt_archives()` deletes archive
+  rows older than `JAMBU_RECEIPTS_ARCHIVE_RETENTION_DAYS` (default 90; 0
+  disables) and keeps only the newest `JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS`
+  (default 10000; 0 disables), returning removed counts. Archive creation
+  prunes automatically; `POST /browser/receipts/archives/prune` runs/exposes
+  it on demand.
+- **Signed SIEM webhook push (`backend/core/receipts_webhook.py`).** With
+  `JAMBU_RECEIPTS_WEBHOOK_URL` set (HTTPS enforced unless
+  `JAMBU_RECEIPTS_WEBHOOK_ALLOW_HTTP=1` for a local receiver) and
+  `JAMBU_RECEIPTS_WEBHOOK_SECRET`/`_FILE`, archive creation auto-pushes a
+  canonical `jambu.receipts.webhook.v1` envelope (archive metadata + per-step
+  receipt events) with HMAC-SHA256 signature over `"<timestamp>." + body` in
+  `X-Jambu-Signature: sha256=…` plus timestamp/event/archive headers.
+  Delivery status/attempts/last error/signature/delivered timestamp persist on
+  the archive row; `POST /browser/receipts/archives/{id}/push` retries or
+  forces resend, returns 409 when unconfigured/502 on delivery failure/503 on
+  config error. Missing secret/invalid URL fail explicitly and never claim
+  delivery.
+- **UI + tests.** Receipts tab `Push SIEM webhook` button and component test.
+  `tests/test_receipts_archive.py` now covers retention/rotation, signed
+  webhook delivery with receiver signature verification, cached vs forced
+  resend, HTTP 500 failure persistence, config validation (HTTPS/credentials/
+  secret file/missing secret) and maybe-push config error recording; HTTP route
+  test covers archive/prune/push/list/get/export/delete.
+- **Local evidence.** Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3294 passed, 18 skipped, 0 failed** in 147.20 s. Frontend **515
+  passed** / 51 files, typecheck clean, ESLint 0 errors, Vite build success.
+  Ruff/format checks clean on changed Python files; code-health baseline no
+  regressions.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Webhook push is synchronous/best-effort with manual
+retry (no background retry queue, DLQ, or delivery scheduler); retention uses
+SQLite deletes (no WORM/object-lock storage), and archive metadata/attempts are
+not separately replicated. Push still obeys the engine egress policy and
+webhook secrets live in env/file. External anchoring remains mock by default;
+live Solana needs cluster + keypair + `solders`. Real-model `browser_task`
+pass@1 remains blocked by provider HTTP 402 insufficient balance and
+live-service tests skip without repository secrets.

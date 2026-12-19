@@ -127,10 +127,18 @@ curl -s -X POST localhost:8001/evidence/anchor \
    bundles auto-archive the full receipt snapshot in
    `browser_receipt_archives`; archives can also be created on demand and
    exported as NDJSON, CEF or JSON via the archive/session export routes.
-   Anchoring uses Solana memo when `JAMBU_MESHPAY_CLUSTER` + keypair are
-   configured, otherwise an explicitly labelled offline mock record (no
-   external chain transaction); there is no push-to-SIEM connector/retention
-   policy yet.
+   Retention/rotation is env-driven (`JAMBU_RECEIPTS_ARCHIVE_RETENTION_DAYS`
+   default 90, `JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS` default 10000) and applied on
+   archive creation or `POST /browser/receipts/archives/prune`. Archived
+   snapshots can be pushed to a signed SIEM webhook
+   (`JAMBU_RECEIPTS_WEBHOOK_URL` + `JAMBU_RECEIPTS_WEBHOOK_SECRET`/`_FILE`,
+   HTTPS required unless `..._ALLOW_HTTP=1`) with HMAC-SHA256 signature over
+   `"<timestamp>." + body` in `X-Jambu-Signature: sha256=…`; delivery status,
+   attempts and last error persist on the archive row and retry via
+   `POST /browser/receipts/archives/{id}/push`. Anchoring uses Solana memo when
+   `JAMBU_MESHPAY_CLUSTER` + keypair are configured, otherwise an explicitly
+   labelled offline mock record (no external chain transaction). There is no
+   background delivery queue/WORM object lock or push-to-SIEM scheduler yet.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

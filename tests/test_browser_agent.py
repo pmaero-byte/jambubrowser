@@ -600,6 +600,25 @@ class TestRoutes:
         assert live_export.json()["schema"] == "jambu.browser.receipts.v1"
         assert live_export.json()["count"] >= 1
 
+        pruned = client.post("/browser/receipts/archives/prune")
+        assert pruned.status_code == 200
+        assert "removed" in pruned.json()
+        no_hook = client.post(f"/browser/receipts/archives/{aid}/push")
+        assert no_hook.status_code == 409
+        assert no_hook.json()["detail"]["reason"] == "webhook_not_configured"
+
+        async def fake_push(archive_id, force=False):
+            return {"archive_id": archive_id, "delivered": True,
+                    "status": "delivered", "signature": "sig123"}
+
+        monkeypatch.setattr(
+            "backend.core.receipts_webhook.push_archive_webhook", fake_push,
+        )
+        pushed = client.post(f"/browser/receipts/archives/{aid}/push")
+        assert pushed.status_code == 200
+        assert pushed.json()["delivered"] is True
+        assert pushed.json()["signature"] == "sig123"
+
         explicit = client.post(f"/browser/sessions/{sid}/receipts/archive")
         assert explicit.status_code == 200
         assert explicit.json()["id"] != aid

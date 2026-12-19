@@ -896,9 +896,25 @@ def _schema_evidence(cursor: sqlite3.Cursor) -> None:
             chain_head TEXT,
             merkle_root TEXT,
             payload_json TEXT NOT NULL,
-            evidence_bundle_id INTEGER
+            evidence_bundle_id INTEGER,
+            webhook_status TEXT,
+            webhook_attempts INTEGER DEFAULT 0,
+            webhook_error TEXT,
+            webhook_delivered_at REAL,
+            webhook_signature TEXT
         )
     """)
+    for column, ddl in (
+        ("webhook_status", "ALTER TABLE browser_receipt_archives ADD COLUMN webhook_status TEXT"),
+        ("webhook_attempts", "ALTER TABLE browser_receipt_archives ADD COLUMN webhook_attempts INTEGER DEFAULT 0"),
+        ("webhook_error", "ALTER TABLE browser_receipt_archives ADD COLUMN webhook_error TEXT"),
+        ("webhook_delivered_at", "ALTER TABLE browser_receipt_archives ADD COLUMN webhook_delivered_at REAL"),
+        ("webhook_signature", "ALTER TABLE browser_receipt_archives ADD COLUMN webhook_signature TEXT"),
+    ):
+        try:
+            cursor.execute(f"SELECT {column} FROM browser_receipt_archives LIMIT 1")
+        except sqlite3.OperationalError:
+            cursor.execute(ddl)
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_browser_receipt_archives "
         "ON browser_receipt_archives(created_at DESC)"

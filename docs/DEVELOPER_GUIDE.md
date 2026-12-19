@@ -241,6 +241,14 @@ JAMBU_ADMIN_API_KEY=            # required in X-Admin-Api-Key to POST /browser/s
 #               desktop Agent Browser pane shows the per-action approval card for this flow.
 # MCP tool profile: JAMBU_MCP_PROFILE=core (default) gives the 12-tool external-agent surface (full=60, curated=59).
 
+# Receipts archive retention/rotation + signed SIEM webhook push
+JAMBU_RECEIPTS_ARCHIVE_RETENTION_DAYS=90  # 0 disables age expiry
+JAMBU_RECEIPTS_ARCHIVE_MAX_ROWS=10000     # 0 disables count rotation
+# JAMBU_RECEIPTS_WEBHOOK_URL=https://siem.example/ingest
+# JAMBU_RECEIPTS_WEBHOOK_SECRET=  # or JAMBU_RECEIPTS_WEBHOOK_SECRET_FILE
+# JAMBU_RECEIPTS_WEBHOOK_TIMEOUT=10.0
+# JAMBU_RECEIPTS_WEBHOOK_ALLOW_HTTP=0  # 1 only for a local HTTP receiver
+
 # OAuth IP throttling: optional Redis-compatible backend (SQLite fallback)
 JAMBU_OAUTH_RATE_LIMIT_BACKEND=sqlite  # or redis
 JAMBU_OAUTH_REDIS_URL=redis://127.0.0.1:6379/0
