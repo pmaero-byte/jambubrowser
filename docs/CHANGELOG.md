@@ -37,8 +37,19 @@ All notable changes to Jambubrowser.
   clean, ESLint 0 errors, Vite build success. Docs generator unchanged
   (`docs/MCP_TOOLS.md` 60 tools byte-exact); code-health baseline no
   regressions; Ruff clean on changed files.
-- Remote GitHub Actions CI evidence for this commit is recorded after the
-  temporary draft PR validation run.
+- Remote GitHub Actions at commit `4799b31` (`test` run
+  [50549850757](https://github.com/pmaero-byte/jambubrowser/actions/runs/50549850757))
+  passed **all 8 jobs**: Browser agent + live Chromium **594 passed** in
+  26.45 s; Frontend **522 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.79 s + OAuth **79 passed** in
+  40.06 s; backend integration **27 passed** in 2.52 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50549850854](https://github.com/pmaero-byte/jambubrowser/actions/runs/50549850854)
+  success; `Live service integrations` run
+  [50549850760](https://github.com/pmaero-byte/jambubrowser/actions/runs/50549850760)
+  success with 5 env-gated skips (temporary draft PR
+  [#30](https://github.com/pmaero-byte/jambubrowser/pull/30) closed after
+  recording evidence).
 
 ### Added — MCP tool titles/annotations, server instructions and native image fallback (20 December 2026)
 
