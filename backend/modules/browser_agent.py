@@ -524,6 +524,12 @@ class BrowserAgentSession:
         self.greenwich_audit_score: Optional[float] = None
         self.steps: list[Step] = []
         self.catalog: dict[str, dict] = {}
+        # Monotonic ref-catalog version. Every fresh observation issues a new
+        # generation; invalidating the catalog (navigation, tab switch,
+        # storage-state import) advances it too, so a caller holding refs from
+        # an older snapshot can be rejected with ``stale_ref`` before approval
+        # or action dispatch even if a later snapshot reused the same @eN ids.
+        self.generation: int = 0
         self.last_url = ""
         self.closed = False
         self._source_maps: dict[str, Optional[SourceMapData]] = {}
@@ -556,6 +562,35 @@ class BrowserAgentSession:
     def touch(self) -> None:
         """Mark session activity (drives the idle-TTL reaper)."""
         self.last_activity = time.time()
+
+    def _invalidate_catalog(self) -> int:
+        """Drop all refs and advance the catalog generation (stale-ref fence)."""
+        self.catalog = {}
+        self.generation += 1
+        return self.generation
+
+    def _require_generation(self, generation: Optional[int], *,
+                            action: str = "act", ref: str = "") -> None:
+        """Refuse an action carrying refs from an older snapshot generation.
+
+        ``None`` keeps legacy callers working: they still get the live
+        identity check (or ``unknown_ref`` when the catalog is empty).
+        """
+        if generation is None:
+            return
+        try:
+            expected = int(generation)
+        except (TypeError, ValueError) as exc:
+            raise SessionRefused(
+                "invalid_step",
+                f"generation must be an integer, got {generation!r}",
+            ) from exc
+        if expected != self.generation:
+            raise SessionRefused(
+                "stale_ref",
+                f"ref belongs to snapshot generation {expected}, current is "
+                f"{self.generation} — call browser_session_snapshot again",
+            )
 
     @property
     def adapter(self) -> PageAdapter:
@@ -946,6 +981,7 @@ class BrowserAgentSession:
             "age_seconds": round(time.time() - self.created_at, 1),
             "steps": len(self.steps),
             "url": self.last_url,
+            "generation": self.generation,
             "closed": self.closed,
             "mandate": self.mandate_info(),
             "mandate_actor": self.mandate_actor,
@@ -964,8 +1000,11 @@ class BrowserAgentSession:
                                              "reason": refusal.reason, "url": url})
             raise
         # nav:start fires before the request so a status bar can show
-        # "connecting" rather than only reporting completion.
+        # "connecting" rather than only reporting completion. Navigating
+        # changes the document: fence every ref issued before this call, even
+        # when goto raises after partially committing.
         await self._emit_event("nav:start", {"url": url})
+        self._invalidate_catalog()
         try:
             await self.page.goto(url)
         except Exception as exc:
@@ -995,7 +1034,8 @@ class BrowserAgentSession:
             )
         step = self._record("navigate", "ok", url=self.last_url)
         self._capture_step({"action": "navigate", "url": url})
-        return {"url": self.last_url, "step": step.to_dict()}
+        return {"url": self.last_url, "generation": self.generation,
+                "step": step.to_dict()}
 
     # -- tabs / popups -------------------------------------------------------
 
@@ -1038,7 +1078,7 @@ class BrowserAgentSession:
         except SessionRefused:
             raise
         tab_id = str((info or {}).get("tab") or (info or {}).get("id") or "")
-        self.catalog = {}
+        self._invalidate_catalog()
         try:
             self.last_url = await self.page.current_url()
         except Exception:
@@ -1059,7 +1099,7 @@ class BrowserAgentSession:
         self._capture_step({"action": "new_tab", "tab": tab_id,
                             **({"url": target} if target else {})})
         return {"outcome": "ok", "tab": tab_id, "url": self.last_url,
-                "step": step.to_dict()}
+                "generation": self.generation, "step": step.to_dict()}
 
     async def switch_tab(self, tab_id: str) -> dict:
         """Switch the active page to *tab_id*; stale refs are cleared."""
@@ -1069,7 +1109,7 @@ class BrowserAgentSession:
         if not target:
             raise SessionRefused("invalid_step", "switch_tab requires a tab id")
         info = await self._call_optional("switch_tab", target)
-        self.catalog = {}
+        self._invalidate_catalog()
         try:
             self.last_url = await self.page.current_url()
         except Exception:
@@ -1077,7 +1117,7 @@ class BrowserAgentSession:
         step = self._record("switch_tab", "ok", detail=f"active tab {target}")
         self._capture_step({"action": "switch_tab", "tab": target})
         return {"outcome": "ok", "tab": target, "url": self.last_url,
-                "step": step.to_dict()}
+                "generation": self.generation, "step": step.to_dict()}
 
     async def close_tab(self, tab_id: str) -> dict:
         """Close *tab_id*; refuses to close the last open tab."""
@@ -1087,7 +1127,7 @@ class BrowserAgentSession:
         if not target:
             raise SessionRefused("invalid_step", "close_tab requires a tab id")
         info = await self._call_optional("close_tab", target)
-        self.catalog = {}
+        self._invalidate_catalog()
         try:
             self.last_url = await self.page.current_url()
         except Exception:
@@ -1096,7 +1136,8 @@ class BrowserAgentSession:
         step = self._record("close_tab", "ok", detail=f"closed {target}")
         self._capture_step({"action": "close_tab", "tab": target})
         return {"outcome": "ok", "closed": target, "tab": active,
-                "url": self.last_url, "step": step.to_dict()}
+                "url": self.last_url, "generation": self.generation,
+                "step": step.to_dict()}
 
     # -- storage_state / named encrypted profiles ----------------------------
 
@@ -1145,7 +1186,7 @@ class BrowserAgentSession:
                 "storage_state has no cookies/origins inside the session allowlist",
             )
         info = await self._call_optional("import_storage_state", filtered) or {}
-        self.catalog = {}
+        self._invalidate_catalog()
         summary = summarize_storage_state(filtered)
         detail = f"imported {summary['cookies']} cookie(s), {summary['origins']} origin(s)"
         if dropped:
@@ -1249,6 +1290,9 @@ class BrowserAgentSession:
         steps should not pollute the audited step log.
         """
         raw = await self.page.snapshot()
+        # A fresh snapshot assigns new positional refs; bump before storing so
+        # any request carrying an older generation is refused as stale_ref.
+        self.generation += 1
         elements = []
         for element in (raw.get("elements") or [])[:MAX_ELEMENTS]:
             raw_states = element.get("states")
@@ -1309,6 +1353,7 @@ class BrowserAgentSession:
             "text": text,
             "elements": elements,
             "count": len(elements),
+            "generation": self.generation,
             "ax": ax,
             "ax_tree": (ax or {}).get("text", ""),
         }
@@ -1529,7 +1574,8 @@ class BrowserAgentSession:
                   files: Optional[list] = None, dialog: Any = "",
                   timeout: Optional[int] = None, value: str = "",
                   key: str = "", tab: str = "", url: str = "",
-                  approval_token: str = "", **extra) -> dict:
+                  approval_token: str = "",
+                  generation: Optional[int] = None, **extra) -> dict:
         """One primitive action, with the rails.
 
         ``dialog`` answers the native dialog this action raises (``"accept"`` /
@@ -1554,6 +1600,7 @@ class BrowserAgentSession:
         if action not in _ACT_ACTIONS:
             raise SessionRefused("unknown_action", f"unsupported action: {action}")
         self._require_agent_control(action)
+        self._require_generation(generation, action=action, ref=ref or selector)
         self._enforce_mandate(action, url=url, ref=ref or selector)
         approve = self._resolve_approval(
             action, approve, approval_token, ref=ref, selector=selector,
@@ -1615,7 +1662,8 @@ class BrowserAgentSession:
             await self._settle_navigation(action, "", before_url)
             step = self._record(action, "ok", detail=f"pressed {pressed_key[:40]}")
             self._capture_step({"action": "press", "key": pressed_key, "target": "page"})
-            return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
+            return {"outcome": "ok", "url": self.last_url,
+                    "generation": self.generation, "step": step.to_dict()}
 
         element = self.catalog.get(ref)
         if element is None:
@@ -1923,7 +1971,8 @@ class BrowserAgentSession:
             })
         elif action in ("check", "uncheck", "hover"):
             self._capture_step({"action": action, "target": target, "ref": ref})
-        return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
+        return {"outcome": "ok", "url": self.last_url,
+                "generation": self.generation, "step": step.to_dict()}
 
     async def _settle_navigation(self, action: str, ref: str, before_url: str) -> None:
         """Post-action URL check: revert disallowed landings, else adopt."""
@@ -1933,6 +1982,7 @@ class BrowserAgentSession:
         if not self._url_allowed_after_nav(after_url):
             await self.page.goto("about:blank")
             self.last_url = "about:blank"
+            self._invalidate_catalog()
             self._record(action, "reverted", ref=ref, url=after_url,
                          detail=f"navigation to {host_of(after_url)} blocked; reverted")
             raise SessionRefused(
@@ -1940,6 +1990,7 @@ class BrowserAgentSession:
                 f"action navigated to {host_of(after_url)} (outside allowlist); reverted",
             )
         self.last_url = after_url
+        self._invalidate_catalog()
 
     @_record_action_outcome
     async def act_selector(self, action: str, selector: str, *, text: str = "",
@@ -2081,7 +2132,8 @@ class BrowserAgentSession:
         elif action == "set_range":
             captured["value"] = slider_value
         self._capture_step(captured)
-        return {"outcome": "ok", "url": self.last_url, "step": step.to_dict()}
+        return {"outcome": "ok", "url": self.last_url,
+                "generation": self.generation, "step": step.to_dict()}
 
     @staticmethod
     def _step_timeout_ms(timeout: Optional[int]) -> int:
@@ -2181,12 +2233,14 @@ class BrowserAgentSession:
             **({"chooser": True} if mode == "chooser" else {}),
         })
         return {"outcome": "ok", "url": self.last_url, "uploaded": names,
-                "mode": mode, "step": step.to_dict()}
+                "mode": mode, "generation": self.generation,
+                "step": step.to_dict()}
 
     # -- batched primitives ---------------------------------------------------
 
     async def act_many(self, actions: Any, *, approve: bool = False,
-                       stop_on_error: bool = True) -> dict:
+                       stop_on_error: bool = True,
+                       generation: Optional[int] = None) -> dict:
         """Run up to :data:`MAX_BATCH_ACTS` primitives in one call.
 
         The primitive loop's cost is round trips, not the actions: N acts means
@@ -2198,6 +2252,12 @@ class BrowserAgentSession:
         re-observes once instead of guessing.
         """
         items = normalize_acts(actions)
+        try:
+            self._require_generation(generation, action="act_batch", ref="batch")
+        except SessionRefused:
+            self._record("act_batch", "blocked",
+                         detail=f"stale_ref: generation {generation} != {self.generation}")
+            raise
         before_tel = self._telemetry_counts()
         before_url = self.last_url
         results: list[dict] = []
@@ -2291,6 +2351,7 @@ class BrowserAgentSession:
             "count": len(results),
             "passed": len(results) - failed,
             "url": self.last_url,
+            "generation": self.generation,
             "results": results,
         }
         if stopped_at is not None:
@@ -2472,7 +2533,8 @@ class BrowserAgentSession:
         try:
             return await self._read_state()
         except Exception:
-            return {"url": self.last_url, "title": "", "text": "", "elements": [], "count": 0}
+            return {"url": self.last_url, "title": "", "text": "",
+                    "elements": [], "count": 0, "generation": self.generation}
 
     # -- declarative flow runner --------------------------------------------
 

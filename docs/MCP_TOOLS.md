@@ -200,7 +200,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_act(session_id: str, action: str, ref: str = '', text: str = '', approve: bool = False, files: str = '', dialog: str = '', value: str = '', key: str = '', tab: str = '', url: str = '', approval_token: str = '')
+browser_session_act(session_id: str, action: str, ref: str = '', text: str = '', approve: bool = False, files: str = '', dialog: str = '', value: str = '', key: str = '', tab: str = '', url: str = '', approval_token: str = '', generation: int = 0)
 ```
 
 **Description**
@@ -223,6 +223,9 @@ Args:
     url: Target URL for action="new_tab"
     approval_token: Signed one-time operator approval token from the
         admin-protected /browser/sessions/{id}/approvals endpoint
+    generation: Snapshot generation the ref belongs to (0 omits the check).
+        When non-zero and stale the engine refuses with ``stale_ref``
+        before approval, mandate budget or dispatch.
 
 ### `browser_session_act_batch`
 
@@ -235,7 +238,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_act_batch(session_id: str, actions: str, approve: bool = False, stop_on_error: bool = True)
+browser_session_act_batch(session_id: str, actions: str, approve: bool = False, stop_on_error: bool = True, generation: int = 0)
 ```
 
 **Description**
@@ -250,6 +253,8 @@ Args:
     actions: JSON array of acts, e.g. [{"action":"type","ref":"@e3","text":"a@b.com"},{"action":"check","ref":"@e7"},{"action":"press","ref":"@e9","text":"Enter"},{"action":"assert_visible","target":"Welcome"}]. Any flow step works: click/type/upload/press/select/check/hover/wait/assert_*/dialog/download
     approve: Explicit approval applied to acts that do not set their own
     stop_on_error: Stop at the first refusal (default) or run all acts and report each
+    generation: Snapshot generation the refs belong to (0 omits the check);
+        stale generations are refused before any act runs
 
 ### `browser_session_close`
 
@@ -499,7 +504,9 @@ catalog: ``columns``/``rows`` rather than one dict per element, narrowed by
 Prefer it on large pages — a 200-element catalog is the single largest
 line item in your context. Add ``delta`` to report only what moved since
 the previous snapshot, which is the cheapest way to check whether an act
-changed anything.
+changed anything. The reply carries a monotonic ``generation``; pass it to
+``browser_session_act`` so refs from an older snapshot fail fast as
+``stale_ref`` instead of resolving against a newer catalog.
 
 Args:
     session_id: Session from browser_session_open

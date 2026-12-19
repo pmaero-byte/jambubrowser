@@ -607,6 +607,7 @@ def compact_observation(
     view: dict = {
         "url": state.get("url", ""),
         "title": (state.get("title") or "")[:120],
+        "generation": int(state.get("generation", 0) or 0),
         "columns": keep,
         "total": len(elements),
         "matched": len(candidates),

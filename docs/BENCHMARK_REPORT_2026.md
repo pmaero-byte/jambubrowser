@@ -3661,3 +3661,48 @@ errors. Real-model `browser_task` pass@1 remains blocked by provider HTTP 402
 insufficient balance; live Redis/AWS KMS/CAPTCHA/JWKS/S3 lanes remain
 env-gated skips without repository secrets; live Solana anchoring still needs
 cluster + funded keypair + `solders`.
+
+## 53. Snapshot generation / ref versioning (20 December 2026)
+
+**What was added.**
+
+- **Monotonic snapshot generation (`backend/modules/browser_agent.py`,
+  `backend/modules/browser_debug.py`).** Every `_read_state()` observation
+  increments `session.generation`; full snapshots include it, compact/delta
+  projections preserve it, and `session.info()` exposes it. Navigation, tab
+  transitions, storage-state import and click/selector-triggered navigation
+  invalidate the catalog via `_invalidate_catalog()` and advance the
+  generation. `navigate`, `act`, `act_selector`, upload, `act_batch`, and tab
+  results echo the current generation.
+- **Stale-generation fence.** `act` and `act_many` accept an optional
+  `generation` and call `_require_generation` before approval, mandate budget
+  or dispatch. A mismatched generation raises `stale_ref` and records a
+  blocked receipt, even when a newer snapshot reissued the same `@eN` ref for a
+  different element. Omitting generation keeps legacy live identity checks and
+  `unknown_ref` behavior. `stale_ref` is classified as a flow-blocked reason.
+- **HTTP and MCP.** `ActRequest`/`ActBatchRequest` accept and forward optional
+  `generation`; MCP `browser_session_act` / `browser_session_act_batch` add
+  `generation: int = 0` (0 omitted from the wire payload). MCP snapshot,
+  act/batch and navigate renderers show the generation; `docs/MCP_TOOLS.md` was
+  regenerated with the new signatures (60 tools).
+- **Tests + local evidence.** New `tests/test_browser_generation.py` (12
+  tests: generation bump/echo, compact propagation, stale ref with reused id,
+  omitted-generation legacy path, stale-before-approval precedence, navigation
+  and click-navigation invalidation, batch guard, MCP forwarding/rendering and
+  typed stale error, HTTP act/batch stale 403). Full backend suite (excl. live
+  e2e / real-LLM / search / socks): **3354 passed, 20 skipped, 0 failed** in
+  124.88 s. Frontend **522 passed** in 53 files, `tsc --noEmit` clean, ESLint
+  0 errors, Vite build success. Docs generator rewrote `docs/MCP_TOOLS.md`;
+  code-health baseline no regressions; Ruff clean on new/changed files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Generation is an optional advisory fence for backwards
+compatibility: callers that omit it still rely on live tag/name identity checks
+and `unknown_ref`; `audit` and other non-session routes are unchanged. MCP
+snapshots rendered through other/proxy adapters that drop the `generation`
+field will simply omit the generation text. Real-model `browser_task` pass@1
+remains blocked by provider HTTP 402 insufficient balance; live
+Redis/AWS KMS/CAPTCHA/JWKS/S3 lanes remain env-gated skips without repository
+secrets; live Solana anchoring still needs cluster + funded keypair +
+`solders`.

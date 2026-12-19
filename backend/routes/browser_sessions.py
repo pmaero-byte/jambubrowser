@@ -171,6 +171,9 @@ class ActRequest(BaseModel):
     # action except wait/api/download, so a "this must not be here" assertion
     # always cost the full default.
     timeout: Optional[int] = None
+    # Snapshot generation the ref was issued in. When set and stale the action
+    # is refused with stale_ref before approval/mandate/dispatch.
+    generation: Optional[int] = None
 
 
 class NewTabRequest(BaseModel):
@@ -207,6 +210,7 @@ class ActBatchRequest(BaseModel):
     actions: list[dict]
     approve: bool = False
     stop_on_error: bool = True
+    generation: Optional[int] = None
 
     @validator("actions")
     def validate_actions(cls, v):
@@ -532,7 +536,7 @@ async def act(session_id: str, req: ActRequest):
             approval_token=req.approval_token,
             selector=req.selector, files=req.files, dialog=req.dialog,
             timeout=req.timeout, value=req.value, key=req.key,
-            tab=req.tab, url=req.url, **gesture,
+            tab=req.tab, url=req.url, generation=req.generation, **gesture,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)
@@ -684,6 +688,7 @@ async def act_batch(session_id: str, req: ActBatchRequest):
     try:
         return await session.act_many(
             req.actions, approve=req.approve, stop_on_error=req.stop_on_error,
+            generation=req.generation,
         )
     except SessionRefused as refusal:
         raise _refusal_to_http(refusal)

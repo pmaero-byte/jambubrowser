@@ -178,6 +178,15 @@ through the existing session rails:
   retains the legacy text data-URL behavior. `tests/test_mcp_2026.py` verifies
   the 2026 `tools/call` result content blocks include `type=image`,
   `mimeType=image/png` and the PNG bytes.
+- **Snapshot generation / ref versioning.** `browser_session_snapshot` returns
+  a monotonic `generation` (also in full/compact/delta text and in
+  `GET /browser/sessions/{id}`). `browser_session_act` and
+  `browser_session_act_batch` accept an optional `generation`; when non-zero
+  and stale the engine returns a typed `stale_ref` error before approval,
+  mandate budget or dispatch, even if a newer snapshot reused the same `@eN`
+  ref. Navigation, tab transitions and storage-state import bump the generation
+  and invalidate the catalog; omitting `generation` keeps legacy live
+  tag/name identity checks.
 - Browser-session authority and evidence: `browser_session_act` accepts
   `approval_token`; signed one-time operator approvals are the default
   boundary (`JAMBU_BROWSER_APPROVAL_MODE=signed`; compatibility alias

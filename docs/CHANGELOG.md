@@ -4,6 +4,41 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Snapshot generation / ref versioning (20 December 2026)
+
+- **Monotonic snapshot generation (`backend/modules/browser_agent.py`,
+  `backend/modules/browser_debug.py`).** Every `_read_state()` observation bumps
+  `session.generation` and returns it in full snapshots; compact/delta
+  projections preserve `generation`; `session.info()` exposes it.
+  `navigate`, `new_tab`, `switch_tab`, `close_tab`, storage-state import and
+  click/selector navigation now invalidate the catalog through
+  `_invalidate_catalog()` and advance the generation; navigation returns its
+  generation, and act/act_selector/upload/act_batch/navigate/tab results echo
+  the current generation.
+- **Stale-generation fence (`BrowserAgentSession._require_generation`).**
+  `act(..., generation=...)` and `act_many(..., generation=...)` compare the
+  caller's generation before approval, mandate budget or dispatch; a mismatch
+  raises `stale_ref` (and records a blocked receipt for batch) even when a
+  newer snapshot reused the same `@eN` id for a different element. Omitting
+  `generation` keeps legacy live identity checks/`unknown_ref` behavior.
+  `stale_ref` is now classified as a flow-blocked reason.
+- **HTTP + MCP surface.** `ActRequest`/`ActBatchRequest` accept optional
+  `generation` and forward it; MCP `browser_session_act` and
+  `browser_session_act_batch` add `generation: int = 0` (0 omits it), and
+  snapshot/act/batch/navigate text renderers show the generation. Regenerated
+  `docs/MCP_TOOLS.md` (60 tools) with the new parameters.
+- **Tests + local evidence.** New `tests/test_browser_generation.py` (12
+  tests: generation bump/echo, compact propagation, stale ref with reused id,
+  legacy omission, stale-before-approval precedence, navigation and
+  click-navigation invalidation, batch guard, MCP forwarding/rendering/typed
+  stale error, HTTP act/batch 403 stale). Full backend suite (excl. live e2e /
+  real-LLM / search / socks): **3354 passed, 20 skipped, 0 failed** in 124.88 s.
+  Frontend **522 passed** in 53 files, `tsc --noEmit` clean, ESLint 0 errors,
+  Vite build success. Docs generator rewrote `docs/MCP_TOOLS.md`; code-health
+  baseline no regressions; Ruff clean on new/changed files.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
 ### Added — Typed MCP tool failures, stable error codes and hints (20 December 2026)
 
 - **Engine error metadata (`backend/mcp_tools/_shared.py`).** `call_engine`

@@ -13,10 +13,10 @@ into a service an agent (or MCP client) can use safely.
 POST /browser/sessions            {allow_domains: ["example.com"], require_approval: true}
   → session_id, allowlist, approval policy
 
-POST /browser/sessions/{id}/navigate   {url}          # allowlist-checked
-GET  /browser/sessions/{id}/snapshot                  # catalog: @e1… + scrubbed text
-GET  /browser/sessions/{id}/snapshot?compact=true     # token-budgeted projection
-POST /browser/sessions/{id}/act        {action, ref, text?, value?, key?, approve?, approval_token?, timeout?}
+POST /browser/sessions/{id}/navigate   {url}          # allowlist-checked; returns generation
+GET  /browser/sessions/{id}/snapshot                  # catalog: @e1… + scrubbed text + generation
+GET  /browser/sessions/{id}/snapshot?compact=true     # token-budgeted projection (+ generation)
+POST /browser/sessions/{id}/act        {action, ref, text?, value?, key?, approve?, approval_token?, timeout?, generation?}
 POST /browser/sessions/{id}/approvals  {action, ref, ...}         # admin-key signed one-time token (or {kind:"step"|"webmcp", ...})
 GET  /browser/sessions/{id}/approvals/pending      # last blocked action summary (action/target/page/digest)
 POST /browser/sessions/{id}/approvals/pending      # admin-key token for that exact blocked action
@@ -92,6 +92,21 @@ same scrubbed state, after the same allowlist and approval rails — and it
 reports what it dropped (`truncated`, `omitted`, `hint`, `tokens_estimate`)
 rather than trimming silently.
 
+## Snapshot generations and ref versioning
+
+Every fresh observation bumps a monotonic `generation` and reissues `@eN`
+refs. The generation appears on full and compact/delta snapshots, on
+`GET /browser/sessions/{id}`, and on `navigate`/`act`/`act_batch` results. Pass
+the generation back with `browser_session_act` / `browser_session_act_batch`
+(the HTTP `generation` field, or the MCP tool's `generation=` argument; `0`
+omits it for legacy callers): if it no longer matches, the engine refuses with
+`stale_ref` **before** approval, mandate budget or dispatch — even when a newer
+snapshot reused the same `@e1` id for a different element. Omitting generation
+keeps the live tag/name identity check and `unknown_ref` behaviour for older
+clients. Navigation (direct or click-triggered), tab switching/opening/closing
+and storage-state import invalidate the catalog and advance the generation, so
+refs from before the transition fail fast until the agent snapshots again.
+
 ## Computed accessibility tree (ARIA roles/states/labels + structure)
 
 A full snapshot includes the browser's computed accessibility tree via
@@ -147,7 +162,7 @@ Playwright `aria_snapshot_json()`:
 | **Operator policy** | `JAMBU_BROWSER_ALLOWED_DOMAINS` rejects session opens requesting domains outside the operator allowlist; `JAMBU_BROWSER_FORCE_APPROVAL` forces approval on every session; `JAMBU_BROWSER_FORCE_SCRUB_PII` forces scrub-on. The model cannot override these envs from session open. |
 | **Human takeover** | While `human_takeover` is active, mutations (`act`, selector/upload, navigation, tab/storage/profile operations, WebMCP calls, flow mutations) are refused with `human_takeover`; observation stays available. Coordinate input in signed-approval mode also requires takeover or is refused. |
 | **PII scrubbing** | Snapshot text, element names and hrefs, and the computed accessibility tree pass through the shared `PIIDetector` before an agent sees them (`scrub_pii: false` opts out). Password, OTP and payment-card values are always masked at the snapshot layer. |
-| **Ref integrity** | Every snapshot clears stale `data-jambu-ref` attributes; immediately before dispatch the session compares the live tag/name with the catalog and returns `stale_ref` if the element moved or changed. |
+| **Ref integrity** | Every snapshot clears stale `data-jambu-ref` attributes and bumps a monotonic `generation`; clients sending an older generation get `stale_ref` before approval/dispatch, and immediately before dispatch the session also compares the live tag/name with the catalog and returns `stale_ref` if the element moved or changed. |
 | **Receipts** | Every flow step and direct action appends a receipt with `outcome: ok/blocked/failed/reverted`, hash-chained from genesis (`seq` 1, `prev_hash` null) with no truncation; per-step failure receipts are written even when the adapter raises. `GET /receipts` reports `chain_valid`, `verified_from_genesis`, `chain_genesis`, `chain_head` and `merkle_root`; signed evidence bundles are verified from genesis by the standalone verifier. |
 | **Resource bounds** | Max sessions, 15-minute TTL, max steps (flow list cap) and elements per snapshot. |
 

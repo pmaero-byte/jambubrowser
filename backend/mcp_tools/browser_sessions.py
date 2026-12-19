@@ -78,6 +78,14 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
     )
 
 
+def _generation_note(data: dict, *, prefix: str = " · ") -> str:
+    """Render the snapshot generation when the engine supplied one."""
+    gen = data.get("generation") if isinstance(data, dict) else None
+    if gen is None:
+        return ""
+    return f"{prefix}generation {gen}"
+
+
 def _render_compact(view: dict) -> str:
     """Render a compact observation (columns/rows or a delta) for a model.
 
@@ -86,7 +94,8 @@ def _render_compact(view: dict) -> str:
     omission the projector reported is surfaced verbatim instead of being
     silently trimmed — a model that cannot see 12 rows must be told so.
     """
-    lines = [f"# {view.get('title', '')} — {view.get('url', '')}\n"]
+    gen = _generation_note(view)
+    lines = [f"# {view.get('title', '')} — {view.get('url', '')}{gen}\n"]
     columns = view.get("columns") or []
     delta = view.get("delta")
 
@@ -150,7 +159,8 @@ def _render_full(result: dict) -> str:
     route to the compact renderer, which either raised on the string or
     dropped the catalog.
     """
-    lines = [f"# {result.get('title', '')} — {result.get('url', '')}\n"]
+    gen = _generation_note(result)
+    lines = [f"# {result.get('title', '')} — {result.get('url', '')}{gen}\n"]
     for e in (result.get("elements") or [])[:25]:
         risk = f" ⚠{e['risk']}" if e.get("risk") else ""
         states = e.get("states") or {}
@@ -205,7 +215,9 @@ async def browser_session_snapshot(session_id: str, compact: bool = False,
     Prefer it on large pages — a 200-element catalog is the single largest
     line item in your context. Add ``delta`` to report only what moved since
     the previous snapshot, which is the cheapest way to check whether an act
-    changed anything.
+    changed anything. The reply carries a monotonic ``generation``; pass it to
+    ``browser_session_act`` so refs from an older snapshot fail fast as
+    ``stale_ref`` instead of resolving against a newer catalog.
 
     Args:
         session_id: Session from browser_session_open
@@ -244,7 +256,8 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
                               files: str = "", dialog: str = "",
                               value: str = "", key: str = "",
                               tab: str = "", url: str = "",
-                              approval_token: str = "") -> str:
+                              approval_token: str = "",
+                              generation: int = 0) -> str:
     """
     Deterministic dispatch by catalog ref. Refusals are explicit: blocked
     domains, unknown refs, and actions needing approval (risky elements such
@@ -264,6 +277,9 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
         url: Target URL for action="new_tab"
         approval_token: Signed one-time operator approval token from the
             admin-protected /browser/sessions/{id}/approvals endpoint
+        generation: Snapshot generation the ref belongs to (0 omits the check).
+            When non-zero and stale the engine refuses with ``stale_ref``
+            before approval, mandate budget or dispatch.
     """
     from backend.mcp_mrtr import (
         McpInputRequired,
@@ -294,6 +310,8 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
         payload["files"] = [f.strip() for f in files.split(",") if f.strip()]
     if dialog.strip():
         payload["dialog"] = dialog.strip()
+    if generation:
+        payload["generation"] = int(generation)
     result = await _shared.call_engine(
         "POST", f"/browser/sessions/{session_id}/act", payload, timeout=60.0,
     )
@@ -328,15 +346,18 @@ async def browser_session_act(session_id: str, action: str, ref: str = "",
                 state_data={"tool": "browser_session_act"},
             )
         return _shared.engine_failure("Action refused/failed", result)
+    gen = _generation_note(result, prefix=", ")
     if result.get("uploaded"):
         return (f"ok — uploaded {', '.join(result['uploaded'])} "
-                f"via {result.get('mode')} (step {result.get('step', {}).get('seq')})")
-    return f"ok — {result.get('outcome')} at {result.get('url')} (step {result.get('step', {}).get('seq')})"
+                f"via {result.get('mode')} (step {result.get('step', {}).get('seq')}{gen})")
+    return (f"ok — {result.get('outcome')} at {result.get('url')} "
+            f"(step {result.get('step', {}).get('seq')}{gen})")
 
 
 async def browser_session_act_batch(session_id: str, actions: str,
                                     approve: bool = False,
-                                    stop_on_error: bool = True) -> str:
+                                    stop_on_error: bool = True,
+                                    generation: int = 0) -> str:
     """
     Run several primitives in ONE call — the cheap way to fill a form or walk a
     wizard. Every act still gets its own receipt and refusal; only the round
@@ -348,6 +369,8 @@ async def browser_session_act_batch(session_id: str, actions: str,
         actions: JSON array of acts, e.g. [{"action":"type","ref":"@e3","text":"a@b.com"},{"action":"check","ref":"@e7"},{"action":"press","ref":"@e9","text":"Enter"},{"action":"assert_visible","target":"Welcome"}]. Any flow step works: click/type/upload/press/select/check/hover/wait/assert_*/dialog/download
         approve: Explicit approval applied to acts that do not set their own
         stop_on_error: Stop at the first refusal (default) or run all acts and report each
+        generation: Snapshot generation the refs belong to (0 omits the check);
+            stale generations are refused before any act runs
     """
     import json as _json
 
@@ -360,16 +383,22 @@ async def browser_session_act_batch(session_id: str, actions: str,
             "actions must be a non-empty JSON array of act objects.",
             code="invalid_argument",
         )
+    batch_payload: dict = {
+        "actions": parsed, "approve": approve,
+        "stop_on_error": stop_on_error,
+    }
+    if generation:
+        batch_payload["generation"] = int(generation)
     result = await _shared.call_engine(
         "POST", f"/browser/sessions/{session_id}/act_batch",
-        {"actions": parsed, "approve": approve,
-         "stop_on_error": stop_on_error},
+        batch_payload,
         timeout=180.0,
     )
     if "error" in result:
         return _shared.engine_failure("Batch refused/failed", result)
+    gen = _generation_note(result)
     lines = [f"# Batch — {result.get('passed')}/{result.get('count')} acts ok "
-             f"at {result.get('url', '')}"]
+             f"at {result.get('url', '')}{gen}"]
     for entry in (result.get("results") or []):
         mark = "✓" if entry.get("ok") else "✗"
         detail = entry.get("detail") or entry.get("error") or ""
@@ -873,7 +902,9 @@ async def browser_session_navigate(session_id: str, url: str) -> str:
     if "error" in result:
         return _shared.engine_failure("Navigate refused/failed", result)
     step = result.get("step") or {}
-    return f"Navigated to {result.get('url')} (step {step.get('seq', '?')})."
+    gen = _generation_note(result, prefix=", ")
+    return (f"Navigated to {result.get('url')} "
+            f"(step {step.get('seq', '?')}{gen}).")
 
 
 async def browser_session_close(session_id: str) -> str:
