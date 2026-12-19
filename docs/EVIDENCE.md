@@ -123,11 +123,14 @@ curl -s -X POST localhost:8001/evidence/anchor \
    (`browser_session_evidence(session_id, include_payload=false, anchor=false)`,
    `GET /browser/sessions/{id}/receipts`, `GET/POST /evidence`,
    `POST /evidence/anchor`). The Agent Browser pane has a Receipts tab to
-   inspect the chain, sign the bundle and anchor its payload hash. The log
-   itself is in memory until exported/signed; anchoring uses Solana memo when
-   `JAMBU_MESHPAY_CLUSTER` + keypair are configured, otherwise an explicitly
-   labelled offline mock record (no external chain transaction), and there is
-   no SIEM stream yet.
+   inspect the chain, sign the bundle and anchor its payload hash. Signed
+   bundles auto-archive the full receipt snapshot in
+   `browser_receipt_archives`; archives can also be created on demand and
+   exported as NDJSON, CEF or JSON via the archive/session export routes.
+   Anchoring uses Solana memo when `JAMBU_MESHPAY_CLUSTER` + keypair are
+   configured, otherwise an explicitly labelled offline mock record (no
+   external chain transaction); there is no push-to-SIEM connector/retention
+   policy yet.
 3. **`x402_receipts` bundles capture settled *and* failed settlements** — a
    verifier sees exactly what the engine recorded, including
    `error_skipped` rows for work that was authorized but not charged.

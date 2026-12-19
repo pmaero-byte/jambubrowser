@@ -24,6 +24,12 @@ GET  /browser/sessions/{id}/receipts                  # full chain from genesis 
 POST /browser/sessions/{id}/evidence                  # signed bundle (chain replayed by verifier; MCP browser_session_evidence)
 GET  /browser/sessions/{id}/evidence                  # latest signed bundle + verification/anchor fields
 POST /browser/sessions/{id}/evidence/anchor           # anchor payload_hash via MeshPay (Solana or labelled mock)
+POST /browser/sessions/{id}/receipts/archive           # persist immutable snapshot in SQLite archive
+GET  /browser/sessions/{id}/receipts/export?format=…   # live NDJSON/CEF/JSON SIEM export
+GET  /browser/receipts/archives                        # list archived snapshots (metadata)
+GET  /browser/receipts/archives/{id}                   # snapshot metadata + receipts
+GET  /browser/receipts/archives/{id}/export?format=…   # export archived snapshot (NDJSON/CEF/JSON)
+DELETE /browser/receipts/archives/{id}                 # delete one archive snapshot
 POST /browser/sessions/{id}/webmcp/call               # optional approval_token (kind=webmcp)
 DELETE /browser/sessions/{id}
 ```
@@ -115,7 +121,7 @@ Playwright `aria_snapshot_json()`:
 | **Engine-origin denylist** | The engine's own HTTP surface (`localhost`/`127.0.0.1`/`::1`/`0.0.0.0`/`host.docker.internal` on the configured port and 8001) is never reachable from a page, an `api` step or a navigation, even when `allow_private=true`. This closes the `/vault/credential/full` oracle. |
 | **Single egress mode** | `offline` (default) allows loopback only; `local` adds RFC1918/ULA private addresses; `online` is explicit public internet. The mode is enforced in navigation, page requests, redirects, WebSockets and `api` steps. Metadata/link-local addresses are blocked in every mode. |
 | **Request-level network policy** | Every page request is intercepted through Playwright routing: subresources, `fetch`/XHR, redirects, API steps, and WebSockets are checked against the same allowlist. Unsafe protocols, disallowed hosts, and private-IP DNS rebinding are aborted. The session info and flow report include a bounded policy report. |
-| **Approval gates** | Sessions can require `approve=true` for input actions; a risk classifier (buy/pay/delete/send/transfer/subscribe/confirm…) **always** requires approval, even when the session doesn't — "Delete account" cannot be clicked by an injected instruction. Flow-runner interactions (`press`/`select`/`check`/`hover`) now route through the same acts/risk gates/receipts instead of calling the adapter directly. With `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1`, boolean approval is ignored and an operator-issued one-time token bound to session, page URL and exact action/step is required; flow steps accept a step-bound `approval_token`. |
+| **Approval gates** | Sessions can require `approve=true` for input actions; a risk classifier (buy/pay/delete/send/transfer/subscribe/confirm…) **always** requires approval, even when the session doesn't — "Delete account" cannot be clicked by an injected instruction. Flow-runner interactions (`press`/`select`/`check`/`hover`) now route through the same acts/risk gates/receipts instead of calling the adapter directly. Signed approvals are the default (`JAMBU_BROWSER_APPROVAL_MODE=signed`, unknown values fail closed): model-supplied `approve=true` is ignored and an operator-issued one-time token bound to session, page URL and exact action/step is required; `JAMBU_BROWSER_APPROVAL_MODE=boolean` is the explicit trusted-local opt-out. Legacy `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1` is still accepted; flow steps accept a step-bound `approval_token`. |
 | **Operator policy** | `JAMBU_BROWSER_ALLOWED_DOMAINS` rejects session opens requesting domains outside the operator allowlist; `JAMBU_BROWSER_FORCE_APPROVAL` forces approval on every session; `JAMBU_BROWSER_FORCE_SCRUB_PII` forces scrub-on. The model cannot override these envs from session open. |
 | **Human takeover** | While `human_takeover` is active, mutations (`act`, selector/upload, navigation, tab/storage/profile operations, WebMCP calls, flow mutations) are refused with `human_takeover`; observation stays available. Coordinate input in signed-approval mode also requires takeover or is refused. |
 | **PII scrubbing** | Snapshot text, element names and hrefs, and the computed accessibility tree pass through the shared `PIIDetector` before an agent sees them (`scrub_pii: false` opts out). Password, OTP and payment-card values are always masked at the snapshot layer. |
@@ -137,11 +143,13 @@ one-time token from `POST /approvals/pending`, and retries the exact
 
 The pane also has a **Receipts** tab (`SessionReceiptsPanel.tsx`): it shows
 the full chain status/genesis/head/Merkle root and recent steps, signs an
-Ed25519 evidence bundle (`POST /evidence`), and anchors the payload hash
-(`POST /evidence/anchor`). Anchors on the default MeshPay mock transport are
-labelled "offline mock (no external chain transaction)"; configuring
-`JAMBU_MESHPAY_CLUSTER` + `JAMBU_MESHPAY_KEYPAIR` uses the Solana memo program
-and shows the explorer link.
+Ed25519 evidence bundle (`POST /evidence`), anchors the payload hash
+(`POST /evidence/anchor`), archives an immutable snapshot
+(`POST /receipts/archive`) and offers NDJSON/CEF/JSON SIEM export links.
+Anchors on the default MeshPay mock transport are labelled "offline mock (no
+external chain transaction)"; configuring `JAMBU_MESHPAY_CLUSTER` +
+`JAMBU_MESHPAY_KEYPAIR` uses the Solana memo program and shows the explorer
+link.
 
 ## Live verification (real Playwright, real example.com)
 

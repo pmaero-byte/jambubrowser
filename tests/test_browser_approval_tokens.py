@@ -9,6 +9,7 @@ from starlette.requests import Request
 from backend.core.approval import (
     ApprovalError,
     act_operation,
+    approval_mode,
     approval_secret,
     canonical_digest,
     issue_approval_token,
@@ -84,6 +85,7 @@ class _Page:
 
 @pytest.fixture(autouse=True)
 def approval_env(monkeypatch):
+    monkeypatch.setenv("JAMBU_BROWSER_APPROVAL_MODE", "signed")
     monkeypatch.setenv("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS", "1")
     monkeypatch.setenv("JAMBU_BROWSER_APPROVAL_SECRET", SECRET)
     monkeypatch.setenv("JAMBU_ADMIN_API_KEY", ADMIN_KEY)
@@ -203,8 +205,23 @@ class TestApprovalTokensModule:
             )
         assert exc.value.code == "approval_invalid"
 
-    def test_signed_mode_env_and_step_operation_digest(self):
+    def test_signed_mode_env_and_step_operation_digest(self, monkeypatch):
         assert signed_approvals_required() is True
+        assert approval_mode() == "signed"
+        monkeypatch.setenv("JAMBU_BROWSER_APPROVAL_MODE", "boolean")
+        assert signed_approvals_required() is False
+        assert approval_mode() == "boolean"
+        monkeypatch.setenv("JAMBU_BROWSER_APPROVAL_MODE", "unknown-mode")
+        monkeypatch.delenv("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS", raising=False)
+        assert approval_mode() == "signed"  # unknown fails closed
+        monkeypatch.delenv("JAMBU_BROWSER_APPROVAL_MODE", raising=False)
+        monkeypatch.setenv("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS", "0")
+        assert approval_mode() == "boolean"  # legacy explicit opt-out
+        monkeypatch.setenv("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS", "1")
+        assert approval_mode() == "signed"
+        monkeypatch.delenv("JAMBU_BROWSER_APPROVAL_MODE", raising=False)
+        monkeypatch.delenv("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS", raising=False)
+        assert approval_mode() == "signed"  # shipped default
         step = {"action": "click", "ref": "@e1", "approval_token": "ignored",
                 "approve": True}
         other = {"action": "click", "ref": "@e1", "approve": False}

@@ -227,11 +227,11 @@ SEARXNG_URL=http://localhost:8888/search
 # JAMBU_BROWSER_FORCE_APPROVAL=1    # force require_approval=true on every session
 # JAMBU_BROWSER_FORCE_SCRUB_PII=1   # force PII scrubbing even if caller passes false
 
-# Signed one-time operator approvals (disables approve=true when enforced)
-# JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1
-# JAMBU_BROWSER_APPROVAL_SECRET=  # or JAMBU_BROWSER_APPROVAL_SECRET_FILE
-# JAMBU_BROWSER_APPROVAL_TTL=300  # 1..3600 s
-# JAMBU_ADMIN_API_KEY=            # required in X-Admin-Api-Key to POST /browser/sessions/{id}/approvals
+# Signed one-time operator approvals (default boundary: signed; ignores approve=true)
+JAMBU_BROWSER_APPROVAL_MODE=signed  # or boolean for explicit trusted-local opt-out
+JAMBU_BROWSER_APPROVAL_SECRET=  # or JAMBU_BROWSER_APPROVAL_SECRET_FILE
+JAMBU_BROWSER_APPROVAL_TTL=300  # 1..3600 s
+JAMBU_ADMIN_API_KEY=            # required in X-Admin-Api-Key to POST /browser/sessions/{id}/approvals
 # Issue: curl -X POST localhost:8001/browser/sessions/$SID/approvals \
 #        -H "X-Admin-Api-Key: $JAMBU_ADMIN_API_KEY" -H 'Content-Type: application/json' \
 #        -d '{"action":"click","ref":"@e3"}'    # or {"kind":"step","step":{...}}

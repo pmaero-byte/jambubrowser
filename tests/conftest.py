@@ -28,6 +28,9 @@ os.environ.setdefault("JAMBU_EGRESS_MODE", "online")
 # Tests exercise the complete MCP tool registry; the shipped default profile is
 # `core` and is covered explicitly by profile-reload/subprocess tests.
 os.environ.setdefault("JAMBU_MCP_PROFILE", "full")
+# The shipped approval boundary defaults to signed operator tokens; legacy
+# tests exercise both paths explicitly and opt local boolean mode here.
+os.environ.setdefault("JAMBU_BROWSER_APPROVAL_MODE", "boolean")
 
 
 @pytest.fixture(autouse=True)

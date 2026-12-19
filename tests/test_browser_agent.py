@@ -9,6 +9,7 @@ pipeline tests.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -547,11 +548,71 @@ class TestRoutes:
         assert matched.status_code == 403
         assert matched.json()["detail"]["reason"] == "evidence_session_mismatch"
 
+    def test_receipts_archive_and_siem_export_routes(self, client, monkeypatch):
+        monkeypatch.setenv("JAMBU_EVIDENCE_KEY", "55" * 32)
+        session = self._install_session(monkeypatch)
+        seed_elements(session.page)
+        sid = session.id
+        client.get(f"/browser/sessions/{sid}/snapshot")
+
+        signed = client.post(f"/browser/sessions/{sid}/evidence")
+        assert signed.status_code == 200, signed.text
+        archive_meta = signed.json()["archive"]
+        aid = archive_meta["id"]
+        assert archive_meta["session_id"] == sid
+        assert archive_meta["evidence_bundle_id"] == signed.json()["id"]
+        assert archive_meta["chain_valid"] is True
+
+        listed = client.get(
+            "/browser/receipts/archives",
+            params={"session_id": sid, "limit": 10},
+        )
+        assert listed.status_code == 200
+        assert any(row["id"] == aid for row in listed.json()["archives"])
+        fetched = client.get(f"/browser/receipts/archives/{aid}")
+        assert fetched.status_code == 200
+        assert fetched.json()["receipts"]["steps"][-1]["seq"] >= 1
+
+        nd = client.get(f"/browser/receipts/archives/{aid}/export")
+        assert nd.status_code == 200
+        assert nd.headers["content-type"].startswith("application/x-ndjson")
+        events = [json.loads(line) for line in nd.text.splitlines()]
+        assert events[0]["event_type"] == "browser.receipt"
+        assert events[0]["session_id"] == sid
+        assert "attachment" in nd.headers["content-disposition"]
+        cef = client.get(
+            f"/browser/receipts/archives/{aid}/export",
+            params={"format": "cef"},
+        )
+        assert cef.status_code == 200
+        assert cef.text.startswith("CEF:0|Jambubrowser|BrowserRuntime|3.4.0|")
+        bad = client.get(
+            f"/browser/receipts/archives/{aid}/export",
+            params={"format": "xml"},
+        )
+        assert bad.status_code == 422
+
+        live_export = client.get(
+            f"/browser/sessions/{sid}/receipts/export",
+            params={"format": "json"},
+        )
+        assert live_export.status_code == 200
+        assert live_export.json()["schema"] == "jambu.browser.receipts.v1"
+        assert live_export.json()["count"] >= 1
+
+        explicit = client.post(f"/browser/sessions/{sid}/receipts/archive")
+        assert explicit.status_code == 200
+        assert explicit.json()["id"] != aid
+        deleted = client.delete(f"/browser/receipts/archives/{aid}")
+        assert deleted.status_code == 200 and deleted.json()["deleted"] is True
+        assert client.get(f"/browser/receipts/archives/{aid}").status_code == 404
+
     def test_unknown_session_is_404(self, client):
         assert client.get("/browser/sessions/nope").status_code == 404
         assert client.get("/browser/sessions/nope/snapshot").status_code == 404
 
     def test_signed_approval_token_over_http(self, client, monkeypatch):
+        monkeypatch.setenv("JAMBU_BROWSER_APPROVAL_MODE", "signed")
         monkeypatch.setenv("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS", "1")
         monkeypatch.setenv("JAMBU_BROWSER_APPROVAL_SECRET", "http-secret")
         monkeypatch.setenv("JAMBU_ADMIN_API_KEY", "http-admin")

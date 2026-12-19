@@ -5,6 +5,7 @@ import { localFetch } from "../../utils/api";
 
 vi.mock("../../utils/api", () => ({
   localFetch: vi.fn(),
+  engineOrigin: () => "http://127.0.0.1:8001",
 }));
 
 const mockFetch = vi.mocked(localFetch);
@@ -59,6 +60,9 @@ describe("SessionReceiptsPanel", () => {
         evidenceSigned = true;
         return jsonResponse(evidence);
       }
+      if (path.endsWith("/receipts/archive")) {
+        return jsonResponse({ id: 11, step_count: 2, chain_valid: true });
+      }
       if (path.endsWith("/evidence/anchor")) {
         return jsonResponse({
           bundle_id: 7,
@@ -95,6 +99,16 @@ describe("SessionReceiptsPanel", () => {
     const anchorCall = mockFetch.mock.calls.find(([p]) => String(p).endsWith("/evidence/anchor"));
     expect(anchorCall?.[1]).toMatchObject({ method: "POST" });
     expect(String(anchorCall?.[1]?.body)).toContain('"bundle_id":7');
+
+    expect(screen.getByRole("link", { name: "ndjson" }).getAttribute("href")).toBe(
+      "http://127.0.0.1:8001/browser/sessions/bs-1/receipts/export?format=ndjson",
+    );
+    expect(screen.getByRole("link", { name: "cef" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Archive snapshot/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/Archived receipt snapshot #11 \(2 step\(s\)\)/)).toBeInTheDocument(),
+    );
   });
 
   it("renders an external Solana explorer link when anchored on a chain", async () => {

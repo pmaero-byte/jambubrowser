@@ -144,10 +144,11 @@ through the existing session rails:
   `tools/list` contains **60 tools** in the `full` profile (default `core` 12,
   curated 59, developer 8).
 - Browser-session authority and evidence: `browser_session_act` accepts
-  `approval_token` for optional signed one-time operator approvals
-  (`JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1` disables the boolean `approve`
-  fallback; tokens are issued by admin-key-protected
-  `POST /browser/sessions/{id}/approvals`). `browser_session_receipts`
+  `approval_token`; signed one-time operator approvals are the default
+  boundary (`JAMBU_BROWSER_APPROVAL_MODE=signed`; compatibility alias
+  `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1`; unknown values fail closed;
+  `boolean` is the trusted-local opt-out). Tokens are issued by
+  admin-key-protected `POST /browser/sessions/{id}/approvals`. `browser_session_receipts`
   accepts `full=true` and renders `chain_valid`, `verified_from_genesis`,
   genesis/head and Merkle root; the chain is append-only from genesis and the
   standalone evidence verifier replays every hash/link/anchor.

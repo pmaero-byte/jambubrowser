@@ -45,9 +45,26 @@ def _truthy(raw: Optional[str]) -> bool:
     return (raw or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def approval_mode() -> str:
+    """Resolve the browser approval boundary: ``signed`` (default) or ``boolean``.
+
+    ``signed`` requires admin-issued one-time tokens and ignores model-supplied
+    ``approve=true``. ``boolean`` is the trusted local-dev opt-out (or legacy
+    ``JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=0``). Unknown values fail closed
+    to ``signed``.
+    """
+    mode = (os.environ.get("JAMBU_BROWSER_APPROVAL_MODE") or "").strip().lower()
+    if mode in ("signed", "boolean"):
+        return mode
+    legacy = (os.environ.get("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS") or "").strip().lower()
+    if legacy:
+        return "signed" if legacy in ("1", "true", "yes", "on") else "boolean"
+    return "signed"
+
+
 def signed_approvals_required() -> bool:
     """Whether operator tokens are mandatory instead of ``approve=true``."""
-    return _truthy(os.environ.get("JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS"))
+    return approval_mode() == "signed"
 
 
 def approval_secret() -> Optional[str]:

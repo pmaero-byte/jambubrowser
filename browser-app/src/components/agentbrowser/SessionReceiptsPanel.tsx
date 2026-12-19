@@ -8,7 +8,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
-import { localFetch } from "../../utils/api";
+import { engineOrigin, localFetch } from "../../utils/api";
 import { parseApiError } from "./sessionUtils";
 
 interface ReceiptStep {
@@ -73,7 +73,7 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
   const [anchor, setAnchor] = useState<AnchorView | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [busy, setBusy] = useState<"" | "loading" | "signing" | "anchoring">("");
+  const [busy, setBusy] = useState<"" | "loading" | "signing" | "anchoring" | "archiving">("");
 
   const load = useCallback(async () => {
     if (!sessionId) return;
@@ -180,6 +180,34 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
     }
   }, [sessionId, evidence]);
 
+  const archiveSnapshot = useCallback(async () => {
+    if (!sessionId) return;
+    setBusy("archiving");
+    setError("");
+    setNotice("");
+    try {
+      const res = await localFetch(
+        `/browser/sessions/${encodeURIComponent(sessionId)}/receipts/archive`,
+        { method: "POST" },
+      );
+      if (!res.ok) {
+        throw new Error(parseApiError(await res.json().catch(() => null), res.status).message);
+      }
+      const body = (await res.json()) as { id?: number; step_count?: number };
+      const steps = body.step_count ?? receipts?.steps?.length ?? receipts?.count ?? 0;
+      setNotice(
+        `Archived receipt snapshot #${body.id ?? "?"} (${steps} step(s))`,
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }, [sessionId, receipts]);
+
+  const exportUrl = (format: string) =>
+    `${engineOrigin()}/browser/sessions/${encodeURIComponent(sessionId)}/receipts/export?format=${format}`;
+
   if (!sessionId) {
     return (
       <p className="px-3 py-4 text-[11px] text-muted-foreground">
@@ -259,6 +287,30 @@ export function SessionReceiptsPanel({ sessionId }: { sessionId: string }) {
           {busy === "anchoring" ? <Loader2 size={11} className="mr-1 animate-spin" /> : <Anchor size={11} className="mr-1" />}
           Anchor hash
         </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy !== ""}
+          onClick={() => void archiveSnapshot()}
+          title="Persist an immutable receipt snapshot in SQLite"
+        >
+          {busy === "archiving" ? <Loader2 size={11} className="mr-1 animate-spin" /> : null}
+          Archive snapshot
+        </Button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 text-[10px] text-muted-foreground">
+        <span>SIEM export:</span>
+        {(["ndjson", "cef", "json"] as const).map((fmt) => (
+          <a
+            key={fmt}
+            href={exportUrl(fmt)}
+            download={`browser-receipts-${sessionId}.${fmt}`}
+            className="rounded border border-border px-1.5 py-0.5 font-mono uppercase text-primary hover:bg-muted"
+          >
+            {fmt}
+          </a>
+        ))}
       </div>
 
       {evidence && (

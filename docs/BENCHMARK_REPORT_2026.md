@@ -3020,3 +3020,55 @@ live. There is still no SIEM/receipts archive export or team mandate UI.
 Signed approvals remain opt-in; real-model `browser_task` pass@1 remains
 blocked by provider HTTP 402 insufficient balance and live-service tests skip
 without repository secrets.
+
+## 44. Default signed approval boundary + receipts archive/SIEM export (19 December 2026)
+
+**What was added.**
+
+- **Approval policy default (`backend/core/approval.py`).** Added
+  `approval_mode()`: `JAMBU_BROWSER_APPROVAL_MODE=signed` is the default
+  boundary (boolean `approve=true` is ignored; admin-issued one-time tokens
+  are required) and `boolean` is an explicit trusted-local opt-out. Unknown
+  values fail closed to `signed`; legacy
+  `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1/0` remains accepted when mode is
+  unset. Session `info()` reports `approval_mode` and
+  `signed_approvals_required`. Legacy test suites opt into `boolean` via
+  `tests/conftest.py`; approval tests pin default/signed/boolean/unknown/legacy
+  resolution.
+- **Append-only receipts archive.** New `browser_receipt_archives` SQLite
+  table + `idx_browser_receipt_archives` index and
+  `backend/core/receipts_archive.py` store immutable snapshots of the full
+  receipt chain (session id, created_at, step count, chain validity, genesis,
+  chain head, Merkle root, payload JSON, optional linked evidence bundle).
+  Signing evidence auto-archives the snapshot; explicit
+  `POST /browser/sessions/{id}/receipts/archive` creates on demand; list/get/
+  delete routes live under `/browser/receipts/archives`.
+- **SIEM export.** `format_siem_export` supports `ndjson` (one
+  `jambu.browser.receipt.v1` event per step, or a chain summary when empty),
+  `cef` (escaped CEF:0 with hashes/merkle/head/url/detail extensions and
+  outcome severity mapping) and `json` document output. Live and archived
+  export routes:
+  `GET /browser/sessions/{id}/receipts/export` and
+  `GET /browser/receipts/archives/{id}/export` return attachment responses
+  with the right media type; unsupported formats return 422. The Receipts UI
+  tab now has Archive snapshot + NDJSON/CEF/JSON export links.
+- **Local evidence.** Full backend suite (excl. live e2e / real-LLM / search /
+  socks): **3291 passed, 18 skipped, 0 failed** in 138.62 s. New
+  `tests/test_receipts_archive.py` (2 tests), updated schema contract test,
+  HTTP archive/export route test, approval policy resolution test. Frontend
+  **515 passed** / 51 files, typecheck clean, ESLint 0 errors, Vite build
+  success. Ruff F821/F811 clean; code-health baseline no regressions. Docs
+  updated: README, SECURITY, BROWSER_SESSIONS, EVIDENCE, MCP_REMOTE,
+  DEVELOPER_GUIDE, CHANGELOG and this section.
+- Remote GitHub Actions CI evidence for this commit is recorded after the
+  temporary draft PR validation run.
+
+**Remaining limits.** Default signed approvals require
+`JAMBU_BROWSER_APPROVAL_SECRET`/`_FILE` and `JAMBU_ADMIN_API_KEY`; without
+them risky actions stay denied (boolean mode is an explicit local opt-out).
+Archives are local SQLite snapshots with NDJSON/CEF/JSON export files, not a
+push-to-SIEM connector, WORM storage or retention/rotation scheduler. Archive
+retention is unbounded until manually deleted. External anchoring still
+defaults to the offline mock; live Solana needs cluster + keypair + `solders`.
+Real-model `browser_task` pass@1 remains blocked by provider HTTP 402
+insufficient balance and live-service tests skip without repository secrets.

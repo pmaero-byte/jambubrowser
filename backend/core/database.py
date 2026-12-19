@@ -883,6 +883,26 @@ def _schema_evidence(cursor: sqlite3.Cursor) -> None:
     cursor.execute(
         "CREATE INDEX IF NOT EXISTS idx_evidence_bundles ON evidence_bundles(created_at DESC)"
     )
+    # Append-only receipts archive (SIEM/audit export); evidence_bundle_id
+    # links an archive to the signed bundle created from the same snapshot.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS browser_receipt_archives (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            created_at REAL DEFAULT (CAST(strftime('%s','now') AS REAL)),
+            step_count INTEGER NOT NULL,
+            chain_valid INTEGER NOT NULL,
+            chain_genesis TEXT,
+            chain_head TEXT,
+            merkle_root TEXT,
+            payload_json TEXT NOT NULL,
+            evidence_bundle_id INTEGER
+        )
+    """)
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_browser_receipt_archives "
+        "ON browser_receipt_archives(created_at DESC)"
+    )
 
 
 def _schema_decentralized(cursor: sqlite3.Cursor) -> None:

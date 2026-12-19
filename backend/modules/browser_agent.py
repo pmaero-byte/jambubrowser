@@ -42,6 +42,7 @@ from typing import Any, Optional
 from backend.core.approval import (
     ApprovalError,
     act_operation,
+    approval_mode,
     approval_secret,
     canonical_digest,
     signed_approvals_required,
@@ -843,6 +844,7 @@ class BrowserAgentSession:
             "session_id": self.id,
             "allow_domains": self.allow_domains,
             "require_approval": self.require_approval,
+            "approval_mode": approval_mode(),
             "signed_approvals_required": signed_approvals_required(),
             "scrub_pii": self.scrub_pii,
             "allow_private": self.allow_private,

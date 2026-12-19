@@ -4,6 +4,48 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Default signed approval boundary + receipts archive/SIEM export (19 December 2026)
+
+- **Signed approvals are now the default boundary
+  (`backend/core/approval.py`, `tests/conftest.py`).** New
+  `approval_mode()` resolves `JAMBU_BROWSER_APPROVAL_MODE` (`signed` default,
+  `boolean` explicit trusted-local opt-out); unknown values fail closed to
+  `signed`. Legacy `JAMBU_BROWSER_REQUIRE_SIGNED_APPROVALS=1/0` remains a
+  compatibility alias when mode is unset. Session `info()` exposes
+  `approval_mode` plus `signed_approvals_required`. With the default, model
+  `approve=true` is ignored until an admin key/secret issues a one-time token;
+  set `JAMBU_BROWSER_APPROVAL_MODE=boolean` only for trusted local development.
+  `tests/conftest.py` opts legacy suites into boolean; approval tests pin
+  signed/default/invalid/legacy resolution.
+- **Append-only receipts archive (`backend/core/receipts_archive.py`,
+  `backend/core/database.py`, `backend/routes/browser_sessions.py`,
+  `backend/engine.py`).** New SQLite table `browser_receipt_archives` +
+  index stores immutable receipt-chain snapshots (session id, step count,
+  chain validity/genesis/head/Merkle root, full payload JSON, optional
+  evidence bundle id). Signing evidence auto-archives the same snapshot;
+  `POST /browser/sessions/{id}/receipts/archive` creates one explicitly.
+  Registry routes: `GET /browser/receipts/archives`,
+  `GET /browser/receipts/archives/{id}`, `DELETE .../{id}`.
+- **SIEM export (NDJSON / CEF / JSON).** `format_siem_export()` renders
+  per-step `jambu.browser.receipt.v1` events (session, seq, ts, action,
+  outcome, url/ref/detail, hashes, chain validity, Merkle/head/genesis) or a
+  compact JSON document, with CEF header/extension escaping and severity
+  mapping. Routes: `GET /browser/sessions/{id}/receipts/export?format=…` and
+  `GET /browser/receipts/archives/{id}/export?format=…` (attachment with
+  `application/x-ndjson`, `text/plain` or `application/json`; invalid format
+  422). The Receipts tab now has an **Archive snapshot** button and
+  NDJSON/CEF/JSON export links; component test covers both.
+- **Tests + local evidence.** New `tests/test_receipts_archive.py` (2 tests:
+  NDJSON/CEF/JSON formatting incl. escaping/empty summary + archive CRUD),
+  schema test updated for the new table/index, HTTP archive/export route test,
+  approval-mode resolution test. Full backend suite (excl. live e2e /
+  real-LLM / search / socks): **3291 passed, 18 skipped, 0 failed** in
+  138.62 s. Frontend: **515 passed** / 51 files, `tsc --noEmit` clean, ESLint
+  0 errors, Vite build success. Ruff F821/F811 clean; code-health baseline no
+  regressions. Docs updated in `README.md`, `SECURITY.md`,
+  `docs/BROWSER_SESSIONS.md`, `docs/EVIDENCE.md`, `docs/MCP_REMOTE.md`,
+  `docs/DEVELOPER_GUIDE.md` and `docs/BENCHMARK_REPORT_2026.md` §44.
+
 ### Added — Receipts/evidence UI + anchoring flow and 12-tool core MCP default (19 December 2026)
 
 - **Browser-session evidence + anchoring flow

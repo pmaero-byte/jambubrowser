@@ -12,7 +12,7 @@ import logging
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, validator
 
 from backend.modules.browser_agent import (
@@ -24,6 +24,7 @@ log = logging.getLogger("jambu.browser_sessions")
 
 router = APIRouter(prefix="/browser/sessions", tags=["browser-sessions"])
 profiles_router = APIRouter(prefix="/browser/profiles", tags=["browser-profiles"])
+receipts_router = APIRouter(prefix="/browser/receipts", tags=["browser-receipts"])
 
 
 def _refusal_to_http(refusal: SessionRefused) -> HTTPException:
@@ -900,6 +901,45 @@ async def set_takeover(session_id: str, req: TakeoverRequest):
     return {"session_id": session_id, "human_takeover": session.human_takeover}
 
 
+@router.post("/{session_id}/receipts/archive")
+async def archive_session_receipts(session_id: str):
+    """Snapshot the session's full receipt chain into the receipts archive."""
+    from backend.core.receipts_archive import archive_receipts
+
+    session = _get(session_id)
+    return archive_receipts(
+        session.id, session.receipts(),
+        evidence_bundle_id=getattr(session, "last_evidence_bundle_id", None),
+    )
+
+
+@router.get("/{session_id}/receipts/export")
+async def export_session_receipts(session_id: str, format: str = "ndjson"):
+    """Export the live receipt chain as NDJSON, CEF or JSON for SIEM ingestion."""
+    from backend.core.receipts_archive import (
+        export_extension,
+        export_media_type,
+        format_siem_export,
+    )
+
+    session = _get(session_id)
+    try:
+        body = format_siem_export(session.receipts(), session.id, format)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    fmt = (format or "ndjson").strip().lower()
+    return Response(
+        content=body,
+        media_type=export_media_type(fmt),
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="browser-receipts-{session.id}.{export_extension(fmt)}"'
+            ),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 class SessionEvidenceAnchorRequest(BaseModel):
     bundle_id: Optional[int] = None
 
@@ -937,6 +977,11 @@ async def session_evidence(session_id: str):
     saved = save_bundle(bundle)
     session.last_evidence_bundle_id = saved["id"]
     saved["verification"] = verify_bundle(saved)
+    from backend.core.receipts_archive import archive_receipts
+
+    saved["archive"] = archive_receipts(
+        session.id, receipt_log, evidence_bundle_id=saved["id"],
+    )
     return saved
 
 
@@ -1314,3 +1359,68 @@ async def delete_profile(name: str):
     if not removed:
         raise HTTPException(status_code=404, detail=f"no profile named {name!r}")
     return {"success": True, "deleted": name}
+
+
+@receipts_router.get("/archives")
+async def list_archived_receipts(limit: int = 50, session_id: str = ""):
+    """List persisted receipt-chain archives (metadata, newest first)."""
+    from backend.core.receipts_archive import list_receipt_archives
+
+    if limit < 1 or limit > 200:
+        raise HTTPException(status_code=422, detail="limit must be 1..200")
+    rows = list_receipt_archives(limit=limit, session_id=session_id.strip())
+    return {"archives": rows, "count": len(rows)}
+
+
+@receipts_router.get("/archives/{archive_id}")
+async def get_archived_receipts(archive_id: int):
+    """Fetch one archived snapshot including its full receipt steps."""
+    from backend.core.receipts_archive import get_receipt_archive
+
+    row = get_receipt_archive(archive_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="receipt archive not found")
+    return row
+
+
+@receipts_router.get("/archives/{archive_id}/export")
+async def export_archived_receipts(archive_id: int, format: str = "ndjson"):
+    """Export an archived snapshot as NDJSON, CEF or JSON."""
+    from backend.core.receipts_archive import (
+        export_extension,
+        export_media_type,
+        format_siem_export,
+        get_receipt_archive,
+    )
+
+    row = get_receipt_archive(archive_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="receipt archive not found")
+    try:
+        body = format_siem_export(
+            row.get("receipts") or {}, str(row.get("session_id") or ""), format,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    fmt = (format or "ndjson").strip().lower()
+    return Response(
+        content=body,
+        media_type=export_media_type(fmt),
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="browser-receipts-archive-{archive_id}.'
+                f'{export_extension(fmt)}"'
+            ),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@receipts_router.delete("/archives/{archive_id}")
+async def delete_archived_receipts(archive_id: int):
+    """Delete one receipt archive snapshot."""
+    from backend.core.receipts_archive import delete_receipt_archive
+
+    if not delete_receipt_archive(archive_id):
+        raise HTTPException(status_code=404, detail="receipt archive not found")
+    return {"deleted": True, "archive_id": archive_id}
