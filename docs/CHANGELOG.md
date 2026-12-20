@@ -41,6 +41,19 @@ All notable changes to Jambubrowser.
   generator rewrote `docs/MCP_TOOLS.md` (60 tools); docs/code-health tests
   23 passed; code-health baseline no regressions; Ruff clean on new/changed
   files; `git diff --check` clean.
+- Remote GitHub Actions at commit `517c1b0` (`test` run
+  [50576694011](https://github.com/pmaero-byte/jambubrowser/actions/runs/50576694011))
+  passed **all 8 jobs**: Browser agent + live Chromium **606 passed** in
+  27.87 s; Frontend **522 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.26 s + OAuth **79 passed** in
+  30.82 s; backend integration **27 passed** (1 warning) in 2.54 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50576694006](https://github.com/pmaero-byte/jambubrowser/actions/runs/50576694006)
+  success; `Live service integrations` run
+  [50576694459](https://github.com/pmaero-byte/jambubrowser/actions/runs/50576694459)
+  success with 5 env-gated skips (temporary draft PR
+  [#32](https://github.com/pmaero-byte/jambubrowser/pull/32) closed after
+  recording evidence).
 
 ### Added — Snapshot generation / ref versioning (20 December 2026)
 

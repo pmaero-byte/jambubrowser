@@ -3721,3 +3721,84 @@ remains blocked by provider HTTP 402 insufficient balance; live
 Redis/AWS KMS/CAPTCHA/JWKS/S3 lanes remain env-gated skips without repository
 secrets; live Solana anchoring still needs cluster + funded keypair +
 `solders`.
+
+## 54. Workflow memory: parameterized flow macros with outcome admission (20 December 2026)
+
+**What was added.**
+
+- **Governed flow macro store (`backend/modules/flow_macros.py`,
+  `backend/routes/browser_macros.py`).** Flows are stored as parameterized
+  macros keyed by **origin + normalised goal** (never global or cross-site).
+  Input values are rewritten to `{{placeholders}}`, approval flags/tokens are
+  stripped, and session-scoped refs are dropped when a portable `target`
+  exists. The active set is bounded (25 per origin, 200 total, weakest-first
+  eviction) and persisted atomically to `JAMBU_FLOW_MACRO_PATH` (default
+  `~/.jambubrowser/flow_macros.json`).
+- **Outcome admission + drift retirement.** Macros start as `candidate` and
+  promote to `admitted` only after 2 successful observed outcomes. Failed
+  replays lower the rolling success rate; 2 consecutive failures (or <50%
+  success over ≥4 runs) retire the macro and exclude it from matching. A
+  retired macro is not silently revived by a success; changed steps bump
+  `version` and reset to candidate.
+- **Deterministic replay with policy rails.** New routes
+  `GET/POST/DELETE /browser/macros` (`list`, `match`, `observe`,
+  `{id}/outcome`, `replay`, `{id}`). Replay fills placeholders into a fresh
+  session through the existing `run_test` flow runner, reports missing inputs
+  without executing, treats `blocked` policy stops as non-drift, and marks
+  executed failures `drift: true, fallback: true`. Stripped approval flags
+  mean replay still requires the caller/session approval gate for risky
+  actions.
+- **MCP integration.** `browser_task` replays an admitted macro for the
+  origin + goal first, falls back to the planner on drift, and records a
+  successful cold run as a candidate (parameterizing inputs and including
+  `use_macro` to bypass). Tool count stays 60; `docs/MCP_TOOLS.md` regenerated.
+- **Plan library governance (`backend/agent/plan_library.py`,
+  `backend/agent/loop.py`).** Plan templates are scoped by user/tenant and
+  query origin, filtered on lookup, and failed runs call
+  `record_outcome(success=False)` against the matched template instead of
+  only caching successes.
+
+**Tests + local evidence.** New `tests/test_flow_macros.py` (24 tests:
+origin/goal normalisation, parameterization and approval stripping/render
+safety, candidate→admitted admission, origin isolation/fuzzy match,
+retirement, versioning, bounded eviction, persistence/corrupt file, routes
+observe/replay/block/drift/missing inputs/delete, MCP browser_task macro
+hit/missing inputs/drift fallback/cold observe/bypass/typed invalid inputs,
+plan-library scoping/outcome/query-origin). Full backend suite (excl. live
+e2e / real-LLM / search / socks): **3380 passed, 20 skipped, 0 failed** in
+139.82 s. Frontend **522 passed** in 53 files, `tsc --noEmit` clean, ESLint
+0 errors (25 pre-existing warnings), Vite build success. Docs generator
+rewrote `docs/MCP_TOOLS.md` (60 tools); docs/code-health tests **23 passed**;
+code-health baseline no regressions; Ruff clean on new/changed files;
+`git diff --check` clean.
+
+**Remote CI evidence (commit `517c1b0`, temporary draft PR
+[#32](https://github.com/pmaero-byte/jambubrowser/pull/32), closed after
+recording evidence).**
+
+- `test` run
+  [50576694011](https://github.com/pmaero-byte/jambubrowser/actions/runs/50576694011)
+  — **all 8 jobs success**: Browser agent + live Chromium **606 passed** in
+  27.87 s; Frontend **522 tests** / 53 files + typecheck/ESLint/build
+  success; Linux kernel egress **9 passed, 1 skipped** in 1.26 s + OAuth
+  **79 passed** in 30.82 s; backend integration **27 passed** (1 warning) in
+  2.54 s; Python 3.10/3.11/3.12 and lint jobs success.
+- `Jambubrowser Audit` run
+  [50576694006](https://github.com/pmaero-byte/jambubrowser/actions/runs/50576694006)
+  — **success**.
+- `Live service integrations` run
+  [50576694459](https://github.com/pmaero-byte/jambubrowser/actions/runs/50576694459)
+  — **success with 5 env-gated skips** (external JWKS/S3/Redis/KMS/CAPTCHA
+  secrets unset).
+
+**Remaining limits.** Workflow memory has no real-model pass@1 measurement:
+the local analysis is unit/route/MCP-mock plus CI, and `browser_task`'s
+provider remains HTTP 402 insufficient balance. Macros are origin+goal keyed
+with exact/fuzzy goal matching and have no automatic re-screenshot/DOM-diff
+drift detector beyond executed replay failures; the plan library's origin is
+derived from the first URL in the query text, so natural-language queries
+without a URL stay scoped only by user/tenant. Live Redis / AWS KMS / CAPTCHA
+/ JWKS / S3 lanes remain env-gated skips without repository secrets; live
+Solana anchoring still needs `JAMBU_MESHPAY_CLUSTER`, a funded keypair, and
+`solders`. No real-world comparative benchmark establishes Jambubrowser as
+"the best browser for AI agents."
