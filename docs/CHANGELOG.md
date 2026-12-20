@@ -4,6 +4,44 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — Workflow memory: parameterised flow macros with outcome admission (20 December 2026)
+
+- **Governed flow macro store (`backend/modules/flow_macros.py`,
+  `backend/routes/browser_macros.py`).** Parameterised flows keyed by origin
+  + normalised goal with `{{placeholder}}` rewriting of inputs, approval
+  flags/tokens stripped, session refs dropped in favour of portable targets,
+  and bounded sets (25/origin, 200 total, weakest-first eviction). Macros
+  start as `candidate`, promote to `admitted` only after 2 successful
+  outcomes, retire after 2 consecutive failures or a <50% rate over ≥4 runs,
+  bump `version` and reset on step changes, persist atomically to
+  `JAMBU_FLOW_MACRO_PATH` (default `~/.jambubrowser/flow_macros.json`).
+- **Replay + fallback.** New routes `/browser/macros` (list/match/get/delete),
+  `/observe`, `/{id}/outcome`, and `/replay`: replay renders placeholders in
+  a fresh session, reports missing inputs without executing, treats policy
+  blocks as non-drift, and marks executed failures `drift: true,
+  fallback: true`. MCP `browser_task` replays admitted macros first, falls
+  back to the planner on drift, and records successful cold runs as candidates
+  (`use_macro=false` bypasses); tool count stays 60 and `docs/MCP_TOOLS.md`
+  was regenerated.
+- **Plan library governance (`backend/agent/plan_library.py`,
+  `backend/agent/loop.py`).** Plan templates are scoped by user/tenant and
+  query-origin, filtered on lookup, and failed runs now call
+  `record_outcome(success=False)` against the matched template instead of
+  only caching successes.
+- **Tests + local evidence.** New `tests/test_flow_macros.py` (24 tests:
+  origin/goal normalisation, parameterisation/approval stripping/render
+  safety, candidate→admitted admission, origin isolation/fuzzy match,
+  retirement, versioning, bounded eviction, persistence/corrupt file,
+  routes observe/replay/block/drift/missing inputs/delete, MCP browser_task
+  macro hit/missing inputs/drift fallback/cold observe/bypass/typed invalid
+  inputs, plan-library scoping/outcome/query-origin). Full backend suite
+  (excl. live e2e / real-LLM / search / socks): **3380 passed, 20 skipped,
+  0 failed** in 139.82 s. Frontend **522 passed** in 53 files, `tsc --noEmit`
+  clean, ESLint 0 errors (25 pre-existing warnings), Vite build success. Docs
+  generator rewrote `docs/MCP_TOOLS.md` (60 tools); docs/code-health tests
+  23 passed; code-health baseline no regressions; Ruff clean on new/changed
+  files; `git diff --check` clean.
+
 ### Added — Snapshot generation / ref versioning (20 December 2026)
 
 - **Monotonic snapshot generation (`backend/modules/browser_agent.py`,

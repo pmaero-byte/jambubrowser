@@ -607,7 +607,7 @@ Args:
 **Signature**
 
 ```python
-browser_task(url: str, goal: str, inputs: str = '{}', local: bool = True, approve: bool = False)
+browser_task(url: str, goal: str, inputs: str = '{}', local: bool = True, approve: bool = False, use_macro: bool = True)
 ```
 
 **Description**
@@ -617,12 +617,20 @@ flow (template/LLM), substitutes any {{placeholders}} from `inputs`, then
 executes it and returns the pass/fail report. Use this when you don't
 want to author steps yourself.
 
+Workflow memory: if an admitted, outcome-verified flow macro exists for
+this origin + goal, it is replayed deterministically first (inputs fill
+its placeholders). A drifted replay falls back to the planner and records
+the new flow; a successful cold run is recorded as a candidate macro after
+two successful outcomes.
+
 Args:
     url: App URL, e.g. http://localhost:3000
     goal: What to test, e.g. "test login with a valid user"
     inputs: JSON object filling placeholders, e.g. {"email":"a@b.com","password":"..."}
     local: Allow loopback/private hosts (default true)
     approve: Approve risky/input actions for every step
+    use_macro: Replay an admitted workflow macro first (default true);
+        false bypasses workflow memory for this call
 
 ### `browser_test_flow`
 

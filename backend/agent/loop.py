@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -76,6 +77,22 @@ _OBSERVATION_TOOLS = frozenset({
 
 
 
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s)>\]\"']+", re.IGNORECASE)
+
+
+def origin_from_query(query: str) -> str:
+    """Origin of the first http(s) URL named in a query, or "" when none."""
+    match = _URL_IN_TEXT_RE.search(query or "")
+    if not match:
+        return ""
+    try:
+        from backend.modules.flow_macros import normalize_origin
+
+        return normalize_origin(match.group(0))
+    except Exception:
+        return ""
+
+
 def enrich_context(query: str, user_id: Optional[str]) -> str:
     """Add what previous runs learned to the planner's context.
 
@@ -84,8 +101,8 @@ def enrich_context(query: str, user_id: Optional[str]) -> str:
     * **Procedural memory** — what worked and what did not for this user, so a
       planner does not re-try an approach that already failed.
     * **The plan library** — the plan template that succeeded for a near
-      identical goal. The planner still inspects the live page; this only
-      biases where it starts.
+      identical goal, scoped to this user and (when present) URL origin. The
+      planner still inspects the live page; this only biases where it starts.
 
     Both are looked up lazily and swallowed on failure, because a missing memory
     table must not stop an agent from running.
@@ -103,7 +120,12 @@ def enrich_context(query: str, user_id: Optional[str]) -> str:
     try:
         from backend.agent.plan_library import advise_planner
 
-        template = advise_planner(query)
+        scope = user_id or None
+        origin = origin_from_query(query) or None
+        try:
+            template = advise_planner(query, scope=scope, origin=origin)
+        except TypeError:  # legacy/test double accepting only the query
+            template = advise_planner(query)
         if template:
             parts.append(template)
     except Exception:
@@ -444,7 +466,14 @@ class Agent:
             success=True,
         )
         self._run_history.append(result)
-        self._cache_plan_template(query, plan)
+        origin = origin_from_query(query)
+        answered = bool(answer_text.strip()) and not answer_text.startswith(
+            "(synthesis"
+        )
+        if answered:
+            self._cache_plan_template(query, plan, scope=user_id, origin=origin)
+        else:
+            self._record_plan_failure(query, scope=user_id, origin=origin)
 
         await _teardown_browser()
 
@@ -610,7 +639,8 @@ class Agent:
         )
         yield replanned(run_id, reason, outcome.plan.to_dict())
 
-    def _cache_plan_template(self, query: str, plan: Plan) -> None:
+    def _cache_plan_template(self, query: str, plan: Plan, *,
+                             scope: str = "", origin: str = "") -> None:
         """Store this run's plan as a template for a similar future goal.
 
         Only ever called for a run that reached an answer, and deliberately
@@ -620,9 +650,24 @@ class Agent:
         try:
             from backend.agent.plan_library import get_plan_library
 
-            get_plan_library().put(query, plan.to_dict(), success=True)
+            get_plan_library().put(
+                query, plan.to_dict(), success=True,
+                scope=scope, origin=origin,
+            )
         except Exception:
             log.debug("plan library write skipped", exc_info=True)
+
+    def _record_plan_failure(self, query: str, *, scope: str = "",
+                             origin: str = "") -> None:
+        """Penalise an existing template when a run did not produce an answer."""
+        try:
+            from backend.agent.plan_library import get_plan_library
+
+            get_plan_library().record_outcome(
+                query, success=False, scope=scope, origin=origin,
+            )
+        except Exception:
+            log.debug("plan library outcome skipped", exc_info=True)
 
     async def run_to_completion(
         self,

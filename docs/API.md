@@ -320,6 +320,19 @@ Open a session. `network_mode` is `offline` (loopback only), `local`
 Deterministic security-gap report for the current page. Passive checks always
 run; `?probe=true` adds the bounded same-origin exposure probes.
 
+### Workflow macros (`/browser/macros`)
+
+Origin + goal keyed, parameterised flow memory with outcome admission and
+drift retirement (see `docs/BROWSER_TESTING.md` → Workflow memory).
+
+- `GET /browser/macros?origin=&status=&limit=` — summaries; `GET /match?url=&goal=` — preview.
+- `GET /browser/macros/{id}` — full macro with parameterised steps; `DELETE` — remove.
+- `POST /browser/macros/observe` — record `{url, goal, steps, inputs?, success?}`.
+- `POST /browser/macros/{id}/outcome` — manual `{success, detail?}`.
+- `POST /browser/macros/replay` — `{url, goal, inputs?, local?, approve?, network_mode?, network?}`;
+  returns `matched/executed/ok/status/drift/fallback/macro/report`, or
+  `missing_inputs` without executing.
+
 ### GET /egress
 
 Current process egress mode and flags.

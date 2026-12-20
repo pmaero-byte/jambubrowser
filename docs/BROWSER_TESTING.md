@@ -499,6 +499,41 @@ Any client driving a session can record it into a reusable flow:
 placeholders (`{{email}}`, `{{password}}`) rather than being stored verbatim.
 CLI: `jambu record --session <id> [--stop --out flow.json]`.
 
+### Workflow memory (flow macros)
+Successful flows can be remembered as **parameterised macros keyed by
+origin + normalised goal** (`backend/modules/flow_macros.py`,
+`JAMBU_FLOW_MACRO_PATH`, default `~/.jambubrowser/flow_macros.json`). The
+store is governed rather than an always-successful cache:
+
+- **Parameterisation + safety.** Input values are rewritten to
+  `{{placeholders}}` and approval flags/tokens are stripped before storage;
+  session-scoped `ref`s are dropped when a portable `target` exists. Replaying
+  a macro still goes through the session's approval/domain/egress rails.
+- **Outcome admission.** A recorded flow starts as `candidate` and is promoted
+  to `admitted` only after two successful recorded outcomes. Failed runs of an
+  existing candidate/admitted macro lower its rolling success rate and two
+  consecutive failures (or a <50% rate over ≥4 runs) retire it; a retired
+  macro stops matching and a success does not silently revive it. A changed
+  step list bumps `version` and resets the macro to candidate.
+- **Bounded set.** At most 25 macros per origin and 200 total; eviction is
+  weakest-first (retired, then lowest success rate, then oldest).
+- **Deterministic replay + fallback.** `POST /browser/macros/replay` fills the
+  macro's placeholders from `inputs` and runs it in a fresh session. Missing
+  inputs and policy blocks (`blocked`) are reported without counting against
+  the macro; an executed failure is marked `drift: true, fallback: true` and
+  increments the failure streak. MCP `browser_task` replays admitted macros
+  first, falls back to the planner on drift, and records a successful cold run
+  as a candidate (set `use_macro=false` to bypass). MCP exposure changes
+  `browser_task` only; the tool count stays 60.
+- **Surfaces.** `GET /browser/macros` (filter by `origin`/`status`),
+  `GET /browser/macros/match`, `GET/DELETE /browser/macros/{id}`,
+  `POST /browser/macros/observe`, `POST /browser/macros/{id}/outcome`,
+  `POST /browser/macros/replay`.
+
+The agent **plan library** (`backend/agent/plan_library.py`) is also scoped by
+user/tenant and (when the query names a URL) origin, and records failed-run
+outcomes against the matched template instead of only counting successes.
+
 ## Token accounting
 
 | Scenario | Calls (before) | Calls (now) |

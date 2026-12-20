@@ -359,12 +359,19 @@ async def browser_import_playwright(code: str) -> str:
 
 
 async def browser_task(url: str, goal: str, inputs: str = "{}",
-                       local: bool = True, approve: bool = False) -> str:
+                       local: bool = True, approve: bool = False,
+                       use_macro: bool = True) -> str:
     """
     One-call meta-tool: turn a goal into a test flow and run it. Plans the
     flow (template/LLM), substitutes any {{placeholders}} from `inputs`, then
     executes it and returns the pass/fail report. Use this when you don't
     want to author steps yourself.
+
+    Workflow memory: if an admitted, outcome-verified flow macro exists for
+    this origin + goal, it is replayed deterministically first (inputs fill
+    its placeholders). A drifted replay falls back to the planner and records
+    the new flow; a successful cold run is recorded as a candidate macro after
+    two successful outcomes.
 
     Args:
         url: App URL, e.g. http://localhost:3000
@@ -372,13 +379,52 @@ async def browser_task(url: str, goal: str, inputs: str = "{}",
         inputs: JSON object filling placeholders, e.g. {"email":"a@b.com","password":"..."}
         local: Allow loopback/private hosts (default true)
         approve: Approve risky/input actions for every step
+        use_macro: Replay an admitted workflow macro first (default true);
+            false bypasses workflow memory for this call
     """
+    import copy
     import json as _json
 
     try:
         values = _json.loads(inputs) if isinstance(inputs, str) else (inputs or {})
     except _json.JSONDecodeError as exc:
         return _shared.failure(f"inputs is not valid JSON: {exc}", code="invalid_argument")
+    if not isinstance(values, dict):
+        return _shared.failure(
+            "inputs must be a JSON object of placeholder values.",
+            code="invalid_argument",
+        )
+
+    macro_line = ""
+    if use_macro:
+        replay = await _shared.call_engine("POST", "/browser/macros/replay", {
+            "url": url, "goal": goal, "inputs": values,
+            "local": local, "approve": approve,
+        }, timeout=300.0)
+        if "error" not in replay and replay.get("matched"):
+            macro = replay.get("macro") or {}
+            label = (
+                f"v{int(macro.get('version', 1))} "
+                f"({int(macro.get('successes', 0))}/{int(macro.get('uses', 0))} ok)"
+            )
+            missing = replay.get("missing_inputs") or []
+            if missing:
+                return (
+                    f"# Workflow macro ready ({label}) — needs inputs: "
+                    f"{', '.join(missing)}\n"
+                    f"Call browser_task again with inputs={{\"{missing[0]}\": \"...\"}}\n\n"
+                    + _json.dumps(macro.get("steps") or [], indent=1)
+                )
+            report = replay.get("report") or {}
+            if replay.get("executed") and replay.get("ok"):
+                return f"(macro: {label})\n" + _render_flow(report)
+            if replay.get("executed") and replay.get("status") == "blocked":
+                return (
+                    f"(macro: {label} — blocked; not counted against macro)\n"
+                    + _render_flow(report)
+                )
+            if replay.get("executed") and replay.get("drift"):
+                macro_line = f"(macro: {label} drifted; falling back to planner)\n"
 
     plan = await _shared.call_engine("POST", "/browser/sessions/plan", {
         "url": url, "goal": goal,
@@ -387,6 +433,7 @@ async def browser_task(url: str, goal: str, inputs: str = "{}",
         return _shared.engine_failure("Plan failed", plan)
 
     steps = plan.get("steps") or []
+    raw_steps = copy.deepcopy(steps)
     missing = []
     for step in steps:
         for key, val in list(step.items()):
@@ -400,7 +447,8 @@ async def browser_task(url: str, goal: str, inputs: str = "{}",
     missing = sorted(set(missing))
     if missing:
         return (
-            f"# Plan ready ({plan.get('kind')}) — needs inputs: {', '.join(missing)}\n"
+            macro_line
+            + f"# Plan ready ({plan.get('kind')}) — needs inputs: {', '.join(missing)}\n"
             f"Call browser_task again with inputs={{\"{missing[0]}\": \"...\"}}\n\n"
             + _json.dumps(steps, indent=1)
         )
@@ -410,7 +458,13 @@ async def browser_task(url: str, goal: str, inputs: str = "{}",
     }, timeout=300.0)
     if "error" in result:
         return _shared.engine_failure("Run failed", result)
-    return f"(planned: {plan.get('kind')})\n" + _render_flow(result)
+    status = str(result.get("status") or ("passed" if result.get("ok") else "failed"))
+    if use_macro and result.get("ok") and status == "passed":
+        await _shared.call_engine("POST", "/browser/macros/observe", {
+            "url": url, "goal": goal, "steps": raw_steps,
+            "inputs": values, "success": True,
+        }, timeout=30.0)
+    return macro_line + f"(planned: {plan.get('kind')})\n" + _render_flow(result)
 
 
 

@@ -456,6 +456,7 @@ from backend.routes.browser_desktop import (
     swarm_router,
     memory_checkpoint_router,
 )
+from backend.routes.browser_macros import router as browser_macros_router
 from backend.routes.flow_monitors import router as flow_monitors_router
 from backend.routes.dev_servers import router as dev_servers_router
 from backend.routes.eval_cert import router as eval_cert_router
@@ -515,6 +516,7 @@ app.include_router(browser_receipts_router)
 app.include_router(browser_receipts_webhook_router)
 app.include_router(browser_receipts_worm_router)
 app.include_router(browser_mandates_router)
+app.include_router(browser_macros_router)
 app.include_router(browser_desktop_router)
 app.include_router(yaadhum_router)
 app.include_router(swarm_router)
