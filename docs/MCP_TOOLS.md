@@ -369,7 +369,7 @@ Args:
 **Signature**
 
 ```python
-browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '', profile: str = '', mandate_id: int = 0, actor: str = '', actor_token: str = '')
+browser_session_open(allow_domains: str, require_approval: bool = True, network_mode: str = '', profile: str = '', mandate_id: int = 0, actor: str = '', actor_token: str = '', allow_private: bool = False)
 ```
 
 **Description**
@@ -395,6 +395,10 @@ Args:
     actor_token: Signed mandate actor token (X-Jambu-Actor-Token) minted
         via POST /browser/mandates/actor-tokens; required in default signed
         actor-auth mode when the mandate has member roles.
+    allow_private: Permit loopback/private targets in ``online`` mode
+        (the offline/local modes already admit them). Required to drive a
+        localhost dev server in online mode; without it the request
+        policy aborts the navigation (``egress_policy``).
 
 ### `browser_session_profile`
 

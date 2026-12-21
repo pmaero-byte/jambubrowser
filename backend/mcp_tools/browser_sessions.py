@@ -16,7 +16,8 @@ from backend.mcp_tools import _shared
 async def browser_session_open(allow_domains: str, require_approval: bool = True,
                                network_mode: str = "", profile: str = "",
                                mandate_id: int = 0, actor: str = "",
-                               actor_token: str = "") -> str:
+                               actor_token: str = "",
+                               allow_private: bool = False) -> str:
     """
     Open an isolated browser session for agent-driven work, restricted to a
     domain allowlist. Navigations outside it are refused; irreversible-looking
@@ -39,6 +40,10 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
         actor_token: Signed mandate actor token (X-Jambu-Actor-Token) minted
             via POST /browser/mandates/actor-tokens; required in default signed
             actor-auth mode when the mandate has member roles.
+        allow_private: Permit loopback/private targets in ``online`` mode
+            (the offline/local modes already admit them). Required to drive a
+            localhost dev server in online mode; without it the request
+            policy aborts the navigation (``egress_policy``).
     """
     domains = [d.strip() for d in (allow_domains or "").split(",") if d.strip()]
     if not domains:
@@ -49,6 +54,8 @@ async def browser_session_open(allow_domains: str, require_approval: bool = True
     payload = {
         "allow_domains": domains, "require_approval": require_approval,
     }
+    if allow_private:
+        payload["allow_private"] = True
     if network_mode:
         payload["network_mode"] = network_mode.strip().lower()
     if profile:

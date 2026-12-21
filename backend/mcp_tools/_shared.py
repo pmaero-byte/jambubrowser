@@ -87,8 +87,9 @@ _HINTS = {
     "blocked_protocol": "Use an http(s) URL; other schemes are refused.",
     "unsafe_url": "Use a safe http(s) URL inside the allowlist.",
     "egress_policy": (
-        "Check the session network_mode/egress policy; local/offline only "
-        "reach loopback/private targets when configured."
+        "Check the session network_mode/egress policy and allow_private; "
+        "local/offline modes (or allow_private=true) reach loopback/private "
+        "targets when configured."
     ),
     "unknown_ref": (
         "Call browser_session_snapshot again; refs are only valid for the "

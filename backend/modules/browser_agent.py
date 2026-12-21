@@ -1008,6 +1008,21 @@ class BrowserAgentSession:
         try:
             await self.page.goto(url)
         except Exception as exc:
+            if "ERR_BLOCKED_BY_CLIENT" in str(exc):
+                # The request-level egress/allowlist policy aborted the
+                # navigation (Playwright surfaces that as a blocked client
+                # request). That is a policy refusal, not a harness bug:
+                # record it as blocked and raise the typed reason so HTTP
+                # clients get 403 egress_policy instead of an unhandled 500.
+                detail = (
+                    f"navigation to {url} was blocked by the egress/request "
+                    f"policy (ERR_BLOCKED_BY_CLIENT); check allow_domains, "
+                    f"allow_private and network_mode"
+                )
+                self._record("navigate", "blocked", url=url, detail=detail[:200])
+                await self._emit_event("error", {
+                    "message": detail, "reason": "egress_policy", "url": url})
+                raise SessionRefused("egress_policy", detail) from exc
             self._record(
                 "navigate", "failed", url=url,
                 detail=f"{type(exc).__name__}: {str(exc)[:160]}",

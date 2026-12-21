@@ -351,6 +351,7 @@ FLOW_BLOCKED_REASONS = frozenset({
     "approval_required", "blocked_domain", "blocked_protocol", "human_takeover",
     "private_address", "unsafe_url", "invalid_url", "target_required",
     "unknown_ref", "stale_ref", "dns_resolution_failed", "redirect_loop",
+    "egress_policy",
     "upload_path_denied", "upload_limit", "mandate_not_found",
     "mandate_revoked", "mandate_expired", "mandate_capability",
     "mandate_origin", "mandate_limit", "mandate_rbac_required",

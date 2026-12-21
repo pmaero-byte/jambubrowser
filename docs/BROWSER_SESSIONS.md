@@ -56,7 +56,11 @@ DELETE /browser/sessions/{id}
 MCP tools mirror it: `browser_session_open`, `browser_session_navigate`,
 `browser_session_snapshot`, `browser_session_act`, `browser_session_tabs`,
 `browser_session_profile`, `browser_session_receipts`,
-`browser_session_close`.
+`browser_session_close`. `browser_session_open` also accepts
+`allow_private=true` to admit loopback/private targets in `online` mode
+(offline/local modes already do); without it, a localhost navigation in
+online mode is refused as typed `egress_policy` (HTTP 403) rather than an
+unhandled error, with the hint to check allowlist/`allow_private`/`network_mode`.
 
 ## Spending fewer tokens on perception
 

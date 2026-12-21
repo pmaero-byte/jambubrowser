@@ -4,6 +4,36 @@ All notable changes to Jambubrowser.
 
 ## [Unreleased]
 
+### Added — MCP `allow_private` forwarding + typed blocked-navigation refusal (21 December 2026)
+
+- **Live-local fix (found by manual local testing).** MCP
+  `browser_session_open` now accepts `allow_private: bool = False` and forwards
+  it to the engine (only when true, preserving the legacy wire payload), so a
+  localhost dev server can be driven through MCP session primitives in
+  `online` mode. Previously there was no way to set it on that surface.
+- **Typed blocked-navigation errors (`BrowserAgentSession.navigate`).** When
+  the request-level egress policy aborts `page.goto` with
+  `ERR_BLOCKED_BY_CLIENT`, navigation now records a `blocked` receipt and
+  raises `SessionRefused("egress_policy", …)` (HTTP 403, MCP typed
+  `egress_policy` with hint) instead of propagating an unhandled 500. Other
+  `goto` errors still propagate and record `failed`. `egress_policy` is now in
+  `FLOW_BLOCKED_REASONS` (`backend/modules/browser_flow.py`), so flow steps
+  classify as `blocked`, not `failed`.
+- **Tests + local evidence.** New `tests/test_mcp_allow_private.py` (5 tests:
+  blocked-client → typed `egress_policy` + blocked receipt, other goto errors
+  propagate as `failed`, flow classification, MCP forwarding only-when-true,
+  signature exposure). Live re-test against a local fixture on
+  `http://127.0.0.1:8765/`: without `allow_private` MCP navigate returns typed
+  `egress_policy` (HTTP 403); with `allow_private=True` navigate + snapshot
+  succeed. Full backend suite (excl. live e2e / real-LLM / search / socks):
+  **3385 passed, 20 skipped, 0 failed** in 125.07 s. Frontend **522 passed**
+  in 53 files, `tsc --noEmit` clean, ESLint 0 errors (25 pre-existing
+  warnings), Vite build success. Docs generator rewrote `docs/MCP_TOOLS.md`
+  (60 tools); docs/code-health tests **23 passed**; code-health baseline no
+  regressions; Ruff clean on new/changed files (`browser_flow.py` checked
+  with `--select F821,F811` per its pre-existing unused imports);
+  `git diff --check` clean.
+
 ### Added — Workflow memory: parameterised flow macros with outcome admission (20 December 2026)
 
 - **Governed flow macro store (`backend/modules/flow_macros.py`,
