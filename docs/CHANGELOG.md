@@ -33,6 +33,19 @@ All notable changes to Jambubrowser.
   regressions; Ruff clean on new/changed files (`browser_flow.py` checked
   with `--select F821,F811` per its pre-existing unused imports);
   `git diff --check` clean.
+- Remote GitHub Actions at commit `5784bd4` (`test` run
+  [50761416896](https://github.com/pmaero-byte/jambubrowser/actions/runs/50761416896))
+  passed **all 8 jobs**: Browser agent + live Chromium **606 passed** in
+  33.51 s; Frontend **522 tests** / 53 files + typecheck/lint/build success;
+  kernel egress **9 passed, 1 skipped** in 1.22 s + OAuth **79 passed** in
+  31.27 s; backend integration **27 passed** (1 warning) in 3.27 s; Python
+  3.10/3.11/3.12 and lint jobs success. `Jambubrowser Audit` run
+  [50761416805](https://github.com/pmaero-byte/jambubrowser/actions/runs/50761416805)
+  success; `Live service integrations` run
+  [50761416804](https://github.com/pmaero-byte/jambubrowser/actions/runs/50761416804)
+  success with 5 env-gated skips (temporary draft PR
+  [#33](https://github.com/pmaero-byte/jambubrowser/pull/33) closed after
+  recording evidence).
 
 ### Added — Workflow memory: parameterised flow macros with outcome admission (20 December 2026)
 

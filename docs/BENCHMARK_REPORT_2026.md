@@ -3802,3 +3802,79 @@ without a URL stay scoped only by user/tenant. Live Redis / AWS KMS / CAPTCHA
 Solana anchoring still needs `JAMBU_MESHPAY_CLUSTER`, a funded keypair, and
 `solders`. No real-world comparative benchmark establishes Jambubrowser as
 "the best browser for AI agents."
+
+## 55. MCP allow_private forwarding + typed blocked-navigation refusal (21 December 2026)
+
+**Finding (live local testing).** Driving a localhost fixture
+(`http://127.0.0.1:8765/`) through MCP session primitives — open with
+`network_mode="online"`, then navigate — failed with an unhandled HTTP 500
+`Page.goto: net::ERR_BLOCKED_BY_CLIENT`. MCP `browser_session_open` had no
+`allow_private` parameter (HTTP open did), and `BrowserAgentSession.navigate`
+re-raised Playwright's policy-abort error instead of mapping it to a typed
+refusal; the following snapshot also 500ed on the destroyed execution context.
+HTTP sessions with `allow_private=true` and MCP/CLI `browser_test_flow` with
+`local=true` already worked, which isolated the gap to the MCP open surface
+plus navigate error mapping.
+
+**What was added.**
+
+- **MCP forwarding (`backend/mcp_tools/browser_sessions.py`).**
+  `browser_session_open(..., allow_private: bool = False)` forwards
+  `allow_private=true` to the engine only when true (legacy wire payload
+  unchanged otherwise). Offline/local modes already admit loopback/private
+  targets; this covers `online` mode against a local dev server.
+  `docs/MCP_TOOLS.md` regenerated (60 tools).
+- **Typed blocked navigation (`backend/modules/browser_agent.py`,
+  `backend/modules/browser_flow.py`, `backend/mcp_tools/_shared.py`).** A
+  `goto` aborted with `ERR_BLOCKED_BY_CLIENT` now records a `blocked`
+  navigate receipt, emits the error event, and raises
+  `SessionRefused("egress_policy", …)` — HTTP 403 and MCP typed
+  `egress_policy` with a hint naming allowlist/`allow_private`/`network_mode`
+  — instead of a 500. Other `goto` errors still propagate and record `failed`.
+  `egress_policy` joined `FLOW_BLOCKED_REASONS`, so flow steps classify as
+  `blocked` rather than `failed`.
+- **Live re-test (same fixture, engine restarted on commit `5784bd4`).**
+  Without `allow_private`: MCP navigate returns typed `ToolFailure`
+  `egress_policy` (HTTP 403). With `allow_private=True`: navigate + snapshot
+  succeed (5 refs, generation shown).
+- **Tests + local evidence.** New `tests/test_mcp_allow_private.py` (5 tests:
+  blocked-client → typed `egress_policy` + blocked receipt, other goto errors
+  propagate as `failed`, flow classification, MCP forwarding only-when-true,
+  signature exposure). Full backend suite (excl. live e2e / real-LLM / search
+  / socks): **3385 passed, 20 skipped, 0 failed** in 125.07 s. Frontend
+  **522 passed** in 53 files, `tsc --noEmit` clean, ESLint 0 errors
+  (25 pre-existing warnings), Vite build success. Docs/code-health tests
+  **23 passed**; code-health baseline no regressions; Ruff clean on
+  new/changed files (`browser_flow.py` via `--select F821,F811` per its
+  pre-existing unused imports); `git diff --check` clean.
+
+**Remote CI evidence (commit `5784bd4`, temporary draft PR
+[#33](https://github.com/pmaero-byte/jambubrowser/pull/33), closed after
+recording evidence).**
+
+- `test` run
+  [50761416896](https://github.com/pmaero-byte/jambubrowser/actions/runs/50761416896)
+  — **all 8 jobs success**: Browser agent + live Chromium **606 passed** in
+  33.51 s; Frontend **522 tests** / 53 files + typecheck/ESLint/build
+  success; Linux kernel egress **9 passed, 1 skipped** in 1.22 s + OAuth
+  **79 passed** in 31.27 s; backend integration **27 passed** (1 warning) in
+  3.27 s; Python 3.10/3.11/3.12 and lint jobs success.
+- `Jambubrowser Audit` run
+  [50761416805](https://github.com/pmaero-byte/jambubrowser/actions/runs/50761416805)
+  — **success**.
+- `Live service integrations` run
+  [50761416804](https://github.com/pmaero-byte/jambubrowser/actions/runs/50761416804)
+  — **success with 5 env-gated skips** (external JWKS/S3/Redis/KMS/CAPTCHA
+  secrets unset).
+
+**Remaining limits.** A snapshot taken immediately after a blocked `goto`
+can still hit Playwright's destroyed-execution-context error on some pages;
+callers should treat the typed `egress_policy` navigate refusal as the signal
+to fix policy (or re-navigate) rather than snapshot blindly. This tranche
+does not change the signed-approval default, the `offline` egress default, or
+real-model measurement: `browser_task` pass@1 remains blocked by provider
+HTTP 402; live Redis/AWS KMS/CAPTCHA/JWKS/S3 lanes remain env-gated skips
+without repository secrets; live Solana anchoring still needs
+`JAMBU_MESHPAY_CLUSTER`, a funded keypair, and `solders`. No real-world
+comparative benchmark establishes Jambubrowser as "the best browser for AI
+agents."
